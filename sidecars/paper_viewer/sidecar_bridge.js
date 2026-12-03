@@ -201,19 +201,69 @@
   async function sendMessage(text) {
     const msg = String(text || '').trim();
     if (!msg) return { ok: false };
+    const ag = window.sidecar && window.sidecar.agent;
+    if (!ag) return { ok: false, isError: true };
     try {
-      if (window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.sendMessage === 'function') {
-        await window.sidecar.agent.sendMessage(msg);
+      if (window.sidecar.conversationId && typeof ag.sendMessage === 'function') {
+        await ag.sendMessage(msg);
         return { ok: true };
       }
-      if (window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.newConversation === 'function') {
-        await window.sidecar.agent.newConversation(msg);
+      if (typeof ag.startConversation === 'function') {
+        await ag.startConversation(msg, 'Chengmen Paper Review');
+        return { ok: true };
+      }
+      if (typeof ag.sendMessage === 'function') {
+        await ag.sendMessage(msg);
         return { ok: true };
       }
     } catch (err) {
       console.error('[chengmen-sidecar] sidecar.agent.sendMessage failed:', err);
     }
     return { ok: false, isError: true };
+  }
+
+  async function updateModelContext(input, meta = null) {
+    let text = '';
+    if (typeof input === 'string') {
+      text = input;
+    } else if (Array.isArray(input)) {
+      text = extractTextFromContent(input);
+    } else if (input && typeof input === 'object' && Array.isArray(input.content)) {
+      text = extractTextFromContent(input.content);
+    }
+    const comment = String(text || '').trim();
+    if (!comment) return { ok: false };
+
+    const ui = window.sidecar && window.sidecar.ui;
+    if (ui && typeof ui.addArtifactComment === 'function') {
+      try {
+        const uri = (meta && typeof meta.uri === 'string' && meta.uri) || lastSyncedPdf || '';
+        const selection = (meta && typeof meta.selection === 'string' && meta.selection) || (meta && meta.title) || '';
+        const pageTitle = (meta && typeof meta.pageTitle === 'string' && meta.pageTitle) || 'Chengmen Paper Viewer';
+        ui.addArtifactComment({ uri, comment, selection, pageTitle });
+        return { ok: true, mode: 'artifact_comment' };
+      } catch (err) {
+        console.error('[chengmen-sidecar] addArtifactComment failed:', err);
+      }
+    }
+    // Fallback: send directly to active conversation if addArtifactComment is unavailable
+    return sendMessage(comment);
+  }
+
+  async function openFileInAuxPane(fileUri) {
+    if (typeof fileUri !== 'string' || !fileUri.startsWith('file://')) {
+      return { ok: false, isError: true };
+    }
+    const ui = window.sidecar && window.sidecar.ui;
+    if (ui && typeof ui.toggleAuxPane === 'function') {
+      try {
+        ui.toggleAuxPane({ tabType: 'fileView', uri: fileUri });
+        return { ok: true };
+      } catch (err) {
+        console.error('[chengmen-sidecar] toggleAuxPane failed:', err);
+      }
+    }
+    return { ok: false, unsupported: true };
   }
 
   async function openLink(urlOrParams) {
@@ -233,14 +283,14 @@
     getCapabilities: () => ({
       serverTools: true,
       message: true,
-      updateModelContext: false,
+      updateModelContext: true,
       openLinks: true,
     }),
     getHostContext: () => ({ theme: 'dark' }),
     sendMessage,
-    updateModelContext: async () => ({ ok: false, unsupported: true }),
+    updateModelContext,
     openLink,
-    openFileInAuxPane: async () => ({ ok: false, unsupported: true }),
+    openFileInAuxPane,
     onToolInput: (fn) => {
       if (typeof fn === 'function') toolInputListeners.add(fn);
       return () => toolInputListeners.delete(fn);

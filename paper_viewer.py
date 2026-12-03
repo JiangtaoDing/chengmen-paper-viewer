@@ -3403,6 +3403,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div id="texSpanBar" class="tex-span-bar">
               <div id="texSpanInfo" class="span-info">LaTeX 源码就绪 · 点击左侧 PDF 段落可自动定位对应源码行</div>
               <div style="display:flex;gap:4px;align-items:center;">
+                <button id="texAttachBtn" class="mcp-only mcp-ctx-btn mcp-cap-hidden" title="将当前光标所在的段落/选区附加到下一条 Agent 对话">📎 对话</button>
+                <button id="texReviewBtn" class="mcp-only mcp-msg-btn mcp-cap-hidden" title="将当前光标所在的段落/选区发给 Agent 审校润色">✨ 审校</button>
                 <button id="texJumpPdfBtn" title="将左侧 PDF 滚动至当前光标所在段落">↖ 定位 PDF</button>
               </div>
             </div>
@@ -3627,6 +3629,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const zhTipBar = document.getElementById('zhTipBar');
     const texViewWrap = document.getElementById('texViewWrap');
     const texSpanInfo = document.getElementById('texSpanInfo');
+    const texAttachBtn = document.getElementById('texAttachBtn');
+    const texReviewBtn = document.getElementById('texReviewBtn');
     const texJumpPdfBtn = document.getElementById('texJumpPdfBtn');
     const texDiagBar = document.getElementById('texDiagBar');
     const texGutter = document.getElementById('texGutter');
@@ -3692,6 +3696,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       document.querySelectorAll('.mcp-msg-btn').forEach(btn => btn.classList.toggle('mcp-cap-hidden', !canMsg));
       if (selAttachBtn) selAttachBtn.classList.toggle('mcp-cap-hidden', !canCtx);
       if (selReviewBtn) selReviewBtn.classList.toggle('mcp-cap-hidden', !canMsg);
+      if (texAttachBtn) texAttachBtn.classList.toggle('mcp-cap-hidden', !canCtx);
+      if (texReviewBtn) texReviewBtn.classList.toggle('mcp-cap-hidden', !canMsg);
       updateOpenTexButton();
     }
 
@@ -3751,10 +3757,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function formatItemContextMarkdown(item, extraSnippet = '') {
+      const fInfo = (item && currentTex && currentTex.item_files) ? currentTex.item_files[item.id] : null;
+      const subfileTag = fInfo && fInfo.rel ? `${fInfo.rel}:L${fInfo.span[0]}–${fInfo.span[1]}` : (item?.lines || '');
       const lines = [
         `Paper: ${currentFile || '(unknown)'}`,
         currentTexPath ? `TeX: ${currentTexPath}` : '',
-        item ? `Paragraph ID: ${item.id} | Page: P${item.page}${item.lines ? ' | Lines: ' + item.lines : ''}${item.section ? ' | Section: ' + item.section : ''}` : `Page: P${currentPage}`,
+        item ? `Paragraph ID: ${item.id} | Page: P${item.page}${subfileTag ? ' | Source: ' + subfileTag : ''}${item.section ? ' | Section: ' + item.section : ''}` : `Page: P${currentPage}`,
         item ? `Lock status: ${lockedSet.has(item.id) ? 'LOCKED (do not edit without unlocking)' : 'unlocked'}` : '',
       ].filter(Boolean);
       if (extraSnippet) {
@@ -3770,12 +3778,27 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     async function attachContextToAgent(item, extraSnippet = '') {
-      if (!IS_MCP_APP || !MCP_BRIDGE || !mcpCapabilities.updateModelContext) return;
+      if (!IS_MCP_APP || !MCP_BRIDGE) return;
+      mcpCapabilities = MCP_BRIDGE.getCapabilities();
+      if (!mcpCapabilities.updateModelContext) return;
       try {
         const md = formatItemContextMarkdown(item, extraSnippet);
-        await MCP_BRIDGE.updateModelContext([{ type: 'text', text: md }]);
-        const label = item ? item.id : `P${currentPage} 选区`;
-        showToast(`已将 ${label} 附加到对话上下文`);
+        const label = item ? `${item.id}${item.lines ? ' (' + item.lines + ')' : ''}` : `P${currentPage} 选区`;
+        const res = await MCP_BRIDGE.updateModelContext(
+          [{ type: 'text', text: md }],
+          {
+            uri: currentTexUri || currentPdfPath || '',
+            itemId: item ? item.id : '',
+            title: label,
+            selection: extraSnippet || (item ? (item.en_preview || item.zh || label) : label),
+            pageTitle: `${currentFile || 'Paper'} · ${item ? item.id : 'P' + currentPage}`,
+          },
+        );
+        if (res && res.ok === false) {
+          showToast('附加到对话失败，请检查宿主连接');
+        } else {
+          showToast(`已将 ${label} 附加到下一条对话，可直接输入修改指令`);
+        }
         hideSelectionActionBar();
       } catch (e) {
         console.error(e);
@@ -3784,16 +3807,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     async function sendReviewToAgent(item, extraSnippet = '') {
-      if (!IS_MCP_APP || !MCP_BRIDGE || !mcpCapabilities.message) return;
+      if (!IS_MCP_APP || !MCP_BRIDGE) return;
+      mcpCapabilities = MCP_BRIDGE.getCapabilities();
+      if (!mcpCapabilities.message) return;
       try {
         const md = formatItemContextMarkdown(item, extraSnippet);
-        if (mcpCapabilities.updateModelContext) {
-          await MCP_BRIDGE.updateModelContext([{ type: 'text', text: md }]).catch(() => {});
-        }
         const label = item ? `${item.id}${item.lines ? ' (' + item.lines + ')' : ''}` : `第 ${currentPage} 页选中片段`;
-        const prompt = mcpCapabilities.updateModelContext
-          ? `请审校论文 ${currentFile} 的 ${label}（见已附加的段落与中英文上下文）：检查学术表达、逻辑连贯性与中英一致性，如已锁定请仅给修改建议不要直接改源码。`
-          : `请审校以下论文片段（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
+        const prompt = `请审校论文 ${currentFile} 的 ${label}（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
         const res = await MCP_BRIDGE.sendMessage(prompt);
         if (res && res.ok) {
           showToast(`已发送 ${label} 给 Agent 审校`);
@@ -6010,6 +6030,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         metaRow.appendChild(lockBtn);
 
         if (IS_MCP_APP) {
+          if (MCP_BRIDGE) {
+            mcpCapabilities = MCP_BRIDGE.getCapabilities();
+          }
           const ctxBtn = document.createElement('button');
           ctxBtn.className = 'mcp-action-btn mcp-ctx-btn' + (mcpCapabilities.updateModelContext ? '' : ' mcp-cap-hidden');
           ctxBtn.textContent = '📎 对话';
@@ -6901,6 +6924,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (it) jumpToPdfItem(val, it.page || currentPage);
       };
     }
+    if (texAttachBtn) {
+      texAttachBtn.onclick = () => {
+        syncCursorToTexSpan();
+        const cid = activeTexItemId || selectedZhId;
+        const it = cid ? itemById[cid] : null;
+        const selText = texTextarea ? texTextarea.value.slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0).trim() : '';
+        attachContextToAgent(it || null, selText);
+      };
+    }
+    if (texReviewBtn) {
+      texReviewBtn.onclick = () => {
+        syncCursorToTexSpan();
+        const cid = activeTexItemId || selectedZhId;
+        const it = cid ? itemById[cid] : null;
+        const selText = texTextarea ? texTextarea.value.slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0).trim() : '';
+        sendReviewToAgent(it || null, selText);
+      };
+    }
     if (texJumpPdfBtn) {
       texJumpPdfBtn.onclick = () => {
         syncCursorToTexSpan();
@@ -7136,6 +7177,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             if (!receivedInitialToolResult && !currentMeta) showEmptyGuide();
           }
         };
+        applyCapabilityVisibility();
         MCP_BRIDGE.onToolInput((params) => {
           receivedInitialToolInput = true;
           cancelStartupFallback();

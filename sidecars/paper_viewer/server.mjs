@@ -148,7 +148,7 @@ const pendingRpc = new Map();
 
 function getWorkerCodeMtime() {
   let m = 0;
-  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY]) {
+  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, SIDECAR_BRIDGE_JS]) {
     try {
       m = Math.max(m, statSync(p).mtimeMs);
     } catch {

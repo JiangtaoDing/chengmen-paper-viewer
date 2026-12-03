@@ -768,6 +768,17 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             })
             self.assertTrue(r_trav["result"]["isError"])
 
+    def test_sidecar_bridge_exposes_context_attach_and_chat_buttons(self) -> None:
+        sb_txt = (REPO_ROOT / "sidecars" / "paper_viewer" / "sidecar_bridge.js").read_text(encoding="utf-8")
+        self.assertIn("updateModelContext: true", sb_txt)
+        self.assertIn("addArtifactComment", sb_txt)
+        self.assertIn("startConversation", sb_txt)
+        self.assertIn("toggleAuxPane", sb_txt)
+        html = mcp_server.paper_viewer.render_viewer_html(mode="mcp-app")
+        self.assertIn('id="texAttachBtn"', html)
+        self.assertIn('id="texReviewBtn"', html)
+        self.assertIn('id="texFileSelect"', html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
