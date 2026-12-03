@@ -11,7 +11,7 @@
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,6 +21,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
 const MCP_SERVER_PY = join(PLUGIN_ROOT, 'mcp_server.py');
+const PAPER_VIEWER_PY = join(PLUGIN_ROOT, 'paper_viewer.py');
+const PAPER_LOCK_PY = join(PLUGIN_ROOT, 'paper_lock.py');
 const SIDECAR_BRIDGE_JS = join(__dirname, 'sidecar_bridge.js');
 
 const BIND_HOST = '127.0.0.1';
@@ -140,13 +142,36 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
 // ---- Persistent stdio bridge to mcp_server.py ----
 
 let pyProc = null;
+let pyProcCodeMtime = 0;
 let nextRpcId = 1;
 const pendingRpc = new Map();
 
-function ensurePythonWorker() {
-  if (pyProc && !pyProc.killed && pyProc.exitCode === null) {
-    return pyProc;
+function getWorkerCodeMtime() {
+  let m = 0;
+  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY]) {
+    try {
+      m = Math.max(m, statSync(p).mtimeMs);
+    } catch {
+      // ignore missing
+    }
   }
+  return m;
+}
+
+function ensurePythonWorker() {
+  const curMtime = getWorkerCodeMtime();
+  if (pyProc && !pyProc.killed && pyProc.exitCode === null) {
+    if (curMtime <= pyProcCodeMtime || pendingRpc.size > 0) {
+      return pyProc;
+    }
+    try {
+      pyProc.kill();
+    } catch {
+      // ignore
+    }
+    pyProc = null;
+  }
+  pyProcCodeMtime = curMtime;
   const child = spawn(
     PYTHON_EXE,
     ['-B', MCP_SERVER_PY, '--data-dir', DATA_DIR],
