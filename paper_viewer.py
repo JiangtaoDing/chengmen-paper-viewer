@@ -8,17 +8,35 @@ Usage:
     python paper_viewer.py --paper-dir "path/to/paper_dir" --default "main.pdf" --port 8788
 """
 
+from __future__ import annotations
+
 import argparse
+import base64
+from collections import OrderedDict
 import http.server
+import inspect
 import json
+import os
 import re
+import secrets
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any, Callable
 
 import pymupdf
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import paper_lock
@@ -29,12 +47,78 @@ DEFAULT_FILE: str = ""
 EXPLICIT_ZH_PATH: Path | None = None
 PORT: int = 8788
 RENDER_SCALE: float = 2.8
+MAX_POST_BODY_BYTES: int = 8 * 1024 * 1024  # 8 MiB (supports full .tex manuscript saves)
+SESSION_TOKEN: str = secrets.token_urlsafe(32)
+
+
+class _LRUCache(OrderedDict):
+    """Bounded LRU cache with optional total-byte cap and predicate eviction."""
+
+    def __init__(
+        self,
+        max_items: int = 64,
+        max_bytes: int | None = None,
+        size_fn: Callable[[Any], int] | None = None,
+    ):
+        super().__init__()
+        self.max_items = max(1, int(max_items))
+        self.max_bytes = max_bytes
+        self._size_fn = size_fn
+        self._total_bytes = 0
+
+    def _entry_size(self, value: Any) -> int:
+        if self._size_fn is None:
+            return 0
+        try:
+            return max(0, int(self._size_fn(value)))
+        except Exception:
+            return 0
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self:
+            self.move_to_end(key)
+            return super().__getitem__(key)
+        return default
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if key in self:
+            self._total_bytes -= self._entry_size(super().__getitem__(key))
+            super().__delitem__(key)
+        super().__setitem__(key, value)
+        self._total_bytes += self._entry_size(value)
+        self._enforce_limits()
+
+    def __delitem__(self, key: Any) -> None:
+        val = super().__getitem__(key)
+        self._total_bytes -= self._entry_size(val)
+        super().__delitem__(key)
+
+    def clear(self) -> None:
+        super().clear()
+        self._total_bytes = 0
+
+    def evict_where(self, predicate: Callable[[Any], bool]) -> None:
+        for k in [k for k in list(self.keys()) if predicate(k)]:
+            del self[k]
+
+    def _enforce_limits(self) -> None:
+        while len(self) > self.max_items:
+            _, val = self.popitem(last=False)
+            self._total_bytes -= self._entry_size(val)
+        if self.max_bytes is not None:
+            while len(self) > 1 and self._total_bytes > self.max_bytes:
+                _, val = self.popitem(last=False)
+                self._total_bytes -= self._entry_size(val)
+
 
 _cache_lock = threading.Lock()
-_page_cache: dict[tuple[str, float, int, str], bytes] = {}
-_meta_cache: dict[tuple[str, float], dict] = {}
-_text_cache: dict[tuple[str, float], dict] = {}
-_region_cache: dict[tuple[str, float, float], tuple[list[dict], dict[str, dict]]] = {}
+_mupdf_lock = threading.Lock()
+_locks_io_lock = threading.Lock()
+
+_page_cache: _LRUCache = _LRUCache(max_items=96, max_bytes=128 * 1024 * 1024, size_fn=len)
+_meta_cache: _LRUCache = _LRUCache(max_items=16)
+_text_cache: _LRUCache = _LRUCache(max_items=16)
+_region_cache: _LRUCache = _LRUCache(max_items=16)
 
 ABBREVS = {
     "al.", "e.g.", "i.e.", "cf.", "vs.", "etc.", "fig.", "figs.", "tab.", "tabs.",
@@ -42,21 +126,29 @@ ABBREVS = {
     "mism.", "orig.", "sh.", "fwd.", "pp.", "tok.", "ms.", "no.", "vol.", "proc.",
 }
 
+# General academic bilingual hints for sentence-level alignment across paper domains
 ZH_EN_HINTS = [
-    ("置零", "zero"), ("全零", "zero"), ("错配", "swap"), ("错配", "mism"),
-    ("交换", "swap"), ("匹配", "match"), ("循环", "circular"), ("轮转", "rotation"),
-    ("位置偏置", "position"), ("偏置", "bias"), ("自校正", "self-correction"),
-    ("预填充", "prefill"), ("门控", "gate"), ("对照", "control"), ("干扰", "distractor"),
-    ("支持", "support"), ("金标准", "gold"), ("翻转", "flip"), ("反事实", "counterfactual"),
-    ("对称", "symmetric"), ("不对称", "asymmetric"), ("透镜", "lens"), ("岭", "ridge"),
-    ("单向量", "single-vector"), ("单向量", "single vector"), ("单个向量", "single vector"),
-    ("词表", "vocabulary"), ("解码", "decod"), ("白盒", "white-box"),
-    ("离线", "offline"), ("在线", "online"), ("停止", "stops"), ("置信区间", "ci"),
-    ("自助法", "bootstrap"), ("平衡准确率", "balanced"), ("盲答", "blind"),
-    ("背景", "background"), ("私有", "private"), ("逐题", "item-level"),
-    ("融合器", "fuser"), ("任务能力", "competence"), ("判断", "judgment"),
-    ("预实验", "pilot"), ("直读", "direct-reading"),
+    ("摘要", "abstract"), ("引言", "introduction"), ("相关工作", "related work"),
+    ("方法", "method"), ("框架", "framework"), ("模型", "model"),
+    ("实验", "experiment"), ("消融", "ablation"), ("基线", "baseline"),
+    ("结论", "conclusion"), ("局限", "limitation"), ("附录", "appendix"),
+    ("数据集", "dataset"), ("基准", "benchmark"), ("准确率", "accuracy"),
+    ("训练", "training"), ("推理", "inference"), ("延迟", "latency"),
+    ("吞吐", "throughput"), ("内存", "memory"), ("显著", "significant"),
+    ("置信区间", "ci"), ("对照", "control"), ("评估", "evaluat"),
+    ("定理", "theorem"), ("引理", "lemma"), ("命题", "proposition"),
+    ("证明", "proof"), ("公式", "equation"), ("算法", "algorithm"),
+    ("表格", "table"), ("图表", "figure"), ("参数", "parameter"),
+    ("梯度", "gradient"), ("损失", "loss"), ("优化", "optimiz"),
+    ("解码", "decod"), ("编码", "encod"), ("注意力", "attention"),
+    ("复杂度", "complexity"), ("泛化", "generaliz"), ("鲁棒", "robust"),
 ]
+
+_STANDARD_HEADINGS = {
+    "abstract", "references", "acknowledgments", "acknowledgements",
+    "impact statement", "broader impact", "ethics statement",
+    "reproducibility statement", "limitations", "appendix", "conclusion",
+}
 
 _ZH_SENT_RE = re.compile(r'[^\n。！？!?]+(?:[。！？!?]+[」”’）\)\]]*)?|\n+')
 
@@ -83,7 +175,7 @@ def _is_heading_words(ws: list[tuple]) -> bool:
     line_set = {(w[0], w[6], w[7]) for w in ws}
     txt = " ".join(w[5] for w in ws).strip()
     if len(line_set) <= 2 and len(txt) < 96:
-        if re.match(r'^(\d+(\.\d+)*\.?|[A-Z]\.)\s+[A-Z]', txt) or txt in ("Abstract", "AI Disclosure Statement"):
+        if re.match(r'^(\d+(\.\d+)*\.?|[A-Z]\.)\s+[A-Z]', txt) or txt.lower() in _STANDARD_HEADINGS:
             return True
     return False
 
@@ -241,7 +333,16 @@ def _align_zh_en(zh_cleans: list[str], en_texts: list[str]) -> list[list[int]]:
                     back[ni][nj] = (i, j)
 
     if back[K][M] is None:
-        return [[min(M - 1, round(z * (M - 1) / max(1, K - 1)))] for z in range(K)]
+        if M >= K:
+            fallback: list[list[int]] = []
+            for z in range(K):
+                lo = int(z * M / K)
+                hi = int((z + 1) * M / K)
+                if hi <= lo:
+                    hi = min(M, lo + 1)
+                fallback.append(list(range(lo, hi)))
+            return fallback
+        return [[min(M - 1, int(z * M / K))] for z in range(K)]
 
     mapping: list[list[int]] = [[] for _ in range(K)]
     ci, cj = K, M
@@ -270,11 +371,17 @@ def _norm(text: str) -> str:
     return s.strip()
 
 
+def _safe_str(val: Any) -> str:
+    if val is None:
+        return ""
+    return val if isinstance(val, str) else str(val)
+
+
 def _item_anchor_phrase(item: dict) -> str:
-    anc = (item.get("anchor") or "").strip()
+    anc = _safe_str(item.get("anchor")).strip()
     if anc:
         return _norm(anc)
-    prev = (item.get("en_preview") or "").strip()
+    prev = _safe_str(item.get("en_preview")).strip()
     prev = re.sub(r"\\section\{([^}]*)\}", r"\1", prev)
     prev = re.sub(r"\[TODO[^\]]*\]", "", prev)
     words = _norm(prev).split()
@@ -313,615 +420,1090 @@ def _merge_rects_by_column(rects: list[tuple[float, float, float, float]], page_
     return merged
 
 
-def _is_margin_line_number(x0: float, x1: float, txt: str, pw: float) -> bool:
-    if x1 < pw * 0.105 and x1 - x0 < 36:
-        stripped = re.sub(r"\s+", "", txt)
-        if stripped.isdigit():
-            return True
-    return False
+def _estimate_body_left_x(words_or_spans: list[tuple[float, str]], pw: float) -> float | None:
+    """Estimate left margin x0 of main body text so genuine body/table digits are never stripped."""
+    xs = sorted(
+        x0 for x0, txt in words_or_spans
+        if pw * 0.055 <= x0 <= pw * 0.45 and re.search(r"[A-Za-z]{2}", txt)
+    )
+    if len(xs) < 4:
+        return None
+    return xs[len(xs) // 20]
 
 
-def build_regions(pdf_path: Path, pdf_mtime: float, zh_mtime: float, items: list[dict]) -> tuple[list[dict], dict[str, dict]]:
-    key = (pdf_path.name, pdf_mtime, zh_mtime)
+def _is_margin_line_number(
+    x0: float,
+    x1: float,
+    txt: str,
+    pw: float,
+    body_left_x: float | None = None,
+) -> bool:
+    stripped = re.sub(r"\s+", "", txt)
+    if not stripped or not stripped.isdigit() or len(stripped) > 4:
+        return False
+    if x1 - x0 >= 36:
+        return False
+    if body_left_x is not None:
+        return x1 <= body_left_x - 3.5
+    return x1 < pw * 0.080
+
+
+def _read_pdf_snapshot(path: Path) -> tuple[bytes, float, int, int, bool]:
+    """Atomically snapshot PDF bytes and verify stat stability against live LaTeX recompilation."""
+    data = b""
+    st2 = path.stat()
+    for attempt in range(3):
+        st1 = path.stat()
+        data = path.read_bytes()
+        st2 = path.stat()
+        if (
+            st1.st_mtime_ns == st2.st_mtime_ns
+            and st1.st_size == st2.st_size
+            and len(data) == st2.st_size
+        ):
+            return data, st2.st_mtime, st2.st_mtime_ns, st2.st_size, True
+        if attempt < 2:
+            time.sleep(0.02)
+    return data, st2.st_mtime, st2.st_mtime_ns, len(data), False
+
+
+def _parse_manual_sent_align(manual_align: Any, n_zh: int, n_en: int) -> list[list[int]] | None:
+    if not isinstance(manual_align, list) or len(manual_align) != n_zh:
+        return None
+    out: list[list[int]] = []
+    for grp in manual_align:
+        if not isinstance(grp, list):
+            return None
+        row: list[int] = []
+        for m in grp:
+            if isinstance(m, bool):
+                return None
+            try:
+                mi = int(m)
+            except (TypeError, ValueError):
+                return None
+            if 0 <= mi < n_en:
+                row.append(mi)
+        out.append(row)
+    return out
+
+
+def build_regions(
+    pdf_path: Path,
+    pdf_mtime: float,
+    zh_mtime: float,
+    items: list[dict],
+    pdf_cache_ver: tuple[int, int] | None = None,
+) -> tuple[list[dict], dict[str, dict]]:
+    resolved_pdf = Path(pdf_path).resolve()
+    pdf_key = str(resolved_pdf)
+    if pdf_cache_ver is None:
+        st = resolved_pdf.stat()
+        pdf_cache_ver = (st.st_mtime_ns, st.st_size)
+    key = (pdf_key, pdf_cache_ver, zh_mtime)
     with _cache_lock:
         cached = _region_cache.get(key)
         if cached is not None:
             return cached
 
-    doc = pymupdf.open(pdf_path)
-    try:
-        float_items = [it for it in items if it.get("kind") in ("figure", "table")]
-        prose_items = [it for it in items if it.get("kind") not in ("figure", "table")]
+    pdf_bytes, _, snap_ns, snap_size, stable = _read_pdf_snapshot(resolved_pdf)
+    key = (pdf_key, (snap_ns, snap_size), zh_mtime)
 
-        prose_anchors = [(it["id"], _item_anchor_phrase(it)) for it in prose_items]
-        float_anchors = [(it["id"], it.get("kind"), _item_anchor_phrase(it)) for it in float_items]
+    with _mupdf_lock:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            float_items = [it for it in items if it.get("kind") in ("figure", "table")]
+            prose_items = [it for it in items if it.get("kind") not in ("figure", "table")]
 
-        page_dims: list[tuple[float, float]] = []
-        raw_blocks_per_page: list[list[tuple[float, float, float, float, str, str, int, float]]] = []
-        words_by_page_bno: dict[tuple[int, int], list[tuple]] = {}
-        body_fs_samples: list[float] = []
+            prose_anchors = [(it["id"], _item_anchor_phrase(it)) for it in prose_items]
+            float_anchors = [(it["id"], it.get("kind"), _item_anchor_phrase(it)) for it in float_items]
 
-        for p_idx, page in enumerate(doc):
-            pw, ph = float(page.rect.width), float(page.rect.height)
-            page_dims.append((pw, ph))
-            dict_blks = page.get_text("dict").get("blocks", [])
-            fs_by_bbox: dict[tuple[float, float, float, float], float] = {}
-            for db in dict_blks:
-                if db.get("type") != 0:
-                    continue
-                w_sum, c_sum = 0.0, 0
-                for ln in db.get("lines", []):
-                    for sp in ln.get("spans", []):
-                        st = sp.get("text", "").strip()
-                        if st:
-                            n_ch = len(st)
-                            w_sum += float(sp.get("size", 0.0)) * n_ch
-                            c_sum += n_ch
-                if c_sum > 0:
-                    fs_val = w_sum / c_sum
-                    bx0, by0, bx1, by1 = db["bbox"]
-                    fs_by_bbox[(round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1))] = fs_val
-                    if c_sum >= 120 and by0 >= ph * 0.08 and by1 <= ph * 0.90 and not _is_margin_line_number(bx0, bx1, "0", pw):
-                        body_fs_samples.append(fs_val)
+            page_dims: list[tuple[float, float]] = []
+            raw_blocks_per_page: list[list[tuple[float, float, float, float, str, str, int, float]]] = []
+            words_by_page_bno: dict[tuple[int, int], list[tuple]] = {}
+            body_fs_samples: list[float] = []
 
-            blks = []
-            for b in page.get_text("blocks"):
-                x0, y0, x1, y1, txt, bno, btype = b
-                if btype != 0:
-                    continue
-                if _is_margin_line_number(x0, x1, txt, pw):
-                    continue
-                if y1 < ph * 0.072:  # running header
-                    continue
-                if y0 > ph * 0.915:  # page number footer
-                    continue
-                ntxt = _norm(txt)
-                if not ntxt:
-                    continue
-                bfs = fs_by_bbox.get((round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)), 0.0)
-                blks.append((x0, y0, x1, y1, txt, ntxt, int(bno), bfs))
-            raw_blocks_per_page.append(blks)
+            for p_idx, page in enumerate(doc):
+                pw = float(page.rect.width) or 1.0
+                ph = float(page.rect.height) or 1.0
+                page_dims.append((pw, ph))
 
-            for w in page.get_text("words"):
-                wx0, wy0, wx1, wy1, wstr, bno, lno, wno = w
-                if _is_margin_line_number(wx0, wx1, wstr, pw):
-                    continue
-                words_by_page_bno.setdefault((p_idx, int(bno)), []).append(
-                    (p_idx, float(wx0), float(wy0), float(wx1), float(wy1), str(wstr), int(bno), int(lno), int(wno))
+                page_words = page.get_text("words")
+                body_left_x = _estimate_body_left_x(
+                    [(float(w[0]), str(w[4])) for w in page_words], pw
                 )
 
-        if body_fs_samples:
-            body_fs_samples.sort()
-            body_fs = body_fs_samples[len(body_fs_samples) // 2]
-        else:
-            body_fs = 10.0
+                dict_blks = page.get_text("dict").get("blocks", [])
+                fs_by_bbox: dict[tuple[float, float, float, float], float] = {}
+                for db in dict_blks:
+                    if db.get("type") != 0:
+                        continue
+                    w_sum, c_sum = 0.0, 0
+                    for ln in db.get("lines", []):
+                        for sp in ln.get("spans", []):
+                            st_txt = sp.get("text", "").strip()
+                            if st_txt:
+                                n_ch = len(st_txt)
+                                w_sum += float(sp.get("size", 0.0)) * n_ch
+                                c_sum += n_ch
+                    if c_sum > 0:
+                        fs_val = w_sum / c_sum
+                        bx0, by0, bx1, by1 = db["bbox"]
+                        fs_by_bbox[(round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1))] = fs_val
+                        if (
+                            c_sum >= 120
+                            and by0 >= ph * 0.08
+                            and by1 <= ph * 0.90
+                            and not _is_margin_line_number(bx0, bx1, "0", pw, body_left_x)
+                        ):
+                            body_fs_samples.append(fs_val)
 
-        for k_pb in words_by_page_bno:
-            words_by_page_bno[k_pb].sort(key=lambda x: (x[7], x[8]))
+                blks = []
+                for b in page.get_text("blocks"):
+                    x0, y0, x1, y1, txt, bno, btype = b
+                    if btype != 0:
+                        continue
+                    if _is_margin_line_number(x0, x1, txt, pw, body_left_x):
+                        continue
+                    if y1 < ph * 0.072:  # running header
+                        continue
+                    if y0 > ph * 0.915:  # page number footer
+                        continue
+                    ntxt = _norm(txt)
+                    if not ntxt:
+                        continue
+                    bfs = fs_by_bbox.get((round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)), 0.0)
+                    blks.append((x0, y0, x1, y1, txt, ntxt, int(bno), bfs))
+                raw_blocks_per_page.append(blks)
 
-        float_boxes_per_page: list[list[tuple[str, tuple[float, float, float, float]]]] = [[] for _ in range(len(doc))]
-        item_blocks_by_id: dict[str, list[tuple[int, int]]] = {}
-        matched_float_ids: set[str] = set()
+                for w in page_words:
+                    wx0, wy0, wx1, wy1, wstr, bno, lno, wno = w
+                    if _is_margin_line_number(wx0, wx1, str(wstr), pw, body_left_x):
+                        continue
+                    words_by_page_bno.setdefault((p_idx, int(bno)), []).append(
+                        (p_idx, float(wx0), float(wy0), float(wx1), float(wy1), str(wstr), int(bno), int(lno), int(wno))
+                    )
 
-        for p_idx, blks in enumerate(raw_blocks_per_page):
-            pw, ph = page_dims[p_idx]
-            mid = pw / 2.0
-            for fid, fkind, fanc in float_anchors:
-                if fid in matched_float_ids or not fanc:
-                    continue
-                cap_blk = None
-                for b in blks:
-                    if b[5].startswith(fanc) or (fanc in b[5] and b[5].startswith(("figure ", "fig. ", "table ", "tab. "))):
-                        cap_blk = b
-                        break
-                if cap_blk is None:
-                    continue
-                matched_float_ids.add(fid)
-                cx0, cy0, cx1, cy1 = cap_blk[0], cap_blk[1], cap_blk[2], cap_blk[3]
-                is_wide = (cx0 < mid - 40 and cx1 > mid + 40)
-                cap_b_list = [(p_idx, cap_blk[6])]
+            if body_fs_samples:
+                body_fs_samples.sort()
+                body_fs = body_fs_samples[len(body_fs_samples) // 2]
+            else:
+                body_fs = 10.0
 
-                if fkind == "figure":
-                    cap_end_y = cy1
+            for k_pb in words_by_page_bno:
+                words_by_page_bno[k_pb].sort(key=lambda x: (x[7], x[8]))
+
+            float_boxes_per_page: list[list[tuple[str, tuple[float, float, float, float]]]] = [[] for _ in range(len(doc))]
+            item_blocks_by_id: dict[str, list[tuple[int, int]]] = {}
+            matched_float_ids: set[str] = set()
+
+            float_stop_re = re.compile(r"^(?:figure|fig\.|table|tab\.)\s+(?:[a-z]\.)?\d+\b")
+
+            for p_idx, blks in enumerate(raw_blocks_per_page):
+                pw, ph = page_dims[p_idx]
+                mid = pw / 2.0
+                for fid, fkind, fanc in float_anchors:
+                    if fid in matched_float_ids or not fanc:
+                        continue
+                    cap_blk = None
                     for b in blks:
-                        if b is cap_blk:
-                            continue
-                        if b[1] >= cy0 - 2 and b[1] <= cap_end_y + 14 and b[0] >= cx0 - 15 and b[2] <= cx1 + 20:
+                        if b[5].startswith(fanc) or (fanc in b[5] and b[5].startswith(("figure ", "fig. ", "table ", "tab. "))):
+                            cap_blk = b
+                            break
+                    if cap_blk is None:
+                        continue
+                    matched_float_ids.add(fid)
+                    cx0, cy0, cx1, cy1 = cap_blk[0], cap_blk[1], cap_blk[2], cap_blk[3]
+                    is_wide = (cx0 < mid - 40 and cx1 > mid + 40)
+                    cap_b_list = [(p_idx, cap_blk[6])]
+
+                    if fkind == "figure":
+                        cap_end_y = cy1
+                        for b in blks:
+                            if b is cap_blk:
+                                continue
+                            if b[1] >= cy0 - 2 and b[1] <= cap_end_y + 14 and b[0] >= cx0 - 15 and b[2] <= cx1 + 20:
+                                if any(anc and b[5].startswith(anc) for _, anc in prose_anchors):
+                                    break
+                                cap_end_y = max(cap_end_y, b[3])
+                                cap_b_list.append((p_idx, b[6]))
+                        bx0 = pw * 0.08 if is_wide else max(pw * 0.08, cx0 - 6.0)
+                        bx1 = pw * 0.92 if is_wide else min(pw * 0.92, cx1 + 6.0)
+                        prose_above = [
+                            b[3] for b in blks
+                            if b[3] < cy0 - 24
+                            and b[0] < bx1 - 10 and b[2] > bx0 + 10
+                            and (
+                                (
+                                    (b[2] - b[0]) > pw * 0.56
+                                    and len(b[4]) >= 60
+                                    and b[0] < bx0 + 25
+                                    and b[4].strip().endswith((".", ":", "?", "!", ")", "]"))
+                                )
+                                or any(anc and b[5].startswith(anc) for _, anc in prose_anchors)
+                            )
+                        ]
+                        if prose_above:
+                            top_y = max(ph * 0.075, max(prose_above) + 4.0)
+                        elif cy0 < ph * 0.46:
+                            top_y = ph * 0.075
+                        else:
+                            top_y = max(ph * 0.075, cy0 - 110.0)
+                            for b in blks:
+                                if b[3] <= cy0 + 2 and b[1] >= cy0 - 135 and "[todo" in b[5]:
+                                    top_y = min(top_y, b[1] - 18.0)
+                        prev_floats_above = [
+                            fb[3] for _, fb in float_boxes_per_page[p_idx]
+                            if fb[3] < cy0 - 12 and fb[0] < bx1 - 10 and fb[2] > bx0 + 10
+                        ]
+                        if prev_floats_above:
+                            top_y = max(top_y, max(prev_floats_above) + 4.0)
+                        float_boxes_per_page[p_idx].append((fid, (bx0, top_y, bx1, cap_end_y + 4.0)))
+                    else:
+                        col_left = pw * 0.08 if is_wide else (pw * 0.08 if (cx0 + cx1) / 2.0 < mid else mid - 4.0)
+                        col_right = pw * 0.92 if is_wide else (mid - 6.0 if (cx0 + cx1) / 2.0 < mid else pw * 0.92)
+                        below = [
+                            b for b in blks
+                            if b[1] >= cy0 - 2
+                            and col_left <= (b[0] + b[2]) / 2.0 <= col_right
+                        ]
+                        below.sort(key=lambda b: b[1])
+                        end_y = cy1
+                        cap_end_y = cy1
+                        still_in_caption = True
+                        seen_table_body = False
+                        col_w = max(1.0, col_right - col_left)
+                        for b in below:
+                            if b is cap_blk:
+                                continue
+                            if b[5] == "references" or float_stop_re.match(b[5]):
+                                break
                             if any(anc and b[5].startswith(anc) for _, anc in prose_anchors):
                                 break
-                            cap_end_y = max(cap_end_y, b[3])
-                            cap_b_list.append((p_idx, b[6]))
-                    bx0 = pw * 0.08 if is_wide else max(pw * 0.08, cx0 - 6.0)
-                    bx1 = pw * 0.92 if is_wide else min(pw * 0.92, cx1 + 6.0)
-                    prose_above = [
-                        b[3] for b in blks
-                        if b[3] < cy0 - 24
-                        and b[0] < bx1 - 10 and b[2] > bx0 + 10
-                        and (
-                            (
-                                (b[2] - b[0]) > pw * 0.56
-                                and len(b[4]) >= 60
-                                and b[0] < bx0 + 25
-                                and b[4].strip().endswith((".", ":", "?", "!", ")", "]"))
-                            )
-                            or any(anc and b[5].startswith(anc) for _, anc in prose_anchors)
-                        )
-                    ]
-                    if prose_above:
-                        top_y = max(ph * 0.075, max(prose_above) + 4.0)
-                    elif cy0 < ph * 0.46:
-                        top_y = ph * 0.075
-                    else:
-                        top_y = max(ph * 0.075, cy0 - 110.0)
-                        for b in blks:
-                            if b[3] <= cy0 + 2 and b[1] >= cy0 - 135 and "[todo" in b[5]:
-                                top_y = min(top_y, b[1] - 18.0)
-                    prev_floats_above = [
-                        fb[3] for _, fb in float_boxes_per_page[p_idx]
-                        if fb[3] < cy0 - 12 and fb[0] < bx1 - 10 and fb[2] > bx0 + 10
-                    ]
-                    if prev_floats_above:
-                        top_y = max(top_y, max(prev_floats_above) + 4.0)
-                    float_boxes_per_page[p_idx].append((fid, (bx0, top_y, bx1, cap_end_y + 4.0)))
-                else:
-                    col_left = pw * 0.08 if is_wide else (pw * 0.08 if (cx0 + cx1) / 2.0 < mid else mid - 4.0)
-                    col_right = pw * 0.92 if is_wide else (mid - 6.0 if (cx0 + cx1) / 2.0 < mid else pw * 0.92)
-                    below = [
-                        b for b in blks
-                        if b[1] >= cy0 - 2
-                        and col_left <= (b[0] + b[2]) / 2.0 <= col_right
-                    ]
-                    below.sort(key=lambda b: b[1])
-                    end_y = cy1
-                    cap_end_y = cy1
-                    still_in_caption = True
-                    seen_table_body = False
-                    col_w = max(1.0, col_right - col_left)
-                    for b in below:
-                        if b is cap_blk:
-                            continue
-                        if b[5].startswith(("references", "figure ", "fig. ", "table ", "tab. ")):
-                            break
-                        if any(anc and b[5].startswith(anc) for _, anc in prose_anchors):
-                            break
-                        if b[1] > end_y + 40:
-                            break
-                        bfs = b[7]
-                        bw = b[2] - b[0]
-                        btxt_s = b[4].strip()
-                        # Stop before body-text prose paragraphs (e.g. cross-column continuations below a top-of-column table)
-                        if (not still_in_caption or b[1] > cap_end_y + 12) and bfs >= body_fs - 0.35 and (bw >= col_w * 0.55 or len(btxt_s) >= 45):
-                            break
-                        # Also stop if a large float-separation gap follows a table body and block is not a footnote
-                        if seen_table_body and b[1] > end_y + 16 and not btxt_s.startswith(("*", "∗", "†", "‡", "§", "◊", "Note", "note")):
-                            if bfs >= body_fs - 0.45:
+                            if b[1] > end_y + 40:
                                 break
-                        if still_in_caption and b[1] <= cap_end_y + 8 and (b[2] - b[0]) >= (cx1 - cx0) * 0.55:
-                            cap_b_list.append((p_idx, b[6]))
-                            cap_end_y = max(cap_end_y, b[3])
-                        else:
-                            still_in_caption = False
-                            seen_table_body = True
-                        end_y = max(end_y, b[3])
-                    float_boxes_per_page[p_idx].append((fid, (col_left, max(ph * 0.073, cy0 - 4.0), col_right, end_y + 6.0)))
-                item_blocks_by_id[fid] = cap_b_list
+                            bfs = b[7]
+                            bw = b[2] - b[0]
+                            btxt_s = b[4].strip()
+                            if (not still_in_caption or b[1] > cap_end_y + 12) and bfs >= body_fs - 0.35 and (bw >= col_w * 0.55 or len(btxt_s) >= 45):
+                                break
+                            if seen_table_body and b[1] > end_y + 16 and not btxt_s.startswith(("*", "∗", "†", "‡", "§", "◊", "Note", "note")):
+                                if bfs >= body_fs - 0.45:
+                                    break
+                            if still_in_caption and b[1] <= cap_end_y + 8 and (b[2] - b[0]) >= (cx1 - cx0) * 0.55:
+                                cap_b_list.append((p_idx, b[6]))
+                                cap_end_y = max(cap_end_y, b[3])
+                            else:
+                                still_in_caption = False
+                                seen_table_body = True
+                            end_y = max(end_y, b[3])
+                        float_boxes_per_page[p_idx].append((fid, (col_left, max(ph * 0.073, cy0 - 4.0), col_right, end_y + 6.0)))
+                    item_blocks_by_id[fid] = cap_b_list
 
-        prose_stream: list[tuple[int, tuple[float, float, float, float, str, str, int, float]]] = []
-        for p_idx, blks in enumerate(raw_blocks_per_page):
-            pw, ph = page_dims[p_idx]
-            mid = pw / 2.0
-            fboxes = float_boxes_per_page[p_idx]
+            prose_stream: list[tuple[int, tuple[float, float, float, float, str, str, int, float]]] = []
+            for p_idx, blks in enumerate(raw_blocks_per_page):
+                pw, ph = page_dims[p_idx]
+                mid = pw / 2.0
+                fboxes = float_boxes_per_page[p_idx]
 
-            def in_float(b):
-                cx = (b[0] + b[2]) / 2.0
-                cy = (b[1] + b[3]) / 2.0
-                for _, (fx0, fy0, fx1, fy1) in fboxes:
-                    if fx0 <= cx <= fx1 and fy0 <= cy <= fy1:
-                        return True
-                return False
+                def in_float(b):
+                    cx = (b[0] + b[2]) / 2.0
+                    cy = (b[1] + b[3]) / 2.0
+                    for _, (fx0, fy0, fx1, fy1) in fboxes:
+                        if fx0 <= cx <= fx1 and fy0 <= cy <= fy1:
+                            return True
+                    return False
 
-            pblks = [b for b in blks if not in_float(b)]
-            wide_blks = [b for b in pblks if (b[2] - b[0]) > pw * 0.56 and b[0] < mid - 40 and b[2] > mid + 40]
-            right_prose_blks = [b for b in pblks if b[0] > mid - 8 and (b[2] - b[0]) > pw * 0.24]
-            wide_chars = sum(len(b[4]) for b in wide_blks)
-            tot_chars = sum(len(b[4]) for b in pblks)
-            is_onecol = (
-                len(pblks) > 0
-                and len(wide_blks) >= 2
-                and len(right_prose_blks) < 2
-                and (wide_chars >= tot_chars * 0.35 or len(wide_blks) >= max(2, len(pblks) // 2))
-            )
-
-            if is_onecol:
-                pblks.sort(key=lambda b: (b[1], b[0]))
-            else:
-                full_top = [b for b in pblks if b[0] < mid - 60 and b[2] > mid + 60 and b[1] < ph * 0.28]
-                rest = [b for b in pblks if b not in full_top]
-                left_col = [b for b in rest if (b[0] + b[2]) / 2.0 < mid]
-                right_col = [b for b in rest if (b[0] + b[2]) / 2.0 >= mid]
-                full_top.sort(key=lambda b: b[1])
-                left_col.sort(key=lambda b: b[1])
-                right_col.sort(key=lambda b: b[1])
-                pblks = full_top + left_col + right_col
-
-            for b in pblks:
-                prose_stream.append((p_idx, b))
-
-        item_page_rects: dict[tuple[str, int], list[tuple[float, float, float, float]]] = {}
-        current_id: str | None = None
-        used_prose_ids: set[str] = set()
-        has_title_item = any(pid == "Title" for pid, _ in prose_anchors)
-
-        for p_idx, b in prose_stream:
-            ntxt = b[5]
-            if ntxt == "references" or ntxt.startswith("references "):
-                current_id = None
-                continue
-
-            if has_title_item and p_idx == 0 and b[1] < page_dims[0][1] * 0.195 and "anonymous" not in ntxt and ntxt != "abstract":
-                current_id = "Title"
-                used_prose_ids.add("Title")
-                item_page_rects.setdefault(("Title", p_idx), []).append((b[0], b[1], b[2], b[3]))
-                item_blocks_by_id.setdefault("Title", []).append((p_idx, b[6]))
-                continue
-
-            matched_id = None
-            for pid, panc in prose_anchors:
-                if not panc or pid in used_prose_ids:
-                    continue
-                if ntxt.startswith(panc) or (len(panc) >= 12 and panc in ntxt):
-                    matched_id = pid
-                    break
-
-            if matched_id is not None:
-                current_id = matched_id
-                used_prose_ids.add(matched_id)
-
-            if current_id is not None:
-                if current_id == "Title" and ("anonymous" in ntxt or b[1] >= page_dims[0][1] * 0.195):
-                    continue
-                item_page_rects.setdefault((current_id, p_idx), []).append((b[0], b[1], b[2], b[3]))
-                item_blocks_by_id.setdefault(current_id, []).append((p_idx, b[6]))
-
-        regions: list[dict] = []
-        for p_idx, fboxes in enumerate(float_boxes_per_page):
-            pw, ph = page_dims[p_idx]
-            for fid, (x0, y0, x1, y1) in fboxes:
-                regions.append({
-                    "id": fid,
-                    "page": p_idx + 1,
-                    "col": 0,
-                    "rect": [
-                        round(max(0.0, x0 / pw), 4),
-                        round(max(0.0, y0 / ph), 4),
-                        round(min(1.0, x1 / pw), 4),
-                        round(min(1.0, y1 / ph), 4),
-                    ],
-                })
-
-        for (pid, p_idx), rlist in item_page_rects.items():
-            pw, ph = page_dims[p_idx]
-            merged = _merge_rects_by_column(rlist, pw)
-            for x0, y0, x1, y1 in merged:
-                pad_x, pad_y = 4.0, 2.5
-                col_rank = 0 if (x0 < pw * 0.35 and x1 > pw * 0.65) else (1 if (x0 + x1) / 2.0 < pw / 2.0 else 2)
-                regions.append({
-                    "id": pid,
-                    "page": p_idx + 1,
-                    "col": col_rank,
-                    "rect": [
-                        round(max(0.0, (x0 - pad_x) / pw), 4),
-                        round(max(0.0, (y0 - pad_y) / ph), 4),
-                        round(min(1.0, (x1 + pad_x) / pw), 4),
-                        round(min(1.0, (y1 + pad_y) / ph), 4),
-                    ],
-                })
-
-        regions.sort(key=lambda r: (r["page"], r["col"], r["rect"][1], r["rect"][0]))
-        for r in regions:
-            r.pop("col", None)
-
-        # Build bidirectional sentence-level alignment map per item
-        sentence_map: dict[str, dict] = {}
-        for it in items:
-            cid = it["id"]
-            zh_text = it.get("zh") or ""
-            iblocks = item_blocks_by_id.get(cid, [])
-            if not zh_text or not iblocks:
-                continue
-            zh_tokens, zh_cleans = split_zh_tokens(zh_text)
-            if not zh_cleans:
-                continue
-            keep_hd = ("标题" in zh_text[:20])
-            en_sents = _split_en_blocks_to_sentences(iblocks, words_by_page_bno, page_dims, keep_first_heading=keep_hd)
-            if not en_sents:
-                continue
-            manual_align = it.get("sent_align")
-            if isinstance(manual_align, list) and len(manual_align) == len(zh_cleans):
-                zh_to_en = [[int(m) for m in grp if 0 <= int(m) < len(en_sents)] for grp in manual_align]
-            else:
-                zh_to_en = _align_zh_en(zh_cleans, [e["text"] for e in en_sents])
-
-            en_to_zh: list[list[int]] = [[] for _ in range(len(en_sents))]
-            for z_i, e_list in enumerate(zh_to_en):
-                for e_i in e_list:
-                    if 0 <= e_i < len(en_sents) and z_i not in en_to_zh[e_i]:
-                        en_to_zh[e_i].append(z_i)
-            for e_i in range(len(en_sents)):
-                if not en_to_zh[e_i]:
-                    nearest_z = min(
-                        range(len(zh_cleans)),
-                        key=lambda z_i: abs((z_i + 0.5) / len(zh_cleans) - (e_i + 0.5) / len(en_sents)),
+                pblks = [b for b in blks if not in_float(b)]
+                wide_blks = [b for b in pblks if (b[2] - b[0]) > pw * 0.56 and b[0] < mid - 40 and b[2] > mid + 40]
+                right_prose_blks = [b for b in pblks if b[0] > mid - 8 and (b[2] - b[0]) > pw * 0.24]
+                wide_chars = sum(len(b[4]) for b in wide_blks)
+                tot_chars = sum(len(b[4]) for b in pblks)
+                is_onecol = (
+                    len(pblks) > 0
+                    and len(right_prose_blks) < 2
+                    and (
+                        (len(wide_blks) >= 2 and (wide_chars >= tot_chars * 0.35 or len(wide_blks) >= max(2, len(pblks) // 2)))
+                        or (len(right_prose_blks) == 0 and len(wide_blks) >= 1)
                     )
-                    en_to_zh[e_i] = [nearest_z]
-                en_sents[e_i]["zh"] = en_to_zh[e_i]
+                )
 
-            sentence_map[cid] = {
-                "zh_tokens": zh_tokens,
-                "zh_to_en": zh_to_en,
-                "en_sents": en_sents,
-            }
-    finally:
-        doc.close()
+                if is_onecol:
+                    pblks.sort(key=lambda b: (b[1], b[0]))
+                else:
+                    full_top = [b for b in pblks if b[0] < mid - 60 and b[2] > mid + 60 and b[1] < ph * 0.28]
+                    rest = [b for b in pblks if b not in full_top]
+                    left_col = [b for b in rest if (b[0] + b[2]) / 2.0 < mid]
+                    right_col = [b for b in rest if (b[0] + b[2]) / 2.0 >= mid]
+                    full_top.sort(key=lambda b: b[1])
+                    left_col.sort(key=lambda b: b[1])
+                    right_col.sort(key=lambda b: b[1])
+                    pblks = full_top + left_col + right_col
+
+                for b in pblks:
+                    prose_stream.append((p_idx, b))
+
+            item_page_rects: dict[tuple[str, int], list[tuple[float, float, float, float]]] = {}
+            current_id: str | None = None
+            used_prose_ids: set[str] = set()
+            has_title_item = any(pid == "Title" for pid, _ in prose_anchors)
+            title_anc = next((panc for pid, panc in prose_anchors if pid == "Title"), "")
+            p0_ph = page_dims[0][1] if page_dims else 792.0
+            p0_top_fs = [b[7] for p_i, b in prose_stream if p_i == 0 and b[1] < p0_ph * 0.25 and b[7] > 0]
+            max_top_fs = max(p0_top_fs) if p0_top_fs else body_fs
+            title_min_fs = max(body_fs + 1.5, max_top_fs - 1.5)
+            title_matched_fs: float | None = None
+
+            ref_heading_re = re.compile(r"^(?:\d+\.?\s+)?references$")
+
+            for p_idx, b in prose_stream:
+                ntxt = b[5]
+                if len(ntxt) <= 24 and ref_heading_re.match(ntxt):
+                    current_id = None
+                    continue
+
+                if has_title_item and p_idx == 0 and ntxt != "abstract":
+                    anc_hit = bool(title_anc and (ntxt.startswith(title_anc) or (len(title_anc) >= 12 and title_anc in ntxt)))
+                    fs_hit = (
+                        b[1] < p0_ph * 0.22
+                        and b[7] >= title_min_fs
+                        and "anonymous" not in ntxt
+                        and "Title" not in used_prose_ids
+                    )
+                    if anc_hit or fs_hit:
+                        current_id = "Title"
+                        used_prose_ids.add("Title")
+                        title_matched_fs = b[7] if b[7] > 0 else max_top_fs
+                        item_page_rects.setdefault(("Title", p_idx), []).append((b[0], b[1], b[2], b[3]))
+                        item_blocks_by_id.setdefault("Title", []).append((p_idx, b[6]))
+                        continue
+
+                matched_id = None
+                for pid, panc in prose_anchors:
+                    if not panc or pid in used_prose_ids:
+                        continue
+                    if ntxt.startswith(panc) or (len(panc) >= 12 and panc in ntxt):
+                        matched_id = pid
+                        break
+
+                if matched_id is not None:
+                    current_id = matched_id
+                    used_prose_ids.add(matched_id)
+
+                if current_id is not None:
+                    if current_id == "Title":
+                        # Only keep genuine title continuation lines (matching title font size), never author/affiliation blocks
+                        min_cont_fs = max(body_fs + 1.5, (title_matched_fs or max_top_fs) - 1.5)
+                        if p_idx != 0 or b[1] >= p0_ph * 0.24 or "anonymous" in ntxt or b[7] < min_cont_fs:
+                            current_id = None
+                            continue
+                    item_page_rects.setdefault((current_id, p_idx), []).append((b[0], b[1], b[2], b[3]))
+                    item_blocks_by_id.setdefault(current_id, []).append((p_idx, b[6]))
+
+            regions: list[dict] = []
+            for p_idx, fboxes in enumerate(float_boxes_per_page):
+                pw, ph = page_dims[p_idx]
+                for fid, (x0, y0, x1, y1) in fboxes:
+                    regions.append({
+                        "id": fid,
+                        "page": p_idx + 1,
+                        "col": 0,
+                        "rect": [
+                            round(max(0.0, x0 / pw), 4),
+                            round(max(0.0, y0 / ph), 4),
+                            round(min(1.0, x1 / pw), 4),
+                            round(min(1.0, y1 / ph), 4),
+                        ],
+                    })
+
+            for (pid, p_idx), rlist in item_page_rects.items():
+                pw, ph = page_dims[p_idx]
+                merged = _merge_rects_by_column(rlist, pw)
+                for x0, y0, x1, y1 in merged:
+                    pad_x, pad_y = 4.0, 2.5
+                    col_rank = 0 if (x0 < pw * 0.35 and x1 > pw * 0.65) else (1 if (x0 + x1) / 2.0 < pw / 2.0 else 2)
+                    regions.append({
+                        "id": pid,
+                        "page": p_idx + 1,
+                        "col": col_rank,
+                        "rect": [
+                            round(max(0.0, (x0 - pad_x) / pw), 4),
+                            round(max(0.0, (y0 - pad_y) / ph), 4),
+                            round(min(1.0, (x1 + pad_x) / pw), 4),
+                            round(min(1.0, (y1 + pad_y) / ph), 4),
+                        ],
+                    })
+
+            regions.sort(key=lambda r: (r["page"], r["col"], r["rect"][1], r["rect"][0]))
+            for r in regions:
+                r.pop("col", None)
+
+            # Build bidirectional sentence-level alignment map per item
+            sentence_map: dict[str, dict] = {}
+            for it in items:
+                cid = it["id"]
+                zh_text = _safe_str(it.get("zh"))
+                iblocks = item_blocks_by_id.get(cid, [])
+                if not zh_text or not iblocks:
+                    continue
+                zh_tokens, zh_cleans = split_zh_tokens(zh_text)
+                if not zh_cleans:
+                    continue
+                keep_hd = ("标题" in zh_text[:20])
+                en_sents = _split_en_blocks_to_sentences(iblocks, words_by_page_bno, page_dims, keep_first_heading=keep_hd)
+                if not en_sents:
+                    continue
+                manual_zh_to_en = _parse_manual_sent_align(it.get("sent_align"), len(zh_cleans), len(en_sents))
+                if manual_zh_to_en is not None:
+                    zh_to_en = manual_zh_to_en
+                else:
+                    zh_to_en = _align_zh_en(zh_cleans, [e["text"] for e in en_sents])
+
+                en_to_zh: list[list[int]] = [[] for _ in range(len(en_sents))]
+                for z_i, e_list in enumerate(zh_to_en):
+                    for e_i in e_list:
+                        if 0 <= e_i < len(en_sents) and z_i not in en_to_zh[e_i]:
+                            en_to_zh[e_i].append(z_i)
+                for e_i in range(len(en_sents)):
+                    if not en_to_zh[e_i]:
+                        nearest_z = min(
+                            range(len(zh_cleans)),
+                            key=lambda z_i: abs((z_i + 0.5) / len(zh_cleans) - (e_i + 0.5) / len(en_sents)),
+                        )
+                        en_to_zh[e_i] = [nearest_z]
+                    en_sents[e_i]["zh"] = en_to_zh[e_i]
+
+                sentence_map[cid] = {
+                    "zh_tokens": zh_tokens,
+                    "zh_to_en": zh_to_en,
+                    "en_sents": en_sents,
+                }
+        finally:
+            doc.close()
 
     result = (regions, sentence_map)
-    with _cache_lock:
-        for k in [k for k in _region_cache if k[0] == pdf_path.name and k != key]:
-            del _region_cache[k]
-        _region_cache[key] = result
+    if stable:
+        with _cache_lock:
+            _region_cache.evict_where(lambda k: k[0] == pdf_key and k != key)
+            _region_cache[key] = result
     return result
 
 
+def list_pdfs_in(paper_dir: Path) -> list[Path]:
+    """Return sorted PDF Paths inside paper_dir (case-insensitive, blocking escaping symlinks)."""
+    try:
+        root = Path(paper_dir).resolve()
+        if not root.exists() or not root.is_dir():
+            return []
+        entries: list[Path] = []
+        for p in root.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".pdf":
+                continue
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if root not in rp.parents:
+                continue
+            entries.append(rp)
+    except OSError:
+        return []
+    return sorted(entries, key=lambda p: p.name.lower())
+
+
 def list_pdfs() -> list[str]:
-    pdfs = sorted(
-        [p.name for p in PAPER_DIR.glob("*.pdf") if p.is_file()],
-        key=lambda name: (0 if name == DEFAULT_FILE else 1, name.lower()),
-    )
-    return pdfs
+    names = [p.name for p in list_pdfs_in(PAPER_DIR)]
+    return sorted(names, key=lambda name: (0 if name == DEFAULT_FILE else 1, name.lower()))
 
 
 def resolve_pdf(name: str | None) -> Path:
+    if name is not None:
+        if not isinstance(name, str):
+            raise ValueError("Invalid file parameter")
+        if "/" in name or "\\" in name or ".." in name or "\x00" in name:
+            raise ValueError("Invalid file parameter")
     pdfs = list_pdfs()
-    chosen = name if name in pdfs else (DEFAULT_FILE if DEFAULT_FILE in pdfs else (pdfs[0] if pdfs else DEFAULT_FILE))
+    if not pdfs:
+        if DEFAULT_FILE:
+            candidate = (PAPER_DIR / DEFAULT_FILE).resolve()
+            if PAPER_DIR.resolve() in candidate.parents and candidate.is_file():
+                return candidate
+        raise FileNotFoundError(f"No PDF files found in directory: {PAPER_DIR.name}")
+    chosen = name if name in pdfs else (DEFAULT_FILE if DEFAULT_FILE in pdfs else pdfs[0])
     path = (PAPER_DIR / chosen).resolve()
     if PAPER_DIR.resolve() not in path.parents:
-        raise FileNotFoundError("Invalid path")
-    if not path.exists():
+        raise FileNotFoundError("Invalid PDF path")
+    if not path.is_file():
         raise FileNotFoundError(f"PDF not found: {chosen}")
     return path
 
 
-def resolve_zh_path(pdf_path: Path) -> Path | None:
-    if EXPLICIT_ZH_PATH is not None and EXPLICIT_ZH_PATH.exists():
-        return EXPLICIT_ZH_PATH
-    stem = pdf_path.stem
+def _peek_zh_target_file(zh_path: Path) -> str | None:
+    try:
+        raw = json.loads(zh_path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            f = raw.get("file")
+            if isinstance(f, str) and f.strip():
+                return f.strip()
+    except Exception:
+        pass
+    return None
+
+
+def resolve_zh_path_for(
+    pdf_path: Path,
+    explicit_zh: Path | None = None,
+    *,
+    default_file: str | None = None,
+) -> Path | None:
+    pdf_p = Path(pdf_path).resolve()
+    if explicit_zh is not None:
+        ez = Path(explicit_zh).resolve()
+        if ez.is_file():
+            if default_file and pdf_p.name == default_file:
+                return ez
+            tf = _peek_zh_target_file(ez)
+            if tf is not None and tf == pdf_p.name:
+                return ez
+            if not default_file and tf is None and len(list_pdfs_in(pdf_p.parent)) <= 1:
+                return ez
+    stem = pdf_p.stem
     candidates = [
-        pdf_path.parent / ".paper_viewer" / f"{stem}_zh.json",
-        pdf_path.parent / f"{stem}_zh.json",
+        pdf_p.parent / ".paper_viewer" / f"{stem}_zh.json",
+        pdf_p.parent / f"{stem}_zh.json",
         Path(__file__).resolve().parent / "companions" / f"{stem}_zh.json",
     ]
     for c in candidates:
-        if c.exists():
-            return c
+        if c.is_file():
+            return c.resolve()
     return None
+
+
+def resolve_zh_path(pdf_path: Path) -> Path | None:
+    return resolve_zh_path_for(pdf_path, EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None)
+
+
+def _sanitize_zh_items(raw_items: Any) -> tuple[list[dict], list[str]]:
+    if raw_items is None:
+        return [], ["'items' field is null; expected a list."]
+    if not isinstance(raw_items, list):
+        raise ValueError("Companion JSON 'items' must be a list")
+    cleaned: list[dict] = []
+    warnings: list[str] = []
+    for idx, it in enumerate(raw_items):
+        if not isinstance(it, dict):
+            warnings.append(f"Skipped invalid item at index {idx} (expected object)")
+            continue
+        raw_id = it.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            warnings.append(f"Skipped item at index {idx} missing valid string 'id'")
+            continue
+        item = dict(it)
+        item["id"] = raw_id.strip()
+        try:
+            pg = int(item.get("page", 1))
+            item["page"] = pg if pg >= 1 else 1
+        except (TypeError, ValueError):
+            item["page"] = 1
+        for k in ("lines", "section", "title", "anchor", "en_preview", "zh"):
+            if k in item:
+                item[k] = _safe_str(item[k])
+        if "kind" in item and item["kind"] is not None:
+            item["kind"] = _safe_str(item["kind"])
+        item["is_todo"] = bool(item.get("is_todo", False))
+        cleaned.append(item)
+    return cleaned, warnings
+
+
+def _load_zh_json(zh_path: Path) -> tuple[dict | None, str | None]:
+    try:
+        raw = json.loads(zh_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return None, str(exc)
+    if not isinstance(raw, dict):
+        return None, "Companion JSON root must be a JSON object"
+    if "items" in raw and not isinstance(raw.get("items"), list):
+        return None, "Companion JSON 'items' must be a list"
+    return raw, None
+
+
+def _call_tex_path_for(pdf_path: Path, tex_hint: str | None = None, base_dir: Path | None = None) -> Path:
+    hint = tex_hint.strip() if isinstance(tex_hint, str) and tex_hint.strip() else None
+    try:
+        sig = inspect.signature(paper_lock.tex_path_for)
+        if "tex_hint" in sig.parameters:
+            return paper_lock.tex_path_for(pdf_path, tex_hint=hint, base_dir=base_dir)
+    except Exception:
+        pass
+    if hint:
+        cand = Path(hint)
+        if not cand.is_absolute():
+            cand = (base_dir or pdf_path.parent) / cand
+        try:
+            rc = cand.resolve()
+            if rc.is_file():
+                return rc
+        except OSError:
+            pass
+    return paper_lock.tex_path_for(pdf_path)
+
+
+def _resolve_tex_metadata(pdf_path: Path, zh_path: Path | None = None, raw_zh: dict | None = None) -> tuple[Path, str, str]:
+    tex_hint = raw_zh.get("tex") if isinstance(raw_zh, dict) else None
+    base_dir = zh_path.parent if zh_path is not None else pdf_path.parent
+    tex_p = _call_tex_path_for(pdf_path, tex_hint=tex_hint, base_dir=base_dir)
+    if tex_p.is_file():
+        rp = tex_p.resolve()
+        try:
+            uri = rp.as_uri()
+        except ValueError:
+            uri = ""
+        return rp, str(rp), uri
+    return tex_p, "", ""
+
+
+def _call_load_locks(pdf_path: Path) -> dict:
+    with _locks_io_lock:
+        if hasattr(paper_lock, "get_locks_for_pdf"):
+            try:
+                return paper_lock.get_locks_for_pdf(pdf_path)
+            except TypeError:
+                pass
+        try:
+            sig = inspect.signature(paper_lock.load_locks)
+            if "strict" in sig.parameters:
+                return paper_lock.load_locks(pdf_path, strict=False)
+        except Exception:
+            pass
+        return paper_lock.load_locks(pdf_path)
+
+
+def _call_update_locks_for_pdf(
+    pdf_path: Path,
+    items: list[dict],
+    action: str,
+    ids: list[str],
+    mode: str | None,
+    tex_path: Path | None = None,
+) -> dict:
+    with _locks_io_lock:
+        sig = inspect.signature(paper_lock.update_locks_for_pdf)
+        if "tex_path" in sig.parameters:
+            return paper_lock.update_locks_for_pdf(
+                pdf_path,
+                action=action,
+                ids=ids,
+                mode=mode,
+                items=items,
+                tex_path=tex_path,
+            )
+        return paper_lock.update_locks_for_pdf(pdf_path, items, action=action, ids=ids, mode=mode)
+
+
+def get_meta_for(
+    pdf_path: Path,
+    *,
+    paper_dir: Path | None = None,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    pdir = Path(paper_dir).resolve() if paper_dir is not None else path.parent
+    pdf_key = str(path)
+    st = path.stat()
+    key = (pdf_key, st.st_mtime_ns, st.st_size)
+
+    with _cache_lock:
+        cached = _meta_cache.get(key)
+
+    if cached is not None:
+        base_info = dict(cached)
+    else:
+        pdf_bytes, mtime, snap_ns, snap_size, stable = _read_pdf_snapshot(path)
+        key = (pdf_key, snap_ns, snap_size)
+
+        with _mupdf_lock:
+            doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                pages = [{"w": round(float(p.rect.width) or 1.0, 1), "h": round(float(p.rect.height) or 1.0, 1)} for p in doc]
+                toc = [{"level": lvl, "title": title, "page": page} for lvl, title, page in doc.get_toc()]
+                try:
+                    named_dests = doc.resolve_names() or {}
+                except Exception:
+                    named_dests = {}
+                links_per_page: list[list[dict]] = []
+                n_pages = len(doc)
+                for p in doc:
+                    pw, ph = float(p.rect.width) or 1.0, float(p.rect.height) or 1.0
+                    plinks: list[dict] = []
+                    for lnk in p.get_links():
+                        fr = lnk.get("from")
+                        if not fr:
+                            continue
+                        rect_n = [
+                            round(max(0.0, fr.x0 / pw), 4),
+                            round(max(0.0, fr.y0 / ph), 4),
+                            round(min(1.0, fr.x1 / pw), 4),
+                            round(min(1.0, fr.y1 / ph), 4),
+                        ]
+                        kind = lnk.get("kind")
+                        if kind == pymupdf.LINK_URI and lnk.get("uri"):
+                            uri = str(lnk["uri"]).strip()
+                            if uri.lower().startswith(("http://", "https://", "mailto:")):
+                                plinks.append({"r": rect_n, "t": "uri", "u": uri})
+                        elif kind in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED):
+                            dst_p = lnk.get("page")
+                            to_pt = lnk.get("to")
+                            ndest = str(lnk.get("nameddest") or "")
+                            is_pdf_bottom_up = (kind == pymupdf.LINK_NAMED)
+                            if (dst_p is None or dst_p < 0) and ndest and ndest in named_dests:
+                                resolved = named_dests[ndest]
+                                dst_p = resolved.get("page")
+                                to_pt = resolved.get("to")
+                                is_pdf_bottom_up = True
+                            if isinstance(dst_p, int) and 0 <= dst_p < n_pages:
+                                dpw = float(doc[dst_p].rect.width) or 1.0
+                                dph = float(doc[dst_p].rect.height) or 1.0
+                                tx, ty = 0.0, 0.0
+                                if to_pt is not None:
+                                    try:
+                                        raw_x = float(to_pt.x) if hasattr(to_pt, "x") else float(to_pt[0])
+                                        raw_y = float(to_pt.y) if hasattr(to_pt, "y") else float(to_pt[1])
+                                        tx = max(0.0, min(1.0, raw_x / dpw))
+                                        y_top = (dph - raw_y) if is_pdf_bottom_up else raw_y
+                                        ty = max(0.0, min(1.0, y_top / dph))
+                                    except Exception:
+                                        tx, ty = 0.0, 0.0
+                                entry = {"r": rect_n, "t": "goto", "p": dst_p + 1, "x": round(tx, 4), "y": round(ty, 4)}
+                                if ndest:
+                                    entry["d"] = ndest
+                                plinks.append(entry)
+                    links_per_page.append(plinks)
+                base_info = {
+                    "file": path.name,
+                    "pdf_path": str(path),
+                    "page_count": n_pages,
+                    "mtime": mtime,
+                    "mtime_str": time.strftime("%H:%M:%S", time.localtime(mtime)),
+                    "pages": pages,
+                    "sizes": pages,
+                    "toc": toc,
+                    "links": links_per_page,
+                }
+            finally:
+                doc.close()
+
+        if stable:
+            with _cache_lock:
+                _meta_cache.evict_where(lambda k: k[0] == pdf_key and k != key)
+                _page_cache.evict_where(lambda k: k[0] == pdf_key and (k[1], k[2]) != (snap_ns, snap_size))
+                _text_cache.evict_where(lambda k: k[0] == pdf_key and k != key)
+                _meta_cache[key] = dict(base_info)
+
+    sibling_names = [p.name for p in list_pdfs_in(pdir)]
+    if default_file:
+        sibling_names.sort(key=lambda name: (0 if name == default_file else 1, name.lower()))
+    elif path.name in sibling_names:
+        sibling_names.sort(key=lambda name: (0 if name == path.name else 1, name.lower()))
+
+    zh_path = resolve_zh_path_for(path, explicit_zh, default_file=default_file)
+    raw_zh = None
+    if zh_path is not None and zh_path.is_file():
+        loaded, err = _load_zh_json(zh_path)
+        if err is None and loaded is not None:
+            tf = _safe_str(loaded.get("file") or path.name).strip()
+            if not tf or tf == path.name:
+                raw_zh = loaded
+    tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+
+    base_info["paper_dir"] = str(pdir)
+    base_info["files"] = sibling_names
+    base_info["tex_path"] = tex_path_str
+    base_info["tex_uri"] = tex_uri
+    base_info["tex_mtime"] = tex_p.stat().st_mtime if tex_p.is_file() else 0.0
+    return base_info
 
 
 def get_meta(filename: str | None) -> dict:
     path = resolve_pdf(filename)
-    mtime = path.stat().st_mtime
-    key = (path.name, mtime)
-    with _cache_lock:
-        if key in _meta_cache:
-            data = dict(_meta_cache[key])
-            data["files"] = list_pdfs()
-            return data
-
-    doc = pymupdf.open(path)
-    try:
-        pages = [{"w": round(p.rect.width, 1), "h": round(p.rect.height, 1)} for p in doc]
-        toc = [{"level": lvl, "title": title, "page": page} for lvl, title, page in doc.get_toc()]
-        try:
-            named_dests = doc.resolve_names() or {}
-        except Exception:
-            named_dests = {}
-        links_per_page: list[list[dict]] = []
-        n_pages = len(doc)
-        for p in doc:
-            pw, ph = float(p.rect.width) or 1.0, float(p.rect.height) or 1.0
-            plinks: list[dict] = []
-            for lnk in p.get_links():
-                fr = lnk.get("from")
-                if not fr:
-                    continue
-                rect_n = [
-                    round(max(0.0, fr.x0 / pw), 4),
-                    round(max(0.0, fr.y0 / ph), 4),
-                    round(min(1.0, fr.x1 / pw), 4),
-                    round(min(1.0, fr.y1 / ph), 4),
-                ]
-                kind = lnk.get("kind")
-                if kind == pymupdf.LINK_URI and lnk.get("uri"):
-                    uri = str(lnk["uri"]).strip()
-                    if uri.startswith(("http://", "https://", "mailto:")):
-                        plinks.append({"r": rect_n, "t": "uri", "u": uri})
-                elif kind in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED):
-                    dst_p = lnk.get("page")
-                    to_pt = lnk.get("to")
-                    ndest = str(lnk.get("nameddest") or "")
-                    is_pdf_bottom_up = (kind == pymupdf.LINK_NAMED)
-                    if (dst_p is None or dst_p < 0) and ndest and ndest in named_dests:
-                        resolved = named_dests[ndest]
-                        dst_p = resolved.get("page")
-                        to_pt = resolved.get("to")
-                        is_pdf_bottom_up = True
-                    if isinstance(dst_p, int) and 0 <= dst_p < n_pages:
-                        dpw = float(doc[dst_p].rect.width) or 1.0
-                        dph = float(doc[dst_p].rect.height) or 1.0
-                        tx, ty = 0.0, 0.0
-                        if to_pt is not None:
-                            try:
-                                raw_x = float(to_pt.x) if hasattr(to_pt, "x") else float(to_pt[0])
-                                raw_y = float(to_pt.y) if hasattr(to_pt, "y") else float(to_pt[1])
-                                tx = max(0.0, min(1.0, raw_x / dpw))
-                                y_top = (dph - raw_y) if is_pdf_bottom_up else raw_y
-                                ty = max(0.0, min(1.0, y_top / dph))
-                            except Exception:
-                                tx, ty = 0.0, 0.0
-                        entry = {"r": rect_n, "t": "goto", "p": dst_p + 1, "x": round(tx, 4), "y": round(ty, 4)}
-                        if ndest:
-                            entry["d"] = ndest
-                        plinks.append(entry)
-            links_per_page.append(plinks)
-        info = {
-            "file": path.name,
-            "files": list_pdfs(),
-            "page_count": n_pages,
-            "mtime": mtime,
-            "mtime_str": time.strftime("%H:%M:%S", time.localtime(mtime)),
-            "pages": pages,
-            "toc": toc,
-            "links": links_per_page,
-        }
-    finally:
-        doc.close()
-
-    with _cache_lock:
-        for k in [k for k in _meta_cache if k[0] == path.name and k[1] != mtime]:
-            del _meta_cache[k]
-        for k in [k for k in _page_cache if k[0] == path.name and k[1] != mtime]:
-            del _page_cache[k]
-        for k in [k for k in _text_cache if k[0] == path.name and k[1] != mtime]:
-            del _text_cache[k]
-        _meta_cache[key] = info
-    return info
+    return get_meta_for(path, paper_dir=PAPER_DIR, explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None)
 
 
-def get_text_layer(filename: str | None) -> dict:
-    path = resolve_pdf(filename)
-    mtime = path.stat().st_mtime
-    key = (path.name, mtime)
+def _get_text_layer_full(pdf_path: Path) -> dict:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    pdf_key = str(path)
+    st = path.stat()
+    key = (pdf_key, st.st_mtime_ns, st.st_size)
     with _cache_lock:
         cached = _text_cache.get(key)
         if cached is not None:
             return cached
 
-    doc = pymupdf.open(path)
+    pdf_bytes, mtime, snap_ns, snap_size, stable = _read_pdf_snapshot(path)
+    key = (pdf_key, snap_ns, snap_size)
+
     pages_out: list[dict] = []
-    try:
-        for page in doc:
-            pw, ph = float(page.rect.width), float(page.rect.height)
-            mid = pw / 2.0
-            words = page.get_text("words")
-            by_line: dict[tuple[int, int], list[tuple]] = {}
-            for wx0, wy0, wx1, wy1, wstr, bno, lno, wno in words:
-                if _is_margin_line_number(wx0, wx1, str(wstr), pw):
-                    continue
-                by_line.setdefault((int(bno), int(lno)), []).append(
-                    (float(wx0), float(wy0), float(wx1), float(wy1), str(wstr), int(wno))
-                )
+    with _mupdf_lock:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            for page in doc:
+                pw = float(page.rect.width) or 1.0
+                ph = float(page.rect.height) or 1.0
+                mid = pw / 2.0
 
-            raw_runs: list[tuple[float, float, float, float, str, int, int]] = []
-            for (bno, lno), wl in by_line.items():
-                wl.sort(key=lambda w: w[5])
-                cur = [wl[0]]
-                for w in wl[1:]:
-                    if w[0] - cur[-1][2] > 14.0:
-                        rx0 = min(x[0] for x in cur)
-                        ry0 = min(x[1] for x in cur)
-                        rx1 = max(x[2] for x in cur)
-                        ry1 = max(x[3] for x in cur)
-                        raw_runs.append((rx0, ry0, rx1, ry1, " ".join(x[4] for x in cur), bno, lno))
-                        cur = [w]
-                    else:
-                        cur.append(w)
-                rx0 = min(x[0] for x in cur)
-                ry0 = min(x[1] for x in cur)
-                rx1 = max(x[2] for x in cur)
-                ry1 = max(x[3] for x in cur)
-                raw_runs.append((rx0, ry0, rx1, ry1, " ".join(x[4] for x in cur), bno, lno))
+                dict_blks = page.get_text("dict").get("blocks", [])
+                horiz_spans_for_margin: list[tuple[float, str]] = []
+                horiz_lines: list[tuple[int, int, list[tuple[float, float, float, float, str]]]] = []
+                for db in dict_blks:
+                    if db.get("type") != 0:
+                        continue
+                    bno = int(db.get("number", 0))
+                    for lno, ln in enumerate(db.get("lines", [])):
+                        ldir = ln.get("dir", (1.0, 0.0))
+                        dx = float(ldir[0]) if len(ldir) >= 1 else 1.0
+                        if abs(dx) < 0.7:
+                            continue
+                        span_items: list[tuple[float, float, float, float, str]] = []
+                        for sp in ln.get("spans", []):
+                            stxt = str(sp.get("text") or "")
+                            if not stxt.strip():
+                                continue
+                            sb = sp.get("bbox")
+                            if not sb or len(sb) != 4:
+                                continue
+                            sx0, sy0, sx1, sy1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                            span_items.append((sx0, sy0, sx1, sy1, stxt))
+                            horiz_spans_for_margin.append((sx0, stxt))
+                        if span_items:
+                            horiz_lines.append((bno, lno, span_items))
 
-            wide_cnt = sum(1 for r in raw_runs if (r[2] - r[0]) > pw * 0.56 and r[0] < mid - 40 and r[2] > mid + 40)
-            right_prose_cnt = sum(1 for r in raw_runs if r[0] > mid - 8 and (r[2] - r[0]) > pw * 0.24)
-            is_onecol = len(raw_runs) > 0 and wide_cnt >= 3 and right_prose_cnt < 3
-            if is_onecol:
-                raw_runs.sort(key=lambda r: (round(r[1], 1), r[0]))
-            else:
-                top_full = [r for r in raw_runs if r[0] < mid - 55 and r[2] > mid + 55 and r[1] < ph * 0.28]
-                top_set = set(range(len(raw_runs)))
-                top_ids = {i for i, r in enumerate(raw_runs) if r[0] < mid - 55 and r[2] > mid + 55 and r[1] < ph * 0.28}
-                rest = [raw_runs[i] for i in top_set - top_ids]
-                left_c = [r for r in rest if (r[0] + r[2]) / 2.0 < mid]
-                right_c = [r for r in rest if (r[0] + r[2]) / 2.0 >= mid]
-                top_full.sort(key=lambda r: (round(r[1], 1), r[0]))
-                left_c.sort(key=lambda r: (round(r[1], 1), r[0]))
-                right_c.sort(key=lambda r: (round(r[1], 1), r[0]))
-                raw_runs = top_full + left_c + right_c
+                body_left_x = _estimate_body_left_x(horiz_spans_for_margin, pw)
 
-            compact_runs: list[list] = []
-            for idx, r in enumerate(raw_runs):
-                rx0, ry0, rx1, ry1, rtxt, bno, _lno = r
-                sep = " "
-                if idx + 1 < len(raw_runs):
-                    nxt = raw_runs[idx + 1]
-                    if nxt[5] != bno or abs(nxt[1] - ry0) > 22.0:
-                        sep = "\n"
-                compact_runs.append([
-                    round(rx0, 2),
-                    round(ry0, 2),
-                    round(max(1.0, rx1 - rx0), 2),
-                    round(max(4.0, ry1 - ry0), 2),
-                    rtxt,
-                    sep,
-                ])
-            pages_out.append({"w": round(pw, 2), "h": round(ph, 2), "runs": compact_runs})
-    finally:
-        doc.close()
+                raw_runs: list[tuple[float, float, float, float, str, int, int]] = []
+                for bno, lno, spans in horiz_lines:
+                    filtered_spans = [
+                        sp for sp in spans
+                        if not _is_margin_line_number(sp[0], sp[2], sp[4], pw, body_left_x)
+                    ]
+                    if not filtered_spans:
+                        continue
+                    filtered_spans.sort(key=lambda s: s[0])
+
+                    def _flush_spans(grp: list[tuple[float, float, float, float, str]]) -> None:
+                        rx0 = min(x[0] for x in grp)
+                        ry0 = min(x[1] for x in grp)
+                        rx1 = max(x[2] for x in grp)
+                        ry1 = max(x[3] for x in grp)
+                        if (ry1 - ry0) > (rx1 - rx0) * 1.8 and (ry1 - ry0) > 20.0:
+                            return
+                        parts: list[str] = []
+                        prev_x1: float | None = None
+                        for sx0, _sy0, sx1, _sy1, stxt in grp:
+                            if prev_x1 is not None:
+                                gap = sx0 - prev_x1
+                                if gap > 1.2 and parts and not parts[-1].endswith(" ") and not stxt.startswith(" "):
+                                    parts.append(" ")
+                            parts.append(stxt)
+                            prev_x1 = sx1
+                        rtxt = "".join(parts).strip()
+                        if rtxt:
+                            raw_runs.append((rx0, ry0, rx1, ry1, rtxt, bno, lno))
+
+                    cur = [filtered_spans[0]]
+                    for sp in filtered_spans[1:]:
+                        if sp[0] - cur[-1][2] > 14.0:
+                            _flush_spans(cur)
+                            cur = [sp]
+                        else:
+                            cur.append(sp)
+                    _flush_spans(cur)
+
+                wide_cnt = sum(1 for r in raw_runs if (r[2] - r[0]) > pw * 0.56 and r[0] < mid - 40 and r[2] > mid + 40)
+                right_prose_cnt = sum(1 for r in raw_runs if r[0] > mid - 8 and (r[2] - r[0]) > pw * 0.24)
+                is_onecol = len(raw_runs) > 0 and wide_cnt >= 3 and right_prose_cnt < 3
+                if is_onecol:
+                    raw_runs.sort(key=lambda r: (round(r[1], 1), r[0]))
+                else:
+                    top_ids = {
+                        i for i, r in enumerate(raw_runs)
+                        if r[0] < mid - 55 and r[2] > mid + 55 and r[1] < ph * 0.28
+                    }
+                    top_full = [raw_runs[i] for i in top_ids]
+                    rest = [raw_runs[i] for i in range(len(raw_runs)) if i not in top_ids]
+                    left_c = [r for r in rest if (r[0] + r[2]) / 2.0 < mid]
+                    right_c = [r for r in rest if (r[0] + r[2]) / 2.0 >= mid]
+                    top_full.sort(key=lambda r: (round(r[1], 1), r[0]))
+                    left_c.sort(key=lambda r: (round(r[1], 1), r[0]))
+                    right_c.sort(key=lambda r: (round(r[1], 1), r[0]))
+                    raw_runs = top_full + left_c + right_c
+
+                compact_runs: list[list] = []
+                for idx, r in enumerate(raw_runs):
+                    rx0, ry0, rx1, ry1, rtxt, bno, _lno = r
+                    sep = " "
+                    if idx + 1 < len(raw_runs):
+                        nxt = raw_runs[idx + 1]
+                        if nxt[5] != bno or abs(nxt[1] - ry0) > 22.0:
+                            sep = "\n"
+                    compact_runs.append([
+                        round(rx0, 2),
+                        round(ry0, 2),
+                        round(max(1.0, rx1 - rx0), 2),
+                        round(max(4.0, ry1 - ry0), 2),
+                        rtxt,
+                        sep,
+                    ])
+                pages_out.append({"w": round(pw, 2), "h": round(ph, 2), "runs": compact_runs})
+        finally:
+            doc.close()
 
     res = {"file": path.name, "mtime": mtime, "pages": pages_out}
-    with _cache_lock:
-        _text_cache[key] = res
+    if stable:
+        with _cache_lock:
+            _text_cache.evict_where(lambda k: k[0] == pdf_key and k != key)
+            _text_cache[key] = res
     return res
 
 
-def get_zh_companion(filename: str | None) -> dict:
-    pdf_path = resolve_pdf(filename)
-    pdf_mtime = pdf_path.stat().st_mtime
-    resolved_name = pdf_path.name
-    zh_path = resolve_zh_path(pdf_path)
-    if zh_path is None or not zh_path.exists():
+def get_text_layer_for(pdf_path: Path, page_idx: int | None = None) -> dict:
+    full = _get_text_layer_full(pdf_path)
+    if page_idx is None:
+        return full
+    idx = int(page_idx)
+    pages = full["pages"]
+    if idx < 0 or idx >= len(pages):
+        raise IndexError("Page out of range")
+    pg = pages[idx]
+    return {
+        "page": idx,
+        "w": pg["w"],
+        "h": pg["h"],
+        "runs": pg["runs"],
+        "file": full["file"],
+        "mtime": full["mtime"],
+    }
+
+
+def get_text_layer(filename: str | None) -> dict:
+    return get_text_layer_for(resolve_pdf(filename), page_idx=None)
+
+
+def get_zh_for(
+    pdf_path: Path,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    pdf_st = path.stat()
+    pdf_mtime = pdf_st.st_mtime
+    resolved_name = path.name
+    zh_path = resolve_zh_path_for(path, explicit_zh, default_file=default_file)
+
+    lp = paper_lock.lock_path_for(path)
+    locks_mtime = lp.stat().st_mtime if lp.exists() else 0.0
+    ldata = _call_load_locks(path)
+    locks_dict = ldata.get("locks") or {}
+    locked_set = set(locks_dict.keys())
+    lock_mode = ldata.get("mode", "deny")
+    fallback_tex_p, fallback_tex_path, fallback_tex_uri = _resolve_tex_metadata(path, None, None)
+
+    if zh_path is None or not zh_path.is_file():
         return {
             "available": False,
+            "file": resolved_name,
+            "pdf_path": str(path),
+            "zh_path": "",
+            "tex": fallback_tex_p.name,
+            "tex_path": fallback_tex_path,
+            "tex_uri": fallback_tex_uri,
+            "title_zh": "",
             "mtime": 0,
             "pdf_mtime": pdf_mtime,
+            "locks_mtime": locks_mtime,
+            "lock_mode": lock_mode,
+            "mode": lock_mode,
+            "locks": locks_dict,
+            "locked_ids": sorted(locked_set),
             "mtime_str": "--:--:--",
-            "note": f"未找到 {pdf_path.stem}_zh.json（可用 --zh 指定路径）",
+            "note": f"未找到 {path.stem}_zh.json（可用 --zh 指定路径）",
+            "error": None,
+            "warnings": [],
             "items": [],
             "regions": [],
+            "sentences": {},
         }
-    mtime = zh_path.stat().st_mtime
-    try:
-        raw = json.loads(zh_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return {"available": False, "mtime": mtime, "pdf_mtime": pdf_mtime, "mtime_str": "--:--:--", "error": str(exc), "items": [], "regions": []}
 
-    target_file = raw.get("file", resolved_name)
+    mtime = zh_path.stat().st_mtime
+    raw, err = _load_zh_json(zh_path)
+    if err is not None or raw is None:
+        return {
+            "available": False,
+            "file": resolved_name,
+            "pdf_path": str(path),
+            "zh_path": str(zh_path),
+            "tex": fallback_tex_p.name,
+            "tex_path": fallback_tex_path,
+            "tex_uri": fallback_tex_uri,
+            "title_zh": "",
+            "mtime": mtime,
+            "pdf_mtime": pdf_mtime,
+            "locks_mtime": locks_mtime,
+            "lock_mode": lock_mode,
+            "mode": lock_mode,
+            "locks": locks_dict,
+            "locked_ids": sorted(locked_set),
+            "mtime_str": "--:--:--",
+            "note": None,
+            "error": err or "Invalid companion JSON",
+            "warnings": [],
+            "items": [],
+            "regions": [],
+            "sentences": {},
+        }
+
+    target_file = _safe_str(raw.get("file") or resolved_name).strip()
     if target_file and resolved_name != target_file:
         return {
             "available": False,
+            "file": resolved_name,
+            "pdf_path": str(path),
+            "zh_path": str(zh_path),
+            "tex": fallback_tex_p.name,
+            "tex_path": fallback_tex_path,
+            "tex_uri": fallback_tex_uri,
+            "title_zh": "",
             "mtime": mtime,
             "pdf_mtime": pdf_mtime,
+            "locks_mtime": locks_mtime,
+            "lock_mode": lock_mode,
+            "mode": lock_mode,
+            "locks": locks_dict,
+            "locked_ids": sorted(locked_set),
             "mtime_str": time.strftime("%H:%M:%S", time.localtime(mtime)),
             "note": f"当前中文对照对应 {target_file}",
+            "error": None,
+            "warnings": [],
             "items": [],
             "regions": [],
+            "sentences": {},
         }
 
-    items = [dict(it) for it in raw.get("items", [])]
-    regions, sentence_map = build_regions(pdf_path, pdf_mtime, mtime, items)
-    lp = paper_lock.lock_path_for(pdf_path)
-    locks_mtime = lp.stat().st_mtime if lp.exists() else 0.0
-    ldata = paper_lock.load_locks(pdf_path)
-    locked_set = set((ldata.get("locks") or {}).keys())
+    items, item_warnings = _sanitize_zh_items(raw.get("items", []))
+    regions, sentence_map = build_regions(
+        path,
+        pdf_mtime,
+        mtime,
+        items,
+        pdf_cache_ver=(pdf_st.st_mtime_ns, pdf_st.st_size),
+    )
+    tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw)
     primary_page: dict[str, int] = {}
     for r in regions:
         primary_page.setdefault(r["id"], r["page"])
@@ -935,87 +1517,561 @@ def get_zh_companion(filename: str | None) -> dict:
     return {
         "available": True,
         "file": resolved_name,
-        "title_zh": raw.get("title_zh", ""),
+        "pdf_path": str(path),
+        "zh_path": str(zh_path),
+        "tex": tex_p.name,
+        "tex_path": tex_path_str,
+        "tex_uri": tex_uri,
+        "title_zh": _safe_str(raw.get("title_zh")),
         "mtime": mtime,
         "pdf_mtime": pdf_mtime,
         "locks_mtime": locks_mtime,
-        "lock_mode": ldata.get("mode", "deny"),
+        "lock_mode": lock_mode,
+        "mode": lock_mode,
+        "locks": locks_dict,
         "locked_ids": sorted(locked_set),
         "mtime_str": time.strftime("%H:%M:%S", time.localtime(mtime)),
+        "note": None,
+        "error": None,
+        "warnings": item_warnings,
         "items": items,
         "regions": regions,
+        "sentences": sentence_map,
     }
 
 
-def render_page_svg(filename: str | None, page_idx: int) -> tuple[bytes, float]:
-    path = resolve_pdf(filename)
-    mtime = path.stat().st_mtime
-    key = (path.name, mtime, page_idx, "svg")
+def get_zh_companion(filename: str | None) -> dict:
+    return get_zh_for(resolve_pdf(filename), explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None)
+
+
+def _render_page_svg_bytes(pdf_path: Path, page_idx: int) -> tuple[bytes, float]:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    pdf_key = str(path)
+    st = path.stat()
+    key = (pdf_key, st.st_mtime_ns, st.st_size, page_idx, "svg")
     with _cache_lock:
         cached = _page_cache.get(key)
         if cached is not None:
-            return cached, mtime
+            return cached, st.st_mtime
 
-    doc = pymupdf.open(path)
-    try:
-        if page_idx < 0 or page_idx >= len(doc):
-            raise IndexError("Page out of range")
-        page = doc[page_idx]
-        svg_str = page.get_svg_image(matrix=pymupdf.Identity, text_as_path=True)
-        svg_bytes = svg_str.encode("utf-8")
-    finally:
-        doc.close()
+    pdf_bytes, mtime, snap_ns, snap_size, stable = _read_pdf_snapshot(path)
+    key = (pdf_key, snap_ns, snap_size, page_idx, "svg")
 
-    with _cache_lock:
-        _page_cache[key] = svg_bytes
+    with _mupdf_lock:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            if page_idx < 0 or page_idx >= len(doc):
+                raise IndexError("Page out of range")
+            page = doc[page_idx]
+            svg_str = page.get_svg_image(matrix=pymupdf.Identity, text_as_path=True)
+            svg_bytes = svg_str.encode("utf-8")
+        finally:
+            doc.close()
+
+    if stable:
+        with _cache_lock:
+            _page_cache.evict_where(lambda k: k[0] == pdf_key and (k[1], k[2]) != (snap_ns, snap_size))
+            _page_cache[key] = svg_bytes
     return svg_bytes, mtime
 
 
-def render_page_png(filename: str | None, page_idx: int) -> tuple[bytes, float]:
-    path = resolve_pdf(filename)
-    mtime = path.stat().st_mtime
-    key = (path.name, mtime, page_idx, "png")
+def render_page_svg_for(pdf_path: Path, page_idx: int) -> str:
+    svg_bytes, _ = _render_page_svg_bytes(pdf_path, int(page_idx))
+    return svg_bytes.decode("utf-8")
+
+
+def render_page_svg(filename: str | None, page_idx: int) -> tuple[bytes, float]:
+    return _render_page_svg_bytes(resolve_pdf(filename), int(page_idx))
+
+
+def _render_page_png_bytes(pdf_path: Path, page_idx: int, scale: float = RENDER_SCALE) -> tuple[bytes, float]:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    clamped_scale = round(max(0.5, min(5.0, float(scale))), 3)
+    pdf_key = str(path)
+    st = path.stat()
+    key = (pdf_key, st.st_mtime_ns, st.st_size, page_idx, f"png@{clamped_scale}")
     with _cache_lock:
         cached = _page_cache.get(key)
         if cached is not None:
-            return cached, mtime
+            return cached, st.st_mtime
 
-    doc = pymupdf.open(path)
-    try:
-        if page_idx < 0 or page_idx >= len(doc):
-            raise IndexError("Page out of range")
-        page = doc[page_idx]
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(RENDER_SCALE, RENDER_SCALE), alpha=False)
-        png_bytes = pix.tobytes("png")
-    finally:
-        doc.close()
+    pdf_bytes, mtime, snap_ns, snap_size, stable = _read_pdf_snapshot(path)
+    key = (pdf_key, snap_ns, snap_size, page_idx, f"png@{clamped_scale}")
 
-    with _cache_lock:
-        _page_cache[key] = png_bytes
+    with _mupdf_lock:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            if page_idx < 0 or page_idx >= len(doc):
+                raise IndexError("Page out of range")
+            page = doc[page_idx]
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(clamped_scale, clamped_scale), alpha=False)
+            png_bytes = pix.tobytes("png")
+        finally:
+            doc.close()
+
+    if stable:
+        with _cache_lock:
+            _page_cache.evict_where(lambda k: k[0] == pdf_key and (k[1], k[2]) != (snap_ns, snap_size))
+            _page_cache[key] = png_bytes
     return png_bytes, mtime
 
 
-def search_pdf(filename: str | None, query: str) -> list[dict]:
+def render_page_png_b64_for(pdf_path: Path, page_idx: int, zoom: float = 2.0) -> str:
+    png_bytes, _ = _render_page_png_bytes(pdf_path, int(page_idx), scale=zoom)
+    return base64.b64encode(png_bytes).decode("ascii")
+
+
+def render_page_png(filename: str | None, page_idx: int) -> tuple[bytes, float]:
+    return _render_page_png_bytes(resolve_pdf(filename), int(page_idx), scale=RENDER_SCALE)
+
+
+def search_pdf_for(pdf_path: Path, query: str) -> list[dict]:
     q = query.strip()
     if not q:
         return []
-    path = resolve_pdf(filename)
-    doc = pymupdf.open(path)
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    pdf_bytes, _, _, _, _ = _read_pdf_snapshot(path)
     matches = []
-    try:
-        q_lower = q.lower()
-        for idx, page in enumerate(doc):
-            text = page.get_text("text")
-            pos = text.lower().find(q_lower)
-            if pos != -1:
-                count = text.lower().count(q_lower)
-                start = max(0, pos - 40)
-                end = min(len(text), pos + len(q) + 60)
-                snippet = " ".join(text[start:end].split())
-                matches.append({"page": idx + 1, "count": count, "snippet": snippet})
-    finally:
-        doc.close()
+    with _mupdf_lock:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            q_lower = q.lower()
+            for idx, page in enumerate(doc):
+                text = page.get_text("text")
+                text_lower = text.lower()
+                pos = text_lower.find(q_lower)
+                if pos != -1:
+                    count = text_lower.count(q_lower)
+                    start = max(0, pos - 40)
+                    end = min(len(text), pos + len(q) + 60)
+                    snippet = " ".join(text[start:end].split())
+                    matches.append({"page": idx + 1, "count": count, "snippet": snippet})
+        finally:
+            doc.close()
     return matches
+
+
+def search_pdf(filename: str | None, query: str) -> list[dict]:
+    return search_pdf_for(resolve_pdf(filename), query)
+
+
+def _load_companion_items_for_tex(
+    pdf_path: Path,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> tuple[Path | None, dict | None, list[dict]]:
+    zh_path = resolve_zh_path_for(pdf_path, explicit_zh, default_file=default_file)
+    if zh_path is None or not zh_path.is_file():
+        return zh_path, None, []
+    raw_zh, err = _load_zh_json(zh_path)
+    if err is not None or raw_zh is None:
+        return zh_path, None, []
+    target_file = _safe_str(raw_zh.get("file") or pdf_path.name).strip()
+    if target_file and target_file != pdf_path.name:
+        return zh_path, None, []
+    items, _ = _sanitize_zh_items(raw_zh.get("items", []))
+    return zh_path, raw_zh, items
+
+
+def _compute_tex_span_map(tex_text: str, items: list[dict]) -> dict[str, list[int]]:
+    if not tex_text or not items or not hasattr(paper_lock, "locate_tex_spans"):
+        return {}
+    try:
+        raw_spans = paper_lock.locate_tex_spans(tex_text, items)
+    except Exception:
+        return {}
+    out: dict[str, list[int]] = {}
+    for cid, sp in (raw_spans or {}).items():
+        if isinstance(sp, dict) and isinstance(sp.get("start_line"), int) and isinstance(sp.get("end_line"), int):
+            out[cid] = [int(sp["start_line"]), int(sp["end_line"])]
+    return out
+
+
+def get_tex_for(
+    pdf_path: Path,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    zh_path, raw_zh, items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+    ldata = _call_load_locks(path)
+    locked_ids = sorted((ldata.get("locks") or {}).keys())
+
+    if not tex_p.is_file():
+        return {
+            "available": False,
+            "file": path.name,
+            "pdf_path": str(path),
+            "tex": tex_p.name,
+            "tex_path": str(tex_p),
+            "tex_uri": "",
+            "content": "",
+            "line_count": 0,
+            "mtime": 0.0,
+            "mtime_str": "--:--:--",
+            "crlf": False,
+            "spans": {},
+            "locked_ids": locked_ids,
+            "error": f"未找到对应的 LaTeX 源码文件：{tex_p}",
+        }
+
+    raw_bytes = tex_p.read_bytes()
+    has_crlf = b"\r\n" in raw_bytes
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    st = tex_p.stat()
+    spans = _compute_tex_span_map(norm_text, items)
+    line_count = norm_text.count("\n") + (1 if norm_text and not norm_text.endswith("\n") else (0 if not norm_text else 0))
+    if norm_text.endswith("\n"):
+        line_count = len(norm_text.split("\n"))
+    else:
+        line_count = len(norm_text.split("\n")) if norm_text else 1
+
+    return {
+        "available": True,
+        "file": path.name,
+        "pdf_path": str(path),
+        "tex": tex_p.name,
+        "tex_path": tex_path_str or str(tex_p),
+        "tex_uri": tex_uri,
+        "content": norm_text,
+        "line_count": line_count,
+        "mtime": st.st_mtime,
+        "mtime_str": time.strftime("%H:%M:%S", time.localtime(st.st_mtime)),
+        "crlf": has_crlf,
+        "spans": spans,
+        "locked_ids": locked_ids,
+        "error": None,
+    }
+
+
+def get_tex(filename: str | None) -> dict:
+    return get_tex_for(resolve_pdf(filename), explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None)
+
+
+def save_tex_for(
+    pdf_path: Path,
+    content: str,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+    expected_mtime: float | None = None,
+    force: bool = False,
+) -> dict:
+    if not isinstance(content, str):
+        raise ValueError("'content' must be a string.")
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+
+    zh_path, raw_zh, items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+    if tex_p.suffix.lower() != ".tex" or tex_p.name.lower().endswith(".locks.json"):
+        raise ValueError(f"Refusing to write non-TeX file: {tex_p.name}")
+    if not tex_p.is_file():
+        raise FileNotFoundError(f"TeX source file not found: {tex_p}")
+
+    cur_st = tex_p.stat()
+    if expected_mtime is not None and not force:
+        try:
+            exp_mt = float(expected_mtime)
+        except (TypeError, ValueError):
+            exp_mt = None
+        if exp_mt is not None and exp_mt > 0 and abs(cur_st.st_mtime - exp_mt) > 0.05:
+            return {
+                "ok": False,
+                "conflict": True,
+                "tex": tex_p.name,
+                "tex_path": str(tex_p),
+                "current_mtime": cur_st.st_mtime,
+                "mtime_str": time.strftime("%H:%M:%S", time.localtime(cur_st.st_mtime)),
+                "error": "磁盘上的 .tex 已被外部更新；请先点「重读源码」合并，或再次点击保存强制覆盖。",
+            }
+
+    old_bytes = tex_p.read_bytes()
+    use_crlf = b"\r\n" in old_bytes
+    norm_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    out_newline = "\r\n" if use_crlf else "\n"
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline=out_newline,
+            dir=tex_p.parent,
+            prefix=f".{tex_p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(norm_text)
+            tf.flush()
+            os.fsync(tf.fileno())
+
+        last_err: OSError | None = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, tex_p)
+                tmp_path = None
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.01 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    # Re-anchor existing paragraph/section locks after human author edit so line numbers & hashes stay aligned
+    spans = _compute_tex_span_map(norm_text, items)
+    with _locks_io_lock:
+        try:
+            ldata = paper_lock.load_locks(path, strict=False)
+            locks_dict = ldata.get("locks") if isinstance(ldata.get("locks"), dict) else {}
+            if locks_dict and items and hasattr(paper_lock, "locate_tex_spans"):
+                located = paper_lock.locate_tex_spans(norm_text, items)
+                updated_any = False
+                for cid, entry in list(locks_dict.items()):
+                    if cid in located and isinstance(entry, dict):
+                        sp = located[cid]
+                        snip = sp.get("tex_snippet", "")
+                        entry["tex_start_line"] = sp["start_line"]
+                        entry["tex_end_line"] = sp["end_line"]
+                        entry["tex_snippet"] = snip
+                        entry["tex_sha256"] = paper_lock._sha256(snip)
+                        if "tex_chunks" in sp:
+                            entry["tex_chunks"] = sp["tex_chunks"]
+                        if "tex_chunk_lines" in sp:
+                            entry["tex_chunk_lines"] = sp["tex_chunk_lines"]
+                        updated_any = True
+                if updated_any:
+                    paper_lock.save_locks(path, ldata)
+        except Exception:
+            pass
+
+    new_st = tex_p.stat()
+    line_count = len(norm_text.split("\n")) if norm_text else 1
+    return {
+        "ok": True,
+        "conflict": False,
+        "file": path.name,
+        "tex": tex_p.name,
+        "tex_path": tex_path_str or str(tex_p),
+        "tex_uri": tex_uri,
+        "line_count": line_count,
+        "mtime": new_st.st_mtime,
+        "mtime_str": time.strftime("%H:%M:%S", time.localtime(new_st.st_mtime)),
+        "spans": spans,
+    }
+
+
+def _parse_latex_log_diagnostics(log_text: str) -> tuple[list[dict], list[str]]:
+    errors: list[dict] = []
+    warnings: list[str] = []
+    if not log_text:
+        return errors, warnings
+    lines = log_text.splitlines()
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("!"):
+            msg = s[1:].strip() or s
+            line_num: int | None = None
+            for j in range(i + 1, min(len(lines), i + 8)):
+                m_ln = re.match(r"^l\.(\d+)\b", lines[j].strip())
+                if m_ln:
+                    line_num = int(m_ln.group(1))
+                    snippet = lines[j].strip()[len(m_ln.group(0)):].strip()
+                    if snippet:
+                        msg = f"{msg} ({snippet[:90]})"
+                    break
+            errors.append({"line": line_num, "message": msg})
+            if len(errors) >= 12:
+                break
+        else:
+            m_fl = re.match(r"^[^:\s]+\.tex:(\d+):\s*(.+)$", s)
+            if m_fl and ("error" in s.lower() or "undefined" in s.lower() or "missing" in s.lower()):
+                errors.append({"line": int(m_fl.group(1)), "message": m_fl.group(2).strip()})
+                if len(errors) >= 12:
+                    break
+        if "Overfull \\hbox" in s and len(warnings) < 8:
+            warnings.append(s)
+    return errors, warnings
+
+
+def compile_tex_for(
+    pdf_path: Path,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+    engine: str = "auto",
+) -> dict:
+    path = Path(pdf_path).resolve()
+    zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    tex_p, tex_path_str, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    if not tex_p.is_file():
+        raise FileNotFoundError(f"TeX source file not found: {tex_p}")
+
+    work_dir = tex_p.parent.resolve()
+    tex_text = tex_p.read_text(encoding="utf-8-sig", errors="replace")
+
+    chosen = (engine or "auto").strip().lower()
+    if chosen not in ("auto", "pdflatex", "xelatex", "lualatex"):
+        raise ValueError(f"Unsupported LaTeX engine: {engine!r}")
+    if chosen == "auto":
+        header_head = "\n".join(
+            ln for ln in tex_text.splitlines()[:120] if not ln.lstrip().startswith("%")
+        )
+        if re.search(r"\\usepackage(?:\[[^\]]*\])?\{(?:xeCJK|fontspec)\}", header_head):
+            chosen = "xelatex"
+        else:
+            chosen = "pdflatex"
+
+    bin_path = shutil.which(chosen)
+    if not bin_path:
+        return {
+            "ok": False,
+            "engine": chosen,
+            "returncode": -1,
+            "elapsed_sec": 0.0,
+            "errors": [{"line": None, "message": f"未在系统 PATH 中找到编译器 `{chosen}`"}],
+            "warnings": [],
+            "error": f"LaTeX compiler '{chosen}' not found on PATH.",
+        }
+
+    env = dict(os.environ)
+    style_subdirs: list[str] = []
+    try:
+        for child in sorted(work_dir.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                has_style = any(
+                    f.suffix.lower() in (".sty", ".cls", ".bst")
+                    for f in child.iterdir()
+                    if f.is_file()
+                )
+                if has_style:
+                    style_subdirs.append(f"./{child.name}//")
+    except OSError:
+        pass
+
+    if style_subdirs:
+        sep = os.pathsep
+        prefix = sep.join(style_subdirs) + sep
+        env["TEXINPUTS"] = prefix + env.get("TEXINPUTS", "")
+        env["BSTINPUTS"] = prefix + env.get("BSTINPUTS", "")
+
+    cmd = [bin_path, "-interaction=nonstopmode", tex_p.stem]
+    t0 = time.monotonic()
+    passes = 0
+    proc_rc = 0
+    out_tail = ""
+    try:
+        for pass_idx in range(2):
+            passes += 1
+            proc = subprocess.run(
+                cmd,
+                cwd=str(work_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+            )
+            proc_rc = proc.returncode
+            out_tail = "\n".join((proc.stdout or "").splitlines()[-25:])
+            log_file = work_dir / f"{tex_p.stem}.log"
+            log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else (proc.stdout or "")
+            if proc_rc != 0:
+                break
+            if pass_idx == 0 and ("Rerun to get" in log_txt or "Label(s) may have changed" in log_txt):
+                continue
+            break
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "engine": chosen,
+            "returncode": -2,
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "errors": [{"line": None, "message": f"{chosen} 编译超时（>45s），请检查是否存在死循环宏或缺失输入提示"}],
+            "warnings": [],
+            "error": f"{chosen} timed out after 45s.",
+        }
+
+    elapsed = round(time.monotonic() - t0, 2)
+    log_file = work_dir / f"{tex_p.stem}.log"
+    log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else out_tail
+    errors, warnings = _parse_latex_log_diagnostics(log_txt)
+
+    built_pdf = work_dir / f"{tex_p.stem}.pdf"
+    target_pdf = path if path.exists() else built_pdf
+    ok = (proc_rc == 0 or (not errors and target_pdf.is_file() and "Output written on" in log_txt)) and proc_rc == 0
+    pdf_mt = target_pdf.stat().st_mtime if target_pdf.is_file() else 0.0
+    return {
+        "ok": ok,
+        "engine": chosen,
+        "passes": passes,
+        "returncode": proc_rc,
+        "elapsed_sec": elapsed,
+        "tex": tex_p.name,
+        "tex_path": tex_path_str or str(tex_p),
+        "pdf_mtime": pdf_mt,
+        "pdf_mtime_str": time.strftime("%H:%M:%S", time.localtime(pdf_mt)) if pdf_mt else "--:--:--",
+        "errors": errors,
+        "warnings": warnings,
+        "error": errors[0]["message"] if (not ok and errors) else (None if ok else f"{chosen} exited with code {proc_rc}"),
+    }
+
+
+def render_viewer_html(
+    *,
+    mode: str = "http",
+    viewer_token: str = "",
+    csp_nonce: str = "",
+    mcp_bridge_js: str = "",
+) -> str:
+    """Render the self-contained viewer HTML for either standalone HTTP mode or Antigravity MCP App mode."""
+    if mode not in ("http", "mcp-app"):
+        raise ValueError(f"Unsupported viewer mode: {mode!r}")
+    if mode == "mcp-app":
+        safe_bridge = re.sub(r"</(script)", r"<\/\1", mcp_bridge_js or "", flags=re.IGNORECASE)
+        bridge_block = (
+            '  <script>window.__CHENGMEN_MODE__ = "mcp-app";</script>\n'
+            f"  <script>\n{safe_bridge}\n  </script>\n"
+        )
+        nonce_attr = ""
+        token_json = '""'
+        mode_json = '"mcp-app"'
+    else:
+        bridge_block = ""
+        nonce_attr = f' nonce="{csp_nonce}"' if csp_nonce else ""
+        token_json = json.dumps(viewer_token)
+        mode_json = '"http"'
+
+    return (
+        HTML_PAGE
+        .replace("__MCP_BRIDGE_BLOCK__", bridge_block)
+        .replace("__SCRIPT_NONCE_ATTR__", nonce_attr)
+        .replace("__VIEWER_MODE__", mode_json)
+        .replace("__VIEWER_SESSION_TOKEN__", token_json)
+    )
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -1026,44 +2082,72 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <title>Paper Bilingual Vector Preview</title>
   <style>
     :root {
-      --bg: #1a1c20;
-      --toolbar: #25282e;
-      --panel: #202228;
-      --card: #282b33;
-      --card-hover: #2f333d;
+      --bg: var(--color-background-primary, #1a1c20);
+      --toolbar: var(--color-background-secondary, #25282e);
+      --panel: var(--color-background-secondary, #202228);
+      --card: var(--color-background-tertiary, #282b33);
+      --card-hover: var(--color-background-secondary, #2f333d);
       --card-active: #2a354a;
-      --border: #3a3e47;
-      --text: #eaecef;
-      --zh-text: #eef1f6;
-      --muted: #98a0ad;
-      --accent: #6aa1ff;
+      --border: var(--color-border-primary, #3a3e47);
+      --border-subtle: var(--color-border-secondary, #333845);
+      --text: var(--color-text-primary, #eaecef);
+      --zh-text: var(--color-text-primary, #eef1f6);
+      --muted: var(--color-text-secondary, #98a0ad);
+      --tertiary: var(--color-text-tertiary, #7f8794);
+      --accent: var(--color-ring-info, #6aa1ff);
       --accent-soft: rgba(106, 161, 255, 0.16);
-      --todo: #f6b73c;
+      --todo: var(--color-text-warning, #f6b73c);
       --todo-soft: rgba(246, 183, 60, 0.16);
-      --btn-bg: #32363f;
-      --btn-hover: #404550;
+      --btn-bg: var(--color-background-tertiary, #32363f);
+      --btn-hover: var(--color-border-primary, #404550);
+    }
+    [data-theme="light"] {
+      --bg: var(--color-background-primary, #f4f6f9);
+      --toolbar: var(--color-background-secondary, #ffffff);
+      --panel: var(--color-background-secondary, #f8f9fb);
+      --card: var(--color-background-primary, #ffffff);
+      --card-hover: var(--color-background-tertiary, #eef2f7);
+      --card-active: rgba(37, 99, 235, 0.10);
+      --border: var(--color-border-primary, #d5dbe4);
+      --border-subtle: var(--color-border-secondary, #e2e8f0);
+      --text: var(--color-text-primary, #1b2230);
+      --zh-text: var(--color-text-primary, #1f2937);
+      --muted: var(--color-text-secondary, #5f6b7d);
+      --tertiary: var(--color-text-tertiary, #7a8599);
+      --accent: var(--color-ring-info, #2563eb);
+      --accent-soft: rgba(37, 99, 235, 0.12);
+      --btn-bg: var(--color-background-tertiary, #eef2f7);
+      --btn-hover: var(--color-border-primary, #dde4ee);
     }
     * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
+      position: fixed;
+      inset: 0;
+      width: 100%;
       height: 100%;
       background: var(--bg);
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif);
       font-size: 13px;
       overflow: hidden;
+      overflow: clip;
     }
     .app {
       display: flex;
       flex-direction: column;
-      height: 100vh;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      overflow: clip;
     }
     .toolbar {
       display: flex;
       align-items: center;
-      gap: 6px;
-      padding: 6px 10px;
+      flex-shrink: 0;
+      gap: 5px;
+      padding: 5px 8px;
       background: var(--toolbar);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
@@ -1688,7 +2772,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       position: fixed;
       right: 16px;
       bottom: 16px;
-      background: rgba(37, 40, 46, 0.96);
+      background: var(--toolbar);
       border: 1px solid var(--accent);
       color: var(--text);
       padding: 6px 12px;
@@ -1697,9 +2781,385 @@ HTML_PAGE = r"""<!DOCTYPE html>
       opacity: 0;
       transition: opacity 0.25s;
       pointer-events: none;
-      z-index: 50;
+      z-index: 90;
     }
     .toast.show { opacity: 1; }
+
+    .mcp-only { display: none; }
+    body.is-mcp-app .mcp-only { display: inline-flex; }
+    .mcp-cap-hidden { display: none !important; }
+    .mcp-action-btn {
+      height: 20px;
+      font-size: 10.5px;
+      padding: 0 6px;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      margin-left: 3px;
+    }
+    .mcp-action-btn:hover {
+      border-color: var(--accent);
+      color: var(--text);
+      background: var(--accent-soft);
+    }
+    .sel-action-bar {
+      position: fixed;
+      display: none;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 6px;
+      background: var(--toolbar);
+      border: 1px solid var(--accent);
+      border-radius: 7px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+      z-index: 85;
+    }
+    .sel-action-bar.open { display: flex; }
+    .sel-action-bar button {
+      height: 22px;
+      font-size: 11px;
+      padding: 0 8px;
+    }
+    .empty-guide {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      z-index: 40;
+      padding: 20px;
+      overflow-y: auto;
+    }
+    .empty-guide.open { display: flex; }
+    .empty-guide-card {
+      width: 100%;
+      max-width: 520px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+    }
+    .empty-guide-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .empty-guide-sub {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .empty-guide-form {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .empty-guide-form input {
+      width: 100%;
+      height: 30px;
+      font-size: 12px;
+      padding: 0 10px;
+    }
+    .empty-guide-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .empty-guide-actions button.primary {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text);
+      font-weight: 600;
+      height: 30px;
+      padding: 0 14px;
+    }
+    .recent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .recent-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--panel);
+      cursor: pointer;
+      text-align: left;
+    }
+    .recent-item:hover {
+      border-color: var(--accent);
+      background: var(--card-hover);
+    }
+    .recent-item-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .recent-item-path {
+      font-size: 11px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Right-pane mode tabs & built-in LaTeX source editor */
+    .pane-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      background: var(--bg);
+      padding: 2px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+    }
+    .pane-tab {
+      height: 22px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 0 8px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted);
+      gap: 5px;
+    }
+    .pane-tab:hover {
+      color: var(--text);
+      background: var(--card-hover);
+    }
+    .pane-tab.active {
+      background: var(--card);
+      color: var(--text);
+      border-color: var(--accent);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    }
+    .pane-tab .pill {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 0 5px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .pane-tab .pill.dirty-pill {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fbbf24;
+    }
+    [data-theme="light"] .zh-header {
+      background: var(--toolbar);
+    }
+    [data-theme="light"] .zh-tip {
+      background: var(--toolbar);
+    }
+    [data-theme="light"] .zh-filter-input {
+      background: var(--bg);
+    }
+    .edit-tex-card-btn {
+      height: 20px;
+      font-size: 10.5px;
+      padding: 0 6px;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      margin-left: 3px;
+    }
+    .edit-tex-card-btn:hover {
+      border-color: var(--accent);
+      color: var(--text);
+      background: var(--accent-soft);
+    }
+    .tex-controls {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .tex-controls.open { display: flex; }
+    .zh-controls.hidden { display: none; }
+    .tex-jump-select {
+      max-width: 156px;
+      height: 23px;
+      font-size: 11px;
+      padding: 0 5px;
+    }
+    .tex-search-input {
+      flex: 1;
+      min-width: 88px;
+      height: 23px;
+      font-size: 11px;
+      padding: 0 7px;
+      background: var(--bg);
+    }
+    .tex-controls button {
+      height: 23px;
+      font-size: 11px;
+      padding: 0 7px;
+    }
+    .tex-save-btn.is-dirty {
+      border-color: #f59e0b;
+      color: #fbbf24;
+      background: rgba(245, 158, 11, 0.14);
+      font-weight: 600;
+    }
+    [data-theme="light"] .tex-save-btn.is-dirty {
+      color: #b45309;
+    }
+    .tex-compile-btn {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      font-weight: 600;
+    }
+    .tex-view-wrap {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .tex-view-wrap.open { display: flex; }
+    .zh-list.hidden, .zh-tip.hidden { display: none; }
+    .tex-span-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 10px;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--card);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .tex-span-bar .span-info {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tex-span-bar .span-lock-tag {
+      color: #38bdf8;
+      font-weight: 600;
+      margin-left: 6px;
+    }
+    .tex-span-bar button {
+      height: 20px;
+      font-size: 10.5px;
+      padding: 0 6px;
+      flex-shrink: 0;
+    }
+    .tex-diag-bar {
+      display: none;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 110px;
+      overflow-y: auto;
+      padding: 6px 10px;
+      background: rgba(220, 38, 38, 0.12);
+      border-bottom: 1px solid rgba(239, 68, 68, 0.45);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .tex-diag-bar.open { display: flex; }
+    .tex-diag-item {
+      cursor: pointer;
+      color: #fca5a5;
+      padding: 2px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    [data-theme="light"] .tex-diag-item { color: #b91c1c; }
+    .tex-diag-item:hover { background: rgba(239, 68, 68, 0.18); }
+    .tex-editor-box {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .tex-gutter {
+      width: 48px;
+      flex-shrink: 0;
+      overflow: hidden;
+      padding: 10px 6px 28px 4px;
+      background: var(--panel);
+      border-right: 1px solid var(--border-subtle);
+      color: var(--tertiary);
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 20px;
+      text-align: right;
+      user-select: none;
+    }
+    .tex-gutter-ln {
+      height: 20px;
+      padding-right: 2px;
+      border-right: 2px solid transparent;
+    }
+    .tex-gutter-ln.is-span-line {
+      color: var(--accent);
+      font-weight: 600;
+      border-right-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .tex-gutter-ln.is-locked-line {
+      border-right-color: rgba(56, 189, 248, 0.65);
+    }
+    .tex-textarea {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      margin: 0;
+      padding: 10px 12px 28px 10px;
+      border: none;
+      border-radius: 0;
+      outline: none;
+      resize: none;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 20px;
+      tab-size: 2;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .tex-textarea.nowrap {
+      white-space: pre;
+      word-break: normal;
+      overflow-x: auto;
+    }
+    .tex-mirror {
+      position: absolute;
+      visibility: hidden;
+      pointer-events: none;
+      top: 0;
+      left: 48px;
+      right: 0;
+      padding: 10px 12px 28px 10px;
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 20px;
+      tab-size: 2;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-y: scroll;
+      z-index: -1;
+    }
+    .tex-mirror-ln {
+      min-height: 20px;
+    }
   </style>
 </head>
 <body>
@@ -1707,6 +3167,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="toolbar">
       <div class="group">
         <select id="fileSelect" title="选择 PDF"></select>
+        <button id="openPaperPickerBtn" class="mcp-only" title="打开本地 PDF 文件或切换论文目录">📂 换论文</button>
+        <button id="openTexBtn" class="mcp-only mcp-cap-hidden" title="在 Antigravity 侧栏打开对应 .tex 源码">📄 源码</button>
       </div>
       <div class="sep"></div>
       <div class="group">
@@ -1726,7 +3188,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="sep"></div>
       <div class="group">
-        <button id="zhToggleBtn" class="active" title="显示或隐藏中文对照面板">中文对照</button>
+        <button id="zhToggleBtn" class="active" title="在右侧显示中文对照面板">中文对照</button>
+        <button id="texToggleBtn" title="在右侧直接查看并改写 LaTeX (.tex) 英文源码">LaTeX 源码</button>
         <button id="splitDirBtn" title="切换左右分栏 / 上下分栏">左右分栏</button>
         <button id="pdfLockMarkBtn" title="默认关闭以防干扰 PDF 排版判断；开启后仅在锁定段左侧显示细竖条">PDF锁标</button>
       </div>
@@ -1737,7 +3200,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="spacer"></div>
       <div class="group">
-        <span class="live-badge" title="每 1.5 秒自动检测 PDF 与中文对照更新">
+        <span class="live-badge" title="自动检测 PDF 与中文对照更新">
           <span id="liveDot" class="dot"></span>
           <span id="updatedAt">--:--:--</span>
         </span>
@@ -1746,6 +3209,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="body-wrap">
+      <div id="emptyGuide" class="empty-guide">
+        <div class="empty-guide-card">
+          <div class="empty-guide-title">Chengmen Paper Viewer — 打开本地论文</div>
+          <div id="emptyGuideSub" class="empty-guide-sub">输入本地 PDF 文件路径（或含 PDF 的论文目录），或从下方最近打开列表中一键恢复。</div>
+          <div class="empty-guide-form">
+            <input id="guidePdfInput" type="text" placeholder="本地 PDF 路径或目录（例如 paper/main.pdf）" />
+            <input id="guideZhInput" type="text" placeholder="可选：中文对照 JSON 路径（留空自动查找 *_zh.json）" />
+            <div class="empty-guide-actions">
+              <button id="guideOpenBtn" class="primary">打开论文</button>
+              <button id="guideCloseBtn" style="display:none;">返回当前论文</button>
+            </div>
+          </div>
+          <div id="recentSection" style="display:none;">
+            <div class="muted" style="margin-bottom:6px;">最近打开的论文</div>
+            <div id="recentList" class="recent-list"></div>
+          </div>
+        </div>
+      </div>
       <aside id="searchDrawer" class="search-drawer"></aside>
       <div id="splitContainer" class="split-container dir-row">
         <main id="viewer" class="viewer"><div id="viewerInner" class="viewer-inner"></div></main>
@@ -1753,9 +3234,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <section id="zhPane" class="zh-pane">
           <div class="zh-header">
             <div class="zh-header-top">
-              <div class="zh-title">
-                <span>中文对照</span>
-                <span id="zhCountPill" class="pill">0 段</span>
+              <div class="pane-tabs">
+                <button id="paneTabZhBtn" class="pane-tab active" title="切换至中文逐句对照卡片">
+                  <span>中文对照</span>
+                  <span id="zhCountPill" class="pill">0 段</span>
+                </button>
+                <button id="paneTabTexBtn" class="pane-tab" title="切换至 LaTeX (.tex) 源码直接改写英文">
+                  <span>LaTeX 源码</span>
+                  <span id="texDirtyPill" class="pill dirty-pill" style="display:none;">未保存</span>
+                </button>
               </div>
               <div style="display:flex;align-items:center;gap:6px;">
                 <div class="lock-menu-wrap">
@@ -1776,7 +3263,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <span id="zhUpdatedAt" class="muted" style="font-size:11px;">同步 --:--:--</span>
               </div>
             </div>
-            <div class="zh-controls">
+            <div id="zhControlsRow" class="zh-controls">
               <button id="filterAllBtn" class="active" data-filter="all">全部</button>
               <button id="filterPageBtn" data-filter="page">仅当前页 (P1)</button>
               <button id="filterLockedBtn" data-filter="locked">仅已锁 (0)</button>
@@ -1784,18 +3271,88 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <button id="autoSyncBtn" class="active" title="滚动 PDF 时自动高亮并滚动到对应中文段落">跟随</button>
               <input id="zhFilterInput" class="zh-filter-input" type="text" placeholder="筛编号/中文..." />
             </div>
+            <div id="texControlsRow" class="tex-controls">
+              <select id="texJumpSelect" class="tex-jump-select" title="按章节或图表一键跳转至对应 LaTeX 源码行">
+                <option value="">跳至段落...</option>
+              </select>
+              <button id="texWrapBtn" class="active" title="切换自动换行（开启便于直接改写英文段落，关闭便于查看宽表格）">换行</button>
+              <input id="texSearchInput" class="tex-search-input" type="text" placeholder="搜源码 / :行号" title="输入英文/命令回车搜下一处，或输入 :180 跳至第 180 行" />
+              <button id="texReloadDiskBtn" title="从磁盘重新加载最新 .tex 文件">重读</button>
+              <button id="texSaveBtn" class="tex-save-btn" title="保存 .tex 修改到磁盘 (Ctrl+S)">💾 保存</button>
+              <button id="texCompileBtn" class="tex-compile-btn" title="保存并运行 pdflatex 重编译刷新左侧 PDF (Ctrl+Enter)">⚡ 保存并编译</button>
+            </div>
           </div>
           <div id="zhList" class="zh-list"></div>
-          <div class="zh-tip">支持逐句联动：在右侧划词选中或单击任一中文句子，左侧同步荧光高亮对应英文原句（反之亦然）</div>
+          <div id="zhTipBar" class="zh-tip">支持逐句联动：在右侧划词选中或单击任一中文句子，左侧同步荧光高亮对应英文原句（反之亦然）</div>
+          <div id="texViewWrap" class="tex-view-wrap">
+            <div id="texSpanBar" class="tex-span-bar">
+              <div id="texSpanInfo" class="span-info">LaTeX 源码就绪 · 点击左侧 PDF 段落可自动定位对应源码行</div>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <button id="texJumpPdfBtn" title="将左侧 PDF 滚动至当前光标所在段落">↖ 定位 PDF</button>
+              </div>
+            </div>
+            <div id="texDiagBar" class="tex-diag-bar"></div>
+            <div id="texEditorBox" class="tex-editor-box">
+              <div id="texGutter" class="tex-gutter"></div>
+              <textarea id="texTextarea" class="tex-textarea" spellcheck="false" placeholder="正在加载 .tex 源码..."></textarea>
+              <div id="texMirror" class="tex-mirror" aria-hidden="true"></div>
+            </div>
+            <div id="texTipBar" class="zh-tip">快捷键：<b>Ctrl+S</b> 保存源码 · <b>Ctrl+Enter</b> 保存并重编译刷新左侧 PDF · 点击左侧 PDF 任意段落自动跳至对应源码</div>
+          </div>
         </section>
       </div>
     </div>
   </div>
+  <div id="selActionBar" class="sel-action-bar">
+    <button id="selEditTexBtn" title="在右侧直接打开 LaTeX 源码并定位到所选语句改写英文">📝 源码改写</button>
+    <button id="selAttachBtn" title="将所选片段附加到下一条对话上下文">📎 附加到对话</button>
+    <button id="selReviewBtn" title="发送所选片段请 Agent 审校润色">✨ 发给 Agent 审校</button>
+  </div>
   <div id="hoverPill" class="hover-pill"></div>
   <div id="toast" class="toast"></div>
 
-  <script>
-    let currentFile = new URLSearchParams(location.search).get('file') || '';
+__MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
+    const VIEWER_MODE = __VIEWER_MODE__;
+    const VIEWER_TOKEN = __VIEWER_SESSION_TOKEN__;
+    const IS_MCP_APP = (VIEWER_MODE === 'mcp-app') || (window.__CHENGMEN_MODE__ === 'mcp-app');
+    const MCP_BRIDGE = IS_MCP_APP ? (window.__CHENGMEN_MCP_BRIDGE__ || null) : null;
+    if (IS_MCP_APP && document.body) {
+      document.body.classList.add('is-mcp-app');
+    }
+
+    function safeStorageGet(key, fallback = null) {
+      try {
+        const v = window.localStorage.getItem(key);
+        return v === null ? fallback : v;
+      } catch (_) {
+        return fallback;
+      }
+    }
+    function safeStorageSet(key, val) {
+      try {
+        window.localStorage.setItem(key, String(val));
+      } catch (_) {}
+    }
+
+    let currentFile = '';
+    try {
+      currentFile = new URLSearchParams(location.search).get('file') || '';
+    } catch (_) {
+      currentFile = '';
+    }
+    let currentPdfPath = '';
+    let currentPaperDir = '';
+    let currentZhPath = '';
+    let currentTexPath = '';
+    let currentTexUri = '';
+    let recentPapers = [];
+    let mcpCapabilities = { serverTools: false, message: false, updateModelContext: false, openLinks: false };
+    let auxPaneUnsupported = false;
+    let lastSelectionPayload = null;
+    let saveStateTimer = null;
+    const activeBlobUrls = new Set();
+    const mcpLoadedTextPages = new Map(); // page_idx -> { w, h, runs }
+    let mcpPageObserver = null;
     let currentMeta = null;
     let currentZh = null;
     let currentPage = 1;
@@ -1817,18 +3374,110 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let enSentRectsByPage = {}; // page -> [{ itemId, enIdx, zhIndices, rect }]
     let pdfLinksByPage = {};    // page -> [{ r:[x0,y0,x1,y1], t:'goto'|'uri', p?, x?, y?, d?, u? }]
     let hoveredPdfLink = null;  // { page, link }
-    let jumpHistory = [];       // [{ scrollTop, scrollLeft, page, zhScroll, selectedZhId, activeSent }]
+    let jumpHistory = [];       // [{ scrollRatioY, scrollRatioX, page, zhScroll, selectedZhId, activeSent }]
 
-    let zhVisible = localStorage.getItem('paper_zh_visible') !== '0';
-    let splitDir = localStorage.getItem('paper_split_dir') || (window.innerWidth < 760 ? 'col' : 'row');
-    let zhFilterMode = localStorage.getItem('paper_zh_filter') || 'all';
-    let autoFollow = localStorage.getItem('paper_zh_follow') !== '0';
-    let showPdfLockMarks = localStorage.getItem('paper_pdf_lock_marks') === '1';
+    let zhVisible = safeStorageGet('paper_zh_visible') !== '0';
+    let splitDir = safeStorageGet('paper_split_dir') || (window.innerWidth < 760 ? 'col' : 'row');
+    let zhFilterMode = safeStorageGet('paper_zh_filter') || 'all';
+    let autoFollow = safeStorageGet('paper_zh_follow') !== '0';
+    let showPdfLockMarks = safeStorageGet('paper_pdf_lock_marks') === '1';
     let suppressNextAutoFollow = false;
+    let suppressAutoFollowTimer = null;
+    let lastRenderedFilterPage = null;
+    let fileSwitchEpoch = 0;
+    let openPayloadSeq = 0;
+    let metaInFlight = false;
+    let zhInFlight = false;
+    let metaAbortCtrl = null;
+    let zhAbortCtrl = null;
+    let textAbortCtrl = null;
+    let pollTimer = null;
     let lockedSet = new Set();
     let lockMode = 'deny';
 
+    function revokeAllBlobUrls() {
+      activeBlobUrls.forEach(u => {
+        try { URL.revokeObjectURL(u); } catch (_) {}
+      });
+      activeBlobUrls.clear();
+      if (mcpPageObserver) {
+        try { mcpPageObserver.disconnect(); } catch (_) {}
+        mcpPageObserver = null;
+      }
+      mcpLoadedTextPages.clear();
+    }
+    window.addEventListener('beforeunload', revokeAllBlobUrls);
+
+    function scheduleSaveUiState() {
+      if (!IS_MCP_APP || !MCP_BRIDGE) return;
+      if (saveStateTimer) clearTimeout(saveStateTimer);
+      saveStateTimer = setTimeout(() => {
+        saveStateTimer = null;
+        MCP_BRIDGE.callTool('app_save_state', {
+          ui_state: {
+            zhVisible,
+            rightPaneMode,
+            texWrap,
+            splitDir,
+            zhFilterMode,
+            autoFollow,
+            showPdfLockMarks,
+            zoomMode,
+            zoomScale,
+          },
+        }, 1).catch(() => {});
+      }, 300);
+    }
+
+    function hydrateUiState(uiState) {
+      if (!uiState || typeof uiState !== 'object') return;
+      if (typeof uiState.zhVisible === 'boolean') zhVisible = uiState.zhVisible;
+      if (uiState.rightPaneMode === 'zh' || uiState.rightPaneMode === 'tex') rightPaneMode = uiState.rightPaneMode;
+      if (typeof uiState.texWrap === 'boolean') texWrap = uiState.texWrap;
+      if (uiState.splitDir === 'row' || uiState.splitDir === 'col') splitDir = uiState.splitDir;
+      if (['all', 'page', 'locked', 'todo'].includes(uiState.zhFilterMode)) zhFilterMode = uiState.zhFilterMode;
+      if (typeof uiState.autoFollow === 'boolean') autoFollow = uiState.autoFollow;
+      if (typeof uiState.showPdfLockMarks === 'boolean') showPdfLockMarks = uiState.showPdfLockMarks;
+      if (uiState.zoomMode === 'fit' || uiState.zoomMode === 'manual') zoomMode = uiState.zoomMode;
+      if (typeof uiState.zoomScale === 'number' && uiState.zoomScale >= 0.45 && uiState.zoomScale <= 5.0) {
+        zoomScale = uiState.zoomScale;
+      }
+      applyLayoutState(false);
+      if (zoomMode === 'manual') applyZoom();
+    }
+
+    function suppressAutoFollowBriefly(ms = 750) {
+      suppressNextAutoFollow = true;
+      if (suppressAutoFollowTimer) clearTimeout(suppressAutoFollowTimer);
+      suppressAutoFollowTimer = setTimeout(() => {
+        suppressNextAutoFollow = false;
+        suppressAutoFollowTimer = null;
+      }, ms);
+    }
+
+    function itemMatchesPage(item, pageNum) {
+      if (!item) return false;
+      if (Number(item.page) === pageNum) return true;
+      const regs = regionsById[item.id];
+      if (Array.isArray(regs) && regs.some(r => Number(r.page) === pageNum)) return true;
+      return false;
+    }
+
     const fileSelect = document.getElementById('fileSelect');
+    const openPaperPickerBtn = document.getElementById('openPaperPickerBtn');
+    const openTexBtn = document.getElementById('openTexBtn');
+    const emptyGuide = document.getElementById('emptyGuide');
+    const emptyGuideSub = document.getElementById('emptyGuideSub');
+    const guidePdfInput = document.getElementById('guidePdfInput');
+    const guideZhInput = document.getElementById('guideZhInput');
+    const guideOpenBtn = document.getElementById('guideOpenBtn');
+    const guideCloseBtn = document.getElementById('guideCloseBtn');
+    const recentSection = document.getElementById('recentSection');
+    const recentList = document.getElementById('recentList');
+    const selActionBar = document.getElementById('selActionBar');
+    const selEditTexBtn = document.getElementById('selEditTexBtn');
+    const selAttachBtn = document.getElementById('selAttachBtn');
+    const selReviewBtn = document.getElementById('selReviewBtn');
     const viewer = document.getElementById('viewer');
     const viewerInner = document.getElementById('viewerInner');
     const pageInput = document.getElementById('pageInput');
@@ -1847,6 +3496,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const splitter = document.getElementById('splitter');
     const zhPane = document.getElementById('zhPane');
     const zhToggleBtn = document.getElementById('zhToggleBtn');
+    const texToggleBtn = document.getElementById('texToggleBtn');
+    const paneTabZhBtn = document.getElementById('paneTabZhBtn');
+    const paneTabTexBtn = document.getElementById('paneTabTexBtn');
+    const texDirtyPill = document.getElementById('texDirtyPill');
+    const zhControlsRow = document.getElementById('zhControlsRow');
+    const texControlsRow = document.getElementById('texControlsRow');
+    const texJumpSelect = document.getElementById('texJumpSelect');
+    const texWrapBtn = document.getElementById('texWrapBtn');
+    const texSearchInput = document.getElementById('texSearchInput');
+    const texReloadDiskBtn = document.getElementById('texReloadDiskBtn');
+    const texSaveBtn = document.getElementById('texSaveBtn');
+    const texCompileBtn = document.getElementById('texCompileBtn');
+    const zhTipBar = document.getElementById('zhTipBar');
+    const texViewWrap = document.getElementById('texViewWrap');
+    const texSpanInfo = document.getElementById('texSpanInfo');
+    const texJumpPdfBtn = document.getElementById('texJumpPdfBtn');
+    const texDiagBar = document.getElementById('texDiagBar');
+    const texGutter = document.getElementById('texGutter');
+    const texTextarea = document.getElementById('texTextarea');
+    const texMirror = document.getElementById('texMirror');
     const splitDirBtn = document.getElementById('splitDirBtn');
     const pdfLockMarkBtn = document.getElementById('pdfLockMarkBtn');
     const zhList = document.getElementById('zhList');
@@ -1865,12 +3534,318 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const lockModeAskBtn = document.getElementById('lockModeAskBtn');
     const lockSecList = document.getElementById('lockSecList');
 
+    let rightPaneMode = safeStorageGet('paper_right_mode') === 'tex' ? 'tex' : 'zh';
+    let texWrap = safeStorageGet('paper_tex_wrap') !== '0';
+    let currentTex = null;
+    let texInFlight = false;
+    let texDirty = false;
+    let texSaving = false;
+    let texCompiling = false;
+    let texConflictPending = false;
+    let activeTexItemId = null;
+    let activeTexRange = null;
+    let texGutterTimer = null;
+    let lastTexSearchQuery = '';
+    let lastTexSearchPos = -1;
+
     let toastTimer = null;
     function showToast(msg) {
       toast.textContent = msg;
       toast.classList.add('show');
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => toast.classList.remove('show'), 1900);
+    }
+
+    function updateOpenTexButton() {
+      if (!openTexBtn) return;
+      const show = IS_MCP_APP && !auxPaneUnsupported && Boolean(currentTexUri);
+      openTexBtn.classList.toggle('mcp-cap-hidden', !show);
+      if (currentTexPath) {
+        openTexBtn.title = `在侧栏打开源码：${currentTexPath}`;
+      }
+    }
+
+    function applyCapabilityVisibility() {
+      if (!IS_MCP_APP) return;
+      if (MCP_BRIDGE) {
+        mcpCapabilities = MCP_BRIDGE.getCapabilities();
+      }
+      const canCtx = Boolean(IS_MCP_APP && mcpCapabilities.updateModelContext);
+      const canMsg = Boolean(IS_MCP_APP && mcpCapabilities.message);
+      document.querySelectorAll('.mcp-ctx-btn').forEach(btn => btn.classList.toggle('mcp-cap-hidden', !canCtx));
+      document.querySelectorAll('.mcp-msg-btn').forEach(btn => btn.classList.toggle('mcp-cap-hidden', !canMsg));
+      if (selAttachBtn) selAttachBtn.classList.toggle('mcp-cap-hidden', !canCtx);
+      if (selReviewBtn) selReviewBtn.classList.toggle('mcp-cap-hidden', !canMsg);
+      updateOpenTexButton();
+    }
+
+    function hideSelectionActionBar() {
+      if (selActionBar) selActionBar.classList.remove('open');
+      lastSelectionPayload = null;
+    }
+
+    function showSelectionActionBar(range, payload) {
+      if (!selActionBar) return;
+      const canCtx = Boolean(IS_MCP_APP && mcpCapabilities.updateModelContext);
+      const canMsg = Boolean(IS_MCP_APP && mcpCapabilities.message);
+      if (selAttachBtn) selAttachBtn.classList.toggle('mcp-cap-hidden', !canCtx);
+      if (selReviewBtn) selReviewBtn.classList.toggle('mcp-cap-hidden', !canMsg);
+      lastSelectionPayload = payload;
+      const rect = range.getBoundingClientRect();
+      const left = Math.max(10, Math.min(window.innerWidth - 280, rect.left + rect.width / 2 - 125));
+      const top = rect.top > 48 ? (rect.top - 36) : Math.min(window.innerHeight - 40, rect.bottom + 8);
+      selActionBar.style.left = `${Math.round(left)}px`;
+      selActionBar.style.top = `${Math.round(top)}px`;
+      selActionBar.classList.add('open');
+    }
+
+    async function jumpToTexSelection(payload) {
+      if (!payload) return;
+      const itemId = payload.item ? payload.item.id : selectedZhId;
+      const snippet = (payload.snippet || '').trim();
+      hideSelectionActionBar();
+      await setRightPaneMode('tex', itemId || null, true);
+      if (!texTextarea || !currentTex || !currentTex.available || !snippet) return;
+      const words = (snippet.match(/[A-Za-z0-9]{2,}/g) || []).slice(0, 6);
+      if (words.length < 2) return;
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pat = new RegExp(words.map(esc).join('[\\s~\\\\{}a-zA-Z0-9_^$.,:;()\\[\\]\\-]{1,40}'), 'i');
+      const fullText = texTextarea.value || '';
+      let searchStart = 0;
+      let searchSlice = fullText;
+      if (activeTexRange) {
+        const { charStart, charEnd } = getLineCharOffsets(fullText, activeTexRange[0], activeTexRange[1]);
+        searchStart = charStart;
+        searchSlice = fullText.slice(charStart, charEnd);
+      }
+      let m = pat.exec(searchSlice);
+      if (!m && searchStart > 0) {
+        searchStart = 0;
+        m = pat.exec(fullText);
+      }
+      if (m) {
+        const hitStart = searchStart + m.index;
+        const hitEnd = hitStart + m[0].length;
+        const hitLine = fullText.slice(0, hitStart).split('\n').length;
+        jumpToTexLine(hitLine, activeTexRange ? activeTexRange[1] : hitLine, activeTexItemId, false);
+        texTextarea.focus({ preventScroll: true });
+        texTextarea.setSelectionRange(hitStart, hitEnd);
+        syncCursorToTexSpan();
+      }
+    }
+
+    function formatItemContextMarkdown(item, extraSnippet = '') {
+      const lines = [
+        `Paper: ${currentFile || '(unknown)'}`,
+        currentTexPath ? `TeX: ${currentTexPath}` : '',
+        item ? `Paragraph ID: ${item.id} | Page: P${item.page}${item.lines ? ' | Lines: ' + item.lines : ''}${item.section ? ' | Section: ' + item.section : ''}` : `Page: P${currentPage}`,
+        item ? `Lock status: ${lockedSet.has(item.id) ? 'LOCKED (do not edit without unlocking)' : 'unlocked'}` : '',
+      ].filter(Boolean);
+      if (extraSnippet) {
+        lines.push('', 'Selected excerpt:', extraSnippet);
+      }
+      if (item && item.en_preview) {
+        lines.push('', 'English preview:', item.en_preview);
+      }
+      if (item && item.zh) {
+        lines.push('', 'Chinese companion:', item.zh);
+      }
+      return lines.join('\n');
+    }
+
+    async function attachContextToAgent(item, extraSnippet = '') {
+      if (!IS_MCP_APP || !MCP_BRIDGE || !mcpCapabilities.updateModelContext) return;
+      try {
+        const md = formatItemContextMarkdown(item, extraSnippet);
+        await MCP_BRIDGE.updateModelContext([{ type: 'text', text: md }]);
+        const label = item ? item.id : `P${currentPage} 选区`;
+        showToast(`已将 ${label} 附加到对话上下文`);
+        hideSelectionActionBar();
+      } catch (e) {
+        console.error(e);
+        showToast('附加到对话失败');
+      }
+    }
+
+    async function sendReviewToAgent(item, extraSnippet = '') {
+      if (!IS_MCP_APP || !MCP_BRIDGE || !mcpCapabilities.message) return;
+      try {
+        const md = formatItemContextMarkdown(item, extraSnippet);
+        if (mcpCapabilities.updateModelContext) {
+          await MCP_BRIDGE.updateModelContext([{ type: 'text', text: md }]).catch(() => {});
+        }
+        const label = item ? `${item.id}${item.lines ? ' (' + item.lines + ')' : ''}` : `第 ${currentPage} 页选中片段`;
+        const prompt = mcpCapabilities.updateModelContext
+          ? `请审校论文 ${currentFile} 的 ${label}（见已附加的段落与中英文上下文）：检查学术表达、逻辑连贯性与中英一致性，如已锁定请仅给修改建议不要直接改源码。`
+          : `请审校以下论文片段（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
+        const res = await MCP_BRIDGE.sendMessage(prompt);
+        if (res && res.ok) {
+          showToast(`已发送 ${label} 给 Agent 审校`);
+        } else {
+          showToast('发送消息被宿主拒绝');
+        }
+        hideSelectionActionBar();
+      } catch (e) {
+        console.error(e);
+        showToast('发送审校消息失败');
+      }
+    }
+
+    function renderRecentPapers() {
+      if (!recentSection || !recentList) return;
+      recentList.textContent = '';
+      if (!Array.isArray(recentPapers) || recentPapers.length === 0) {
+        recentSection.style.display = 'none';
+        return;
+      }
+      recentSection.style.display = 'block';
+      recentPapers.forEach(rp => {
+        const btn = document.createElement('button');
+        btn.className = 'recent-item';
+        const nm = document.createElement('div');
+        nm.className = 'recent-item-name';
+        nm.textContent = rp.title_zh ? `${rp.file || rp.pdf_path} — ${rp.title_zh}` : (rp.file || rp.pdf_path || '未命名 PDF');
+        const pth = document.createElement('div');
+        pth.className = 'recent-item-path';
+        pth.textContent = rp.pdf_path || rp.paper_dir || '';
+        btn.appendChild(nm);
+        btn.appendChild(pth);
+        btn.onclick = () => {
+          selectPaperViaMcp({
+            pdf_path: rp.pdf_path || undefined,
+            paper_dir: rp.paper_dir || undefined,
+            zh_path: rp.zh_path || undefined,
+          });
+        };
+        recentList.appendChild(btn);
+      });
+    }
+
+    function showEmptyGuide(note = '') {
+      if (!emptyGuide) return;
+      if (emptyGuideSub) {
+        emptyGuideSub.textContent = note || '输入本地 PDF 文件路径（或含 PDF 的论文目录），或从下方最近打开列表中一键恢复。';
+      }
+      if (guidePdfInput && !guidePdfInput.value && (currentPdfPath || currentPaperDir)) {
+        guidePdfInput.value = currentPdfPath || currentPaperDir;
+      }
+      if (guideZhInput && !guideZhInput.value && currentZhPath) {
+        guideZhInput.value = currentZhPath;
+      }
+      if (guideCloseBtn) {
+        guideCloseBtn.style.display = currentMeta ? 'inline-flex' : 'none';
+      }
+      renderRecentPapers();
+      emptyGuide.classList.add('open');
+    }
+
+    function hideEmptyGuide() {
+      if (emptyGuide) emptyGuide.classList.remove('open');
+    }
+
+    async function selectPaperViaMcp(args) {
+      if (!IS_MCP_APP || !MCP_BRIDGE) return;
+      try {
+        liveDot.classList.add('updating');
+        const payload = await MCP_BRIDGE.callTool('app_select_paper', args || {}, 10);
+        await applyOpenPaperPayload(payload);
+      } catch (e) {
+        console.error(e);
+        showToast('打开论文失败: ' + (e?.message || e));
+      } finally {
+        setTimeout(() => liveDot.classList.remove('updating'), 300);
+      }
+    }
+
+    async function applyOpenPaperPayload(sc) {
+      if (!sc || typeof sc !== 'object') return;
+      const payloadSeq = ++openPayloadSeq;
+      if (Array.isArray(sc.recent_papers)) {
+        recentPapers = sc.recent_papers;
+      }
+      if (sc.ui_state) {
+        hydrateUiState(sc.ui_state);
+      }
+      if (sc.has_paper === false) {
+        showEmptyGuide(sc.note || '');
+        return;
+      }
+      hideEmptyGuide();
+
+      const incomingPdfPath = sc.pdf_path || sc.meta?.pdf_path || '';
+      const incomingFile = sc.file || sc.meta?.file || '';
+      const switchedPdf = !currentMeta
+        || (Boolean(incomingPdfPath) && incomingPdfPath !== currentPdfPath)
+        || (Boolean(incomingFile) && incomingFile !== currentFile);
+      const nextZhPath = typeof sc.zh_path === 'string'
+        ? sc.zh_path
+        : (switchedPdf ? '' : currentZhPath);
+      const zhPathChanged = nextZhPath !== currentZhPath;
+
+      if (switchedPdf) {
+        fileSwitchEpoch += 1;
+        if (metaAbortCtrl) metaAbortCtrl.abort();
+        if (zhAbortCtrl) zhAbortCtrl.abort();
+        if (textAbortCtrl) textAbortCtrl.abort();
+      } else if (zhPathChanged) {
+        if (zhAbortCtrl) zhAbortCtrl.abort();
+        currentZh = null;
+      }
+      const epoch = fileSwitchEpoch;
+
+      currentPdfPath = incomingPdfPath || currentPdfPath;
+      currentPaperDir = sc.paper_dir || sc.meta?.paper_dir || currentPaperDir;
+      currentZhPath = nextZhPath;
+      currentFile = incomingFile || currentFile;
+      if (switchedPdf) {
+        currentMeta = null;
+        currentZh = null;
+        currentTex = null;
+        texDirty = false;
+        texConflictPending = false;
+        activeTexItemId = null;
+        activeTexRange = null;
+        currentPage = 1;
+        selectedZhId = null;
+        activeSent = null;
+        hoverSent = null;
+        hoveredPdfLink = null;
+        hoveredItemId = null;
+        hoveredPage = null;
+        jumpHistory = [];
+        updateBackJumpBtn();
+        hoverPill.style.display = 'none';
+        hideSelectionActionBar();
+      }
+
+      if (sc.meta && !sc.meta_deferred) {
+        applyLoadedMeta(sc.meta, !switchedPdf, false, epoch);
+      } else {
+        await loadMeta(!switchedPdf, false);
+      }
+      if (epoch !== fileSwitchEpoch || payloadSeq !== openPayloadSeq) return;
+
+      if (sc.zh && !sc.zh_deferred) {
+        applyLoadedZh(sc.zh, false);
+      } else {
+        await loadZh(false);
+      }
+      if (epoch !== fileSwitchEpoch || payloadSeq !== openPayloadSeq) return;
+
+      if (rightPaneMode === 'tex' && zhVisible) {
+        await loadTex(false, false);
+      }
+
+      if (sc.jump_id && itemById[sc.jump_id]) {
+        jumpToZhItem(sc.jump_id, true);
+        if (rightPaneMode === 'tex') {
+          jumpToTexItem(sc.jump_id, false);
+        }
+        jumpToPdfItem(sc.jump_id, sc.page || itemById[sc.jump_id].page || 1);
+        flashPdfBlock(sc.jump_id);
+      } else if (sc.page && Number(sc.page) >= 1) {
+        jumpToPage(Number(sc.page));
+      }
     }
 
     function indexZhData(zh) {
@@ -2041,8 +4016,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function pushJumpHistory() {
       jumpHistory.push({
-        scrollTop: viewer.scrollTop,
-        scrollLeft: viewer.scrollLeft,
+        scrollRatioY: viewer.scrollHeight > 0 ? viewer.scrollTop / viewer.scrollHeight : 0,
+        scrollRatioX: viewer.scrollWidth > 0 ? viewer.scrollLeft / viewer.scrollWidth : 0,
         page: currentPage,
         zhScroll: zhList ? zhList.scrollTop : 0,
         selectedZhId,
@@ -2073,6 +4048,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function jumpToPdfLink(lnk) {
       if (!lnk) return;
       if (lnk.t === 'uri' && lnk.u) {
+        if (IS_MCP_APP) {
+          if (MCP_BRIDGE && /^https?:\/\//i.test(lnk.u)) {
+            MCP_BRIDGE.openLink({ url: lnk.u }).then(res => {
+              if (!res || !res.ok) showToast(`链接地址：${lnk.u}`);
+            }).catch(() => showToast(`链接地址：${lnk.u}`));
+          } else {
+            showToast(`外部链接：${lnk.u}`);
+          }
+          return;
+        }
         window.open(lnk.u, '_blank', 'noopener,noreferrer');
         return;
       }
@@ -2080,10 +4065,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       pushJumpHistory();
       const targetPage = Math.max(1, Math.min(currentMeta ? currentMeta.page_count : lnk.p, Number(lnk.p)));
       const pageCard = viewer.querySelector(`.page-card[data-page="${targetPage}"]`);
-      suppressNextAutoFollow = true;
+      suppressAutoFollowBriefly(750);
       currentPage = targetPage;
       pageInput.value = targetPage;
       if (pageCard) {
+        ensureMcpPageLoaded(targetPage, 8);
         const cardRect = pageCard.getBoundingClientRect();
         const vRect = viewer.getBoundingClientRect();
         const cardTopInViewer = cardRect.top - vRect.top + viewer.scrollTop;
@@ -2099,27 +4085,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       highlightZhCards(true);
       showToast(formatPdfLinkLabel(lnk) + '（点「↩ 返回」或按 Alt+← 可回到原处）');
-      setTimeout(() => { suppressNextAutoFollow = false; }, 750);
     }
 
     function goBackJump() {
       if (!jumpHistory.length) return;
       const prev = jumpHistory.pop();
       updateBackJumpBtn();
-      suppressNextAutoFollow = true;
-      currentPage = prev.page;
-      pageInput.value = prev.page;
+      suppressAutoFollowBriefly(750);
+      const maxPage = currentMeta ? currentMeta.page_count : prev.page;
+      const safePage = Math.max(1, Math.min(maxPage || 1, Number(prev.page) || 1));
+      currentPage = safePage;
+      pageInput.value = safePage;
+      ensureMcpPageLoaded(safePage, 8);
       selectedZhId = prev.selectedZhId;
       activeSent = prev.activeSent;
-      viewer.scrollTo({ left: prev.scrollLeft, top: prev.scrollTop, behavior: 'smooth' });
+      const targetTop = Math.round((prev.scrollRatioY || 0) * viewer.scrollHeight);
+      const targetLeft = Math.round((prev.scrollRatioX || 0) * viewer.scrollWidth);
+      viewer.scrollTo({ left: targetLeft, top: targetTop, behavior: 'smooth' });
       renderPdfOverlays();
       highlightZhCards(false);
       updateZhSentenceClasses();
       if (zhList && typeof prev.zhScroll === 'number') {
         zhList.scrollTo({ top: prev.zhScroll, behavior: 'smooth' });
       }
-      showToast(`已返回第 ${prev.page} 页原位置`);
-      setTimeout(() => { suppressNextAutoFollow = false; }, 750);
+      showToast(`已返回第 ${safePage} 页原位置`);
     }
 
     function renderPdfLinkHoverOverlay() {
@@ -2270,38 +4259,69 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     async function postLockAction(action, ids = [], mode = null) {
       try {
-        const payload = { file: currentFile, action, ids };
-        if (mode) payload.mode = mode;
-        const res = await fetch('/api/locks', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
-        if (!res.ok || data.error) {
-          showToast('锁定更新失败: ' + (data.error || res.status));
-          return;
+        let data;
+        if (IS_MCP_APP) {
+          if (!MCP_BRIDGE) {
+            showToast('MCP 桥接未就绪，暂无法更新锁定');
+            return;
+          }
+          const toolArgs = {
+            action,
+            ids,
+            file: currentFile || undefined,
+            pdf_path: currentPdfPath || undefined,
+            zh_path: currentZhPath || undefined,
+          };
+          if (mode) toolArgs.mode = mode;
+          data = await MCP_BRIDGE.callTool('app_update_locks', toolArgs, 10);
+          if (!data || data.error) {
+            showToast('锁定更新失败: ' + (data?.error || 'unknown error'));
+            return;
+          }
+        } else {
+          const payload = { file: currentFile, action, ids };
+          if (mode) payload.mode = mode;
+          const res = await fetch('/api/locks', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Viewer-Token': VIEWER_TOKEN,
+            },
+            body: JSON.stringify(payload),
+          });
+          data = await res.json();
+          if (!res.ok || data.error) {
+            showToast('锁定更新失败: ' + (data.error || res.status));
+            return;
+          }
         }
         lockedSet = new Set(data.locked_ids || []);
         lockMode = data.mode === 'force_ask' ? 'force_ask' : 'deny';
         if (currentZh) {
           currentZh.locked_ids = data.locked_ids || [];
           currentZh.lock_mode = lockMode;
+          currentZh.mode = lockMode;
           currentZh.locks_mtime = data.locks_mtime || Date.now() / 1000;
           (currentZh.items || []).forEach(it => { it.locked = lockedSet.has(it.id); });
         }
         renderLockControls();
         renderZhPane(true);
         renderPdfLockOverlays();
+        const unmatched = Array.isArray(data.unmatched) ? data.unmatched : [];
+        const warnings = Array.isArray(data.warnings) ? data.warnings : [];
         if (action === 'set_mode') {
           showToast(lockMode === 'deny' ? '已切换为：硬锁禁改模式（Agent 绝对无法修改锁定段）' : '已切换为：强询问模式（Agent 碰触锁定段时强制弹窗确认）');
+        } else if (warnings.length > 0) {
+          showToast(warnings[0]);
+        } else if (unmatched.length > 0) {
+          showToast(`未能在 .tex 中定位 ${unmatched.join(', ')}（未写入空锁，当前共锁定 ${lockedSet.size} 处）`);
         } else {
           const n = lockedSet.size;
           showToast(`已更新锁定状态（当前共锁定 ${n} 处）`);
         }
       } catch (e) {
         console.error(e);
-        showToast('锁定请求异常');
+        showToast('锁定请求异常: ' + (e?.message || ''));
       }
     }
 
@@ -2321,7 +4341,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (lockModeAskBtn) lockModeAskBtn.classList.toggle('active', lockMode === 'force_ask');
       if (pdfLockMarkBtn) pdfLockMarkBtn.classList.toggle('active', showPdfLockMarks);
 
-      if (!lockSecList || !currentZh || !currentZh.available) return;
+      if (!lockSecList) return;
+      if (!currentZh || !currentZh.available) {
+        lockSecList.textContent = '';
+        return;
+      }
       const groups = [];
       const gMap = {};
       (currentZh.items || []).forEach(it => {
@@ -2406,6 +4430,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       currentPage = primary.page;
       pageInput.value = primary.page;
+      ensureMcpPageLoaded(primary.page, 8);
       const cardRect = pageCard.getBoundingClientRect();
       const vRect = viewer.getBoundingClientRect();
       const cardTopInViewer = cardRect.top - vRect.top + viewer.scrollTop;
@@ -2444,11 +4469,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       if (zhFilterMode === 'todo' && !item.is_todo) {
         zhFilterMode = 'all';
-        localStorage.setItem('paper_zh_filter', 'all');
+        safeStorageSet('paper_zh_filter', 'all');
+        scheduleSaveUiState();
         needRerender = true;
-      } else if (zhFilterMode === 'page' && Number(item.page) !== currentPage) {
+      } else if (zhFilterMode === 'locked' && !lockedSet.has(item.id)) {
         zhFilterMode = 'all';
-        localStorage.setItem('paper_zh_filter', 'all');
+        safeStorageSet('paper_zh_filter', 'all');
+        scheduleSaveUiState();
+        needRerender = true;
+      } else if (zhFilterMode === 'page' && !itemMatchesPage(item, currentPage)) {
+        zhFilterMode = 'all';
+        safeStorageSet('paper_zh_filter', 'all');
+        scheduleSaveUiState();
         needRerender = true;
       }
 
@@ -2463,7 +4495,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       requestAnimationFrame(() => {
         const card = zhList.querySelector(`.zh-card[data-id="${CSS.escape(itemId)}"]`);
         if (card) {
-          card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          scrollChildIntoContainer(zhList, card, 'center', 'smooth');
           if (flash) {
             card.classList.remove('flash-ring');
             void card.offsetWidth;
@@ -2489,6 +4521,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       currentPage = primary.page;
       pageInput.value = primary.page;
+      ensureMcpPageLoaded(primary.page, 8);
       const cardRect = pageCard.getBoundingClientRect();
       const vRect = viewer.getBoundingClientRect();
       const cardTopInViewer = cardRect.top - vRect.top + viewer.scrollTop;
@@ -2500,19 +4533,601 @@ HTML_PAGE = r"""<!DOCTYPE html>
       renderPdfOverlays();
     }
 
-    function applyLayoutState() {
+    function updateTexStatusHeader() {
+      if (texDirtyPill) {
+        texDirtyPill.style.display = texDirty ? 'inline-block' : 'none';
+      }
+      if (texSaveBtn) {
+        texSaveBtn.classList.toggle('is-dirty', texDirty);
+        texSaveBtn.textContent = texSaving ? '保存中...' : (texConflictPending ? '⚠ 确认覆盖' : (texDirty ? '💾 保存*' : '💾 保存'));
+      }
+      if (texCompileBtn) {
+        texCompileBtn.textContent = texCompiling ? '⏳ 编译中...' : '⚡ 保存并编译';
+        texCompileBtn.disabled = texCompiling;
+      }
+      if (rightPaneMode === 'tex' && zhUpdatedAt) {
+        if (!currentTex) {
+          zhUpdatedAt.textContent = texInFlight ? '读取源码中...' : '源码未加载';
+        } else if (!currentTex.available) {
+          zhUpdatedAt.textContent = '未找到 .tex';
+        } else {
+          zhUpdatedAt.textContent = `${currentTex.tex || '.tex'} · ${texDirty ? '未保存' : ('已存 ' + (currentTex.mtime_str || '--:--:--'))}`;
+        }
+      } else if (rightPaneMode === 'zh' && zhUpdatedAt && currentZh) {
+        zhUpdatedAt.textContent = currentZh.available ? `同步 ${currentZh.mtime_str}` : (currentZh.error ? 'JSON 异常' : '未挂载对照');
+      }
+    }
+
+    function applyLayoutState(persist = true) {
+      const isTex = (rightPaneMode === 'tex');
       zhPane.classList.toggle('hidden', !zhVisible);
       splitter.classList.toggle('hidden', !zhVisible);
-      zhToggleBtn.classList.toggle('active', zhVisible);
+      zhToggleBtn.classList.toggle('active', zhVisible && !isTex);
+      if (texToggleBtn) texToggleBtn.classList.toggle('active', zhVisible && isTex);
+      if (paneTabZhBtn) paneTabZhBtn.classList.toggle('active', !isTex);
+      if (paneTabTexBtn) paneTabTexBtn.classList.toggle('active', isTex);
+      if (zhControlsRow) zhControlsRow.classList.toggle('hidden', isTex);
+      if (texControlsRow) texControlsRow.classList.toggle('open', isTex);
+      if (zhList) zhList.classList.toggle('hidden', isTex);
+      if (zhTipBar) zhTipBar.classList.toggle('hidden', isTex);
+      if (texViewWrap) texViewWrap.classList.toggle('open', isTex);
+      if (texWrapBtn) texWrapBtn.classList.toggle('active', texWrap);
+      if (texTextarea) texTextarea.classList.toggle('nowrap', !texWrap);
+      updateTexStatusHeader();
 
       splitContainer.classList.toggle('dir-row', splitDir === 'row');
       splitContainer.classList.toggle('dir-col', splitDir === 'col');
       splitDirBtn.textContent = splitDir === 'row' ? '左右分栏' : '上下分栏';
       splitDirBtn.style.display = zhVisible ? 'inline-flex' : 'none';
 
-      localStorage.setItem('paper_zh_visible', zhVisible ? '1' : '0');
-      localStorage.setItem('paper_split_dir', splitDir);
-      requestAnimationFrame(() => { if (zoomMode === 'fit') applyZoom(); });
+      if (persist) {
+        safeStorageSet('paper_zh_visible', zhVisible ? '1' : '0');
+        safeStorageSet('paper_right_mode', rightPaneMode);
+        safeStorageSet('paper_tex_wrap', texWrap ? '1' : '0');
+        safeStorageSet('paper_split_dir', splitDir);
+        scheduleSaveUiState();
+      }
+      requestAnimationFrame(() => {
+        if (zoomMode === 'fit') applyZoom();
+        if (zhVisible && isTex) {
+          if (!currentTex && !texInFlight && (currentPdfPath || currentFile || !IS_MCP_APP)) {
+            loadTex(false, false);
+          } else {
+            scheduleRenderTexGutter(0);
+          }
+        }
+      });
+    }
+
+    async function setRightPaneMode(mode, targetItemId = null, focusEditor = false) {
+      const nextMode = mode === 'tex' ? 'tex' : 'zh';
+      rightPaneMode = nextMode;
+      zhVisible = true;
+      applyLayoutState(true);
+      if (nextMode === 'tex') {
+        if (!currentTex || !currentTex.available) {
+          await loadTex(false, false);
+        }
+        const jumpId = targetItemId || selectedZhId;
+        if (jumpId) {
+          jumpToTexItem(jumpId, focusEditor);
+        } else {
+          renderTexGutter();
+          if (focusEditor && texTextarea) texTextarea.focus();
+        }
+      } else if (targetItemId && itemById[targetItemId]) {
+        jumpToZhItem(targetItemId, true);
+      }
+    }
+
+    function parseLineRangeFallback(linesStr) {
+      if (!linesStr || typeof linesStr !== 'string') return null;
+      const m = linesStr.match(/L?(\d+)(?:\s*[-–—]\s*L?(\d+))?/i);
+      if (!m) return null;
+      const s = Number(m[1]);
+      const e = m[2] ? Number(m[2]) : s;
+      if (!Number.isFinite(s) || s < 1) return null;
+      return [s, Math.max(s, e)];
+    }
+
+    function getSpanForItem(itemId) {
+      if (!itemId) return null;
+      if (currentTex && currentTex.spans && Array.isArray(currentTex.spans[itemId])) {
+        const [s, e] = currentTex.spans[itemId];
+        if (s >= 1) return [s, Math.max(s, e || s)];
+      }
+      const it = itemById[itemId];
+      if (it && it.lines) {
+        return parseLineRangeFallback(it.lines);
+      }
+      return null;
+    }
+
+    function rebuildTexJumpDropdown() {
+      if (!texJumpSelect) return;
+      const prevVal = texJumpSelect.value;
+      texJumpSelect.innerHTML = '';
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = '跳至段落...';
+      texJumpSelect.appendChild(defOpt);
+      const items = (currentZh && Array.isArray(currentZh.items)) ? currentZh.items : [];
+      items.forEach(it => {
+        const sp = getSpanForItem(it.id);
+        const opt = document.createElement('option');
+        opt.value = it.id;
+        const lnTag = sp ? `L${sp[0]}-${sp[1]}` : (`P${it.page}`);
+        const ttl = (it.title || it.section || '').slice(0, 22);
+        opt.textContent = `${it.id} (${lnTag})${ttl ? ' · ' + ttl : ''}`;
+        texJumpSelect.appendChild(opt);
+      });
+      if (activeTexItemId && items.some(x => x.id === activeTexItemId)) {
+        texJumpSelect.value = activeTexItemId;
+      } else if (prevVal && items.some(x => x.id === prevVal)) {
+        texJumpSelect.value = prevVal;
+      }
+    }
+
+    function updateTexSpanBanner(cursorLine = null) {
+      if (!texSpanInfo) return;
+      if (!currentTex || !currentTex.available) {
+        texSpanInfo.textContent = currentTex?.error || '未找到对应的 .tex 源码文件';
+        return;
+      }
+      const id = activeTexItemId;
+      const it = id ? itemById[id] : null;
+      const rng = activeTexRange;
+      const lnPart = cursorLine ? `第 ${cursorLine} 行 · ` : '';
+      if (it && rng) {
+        texSpanInfo.textContent = `${lnPart}当前段：${it.id} (L${rng[0]}–${rng[1]}) · ${it.section || ''} ${it.title || ''}`;
+        if (lockedSet.has(it.id)) {
+          const tag = document.createElement('span');
+          tag.className = 'span-lock-tag';
+          tag.textContent = '🔒 Agent已锁（人工可直接改，保存自动同步锁行号）';
+          texSpanInfo.appendChild(tag);
+        }
+      } else if (rng) {
+        texSpanInfo.textContent = `${lnPart}定位范围：L${rng[0]}–${rng[1]}（共 ${currentTex.line_count || 0} 行）`;
+      } else {
+        texSpanInfo.textContent = `${lnPart}${currentTex.tex}（共 ${(texTextarea?.value || '').split('\n').length} 行 · 点击左侧 PDF 可自动定位）`;
+      }
+    }
+
+    function scheduleRenderTexGutter(delayMs = 90) {
+      if (texGutterTimer) clearTimeout(texGutterTimer);
+      if (delayMs <= 0) {
+        renderTexGutter();
+        return;
+      }
+      texGutterTimer = setTimeout(() => {
+        texGutterTimer = null;
+        renderTexGutter();
+      }, delayMs);
+    }
+
+    function renderTexGutter() {
+      if (!texGutter || !texTextarea) return;
+      if (!zhVisible || rightPaneMode !== 'tex') return;
+      const val = texTextarea.value || '';
+      const lines = val.split('\n');
+      const nLines = Math.max(1, lines.length);
+
+      const lockedLines = new Set();
+      if (currentTex && currentTex.spans && lockedSet.size > 0) {
+        lockedSet.forEach(cid => {
+          const sp = currentTex.spans[cid];
+          if (Array.isArray(sp) && sp.length >= 2) {
+            for (let k = sp[0]; k <= sp[1]; k++) lockedLines.add(k);
+          }
+        });
+      }
+      const spanS = activeTexRange ? activeTexRange[0] : -1;
+      const spanE = activeTexRange ? activeTexRange[1] : -1;
+
+      let heights = null;
+      if (texWrap && texMirror && texTextarea.clientWidth > 40) {
+        texMirror.style.width = `${texTextarea.clientWidth}px`;
+        const mFrag = document.createDocumentFragment();
+        for (let i = 0; i < nLines; i++) {
+          const row = document.createElement('div');
+          row.className = 'tex-mirror-ln';
+          row.textContent = lines[i] || ' ';
+          mFrag.appendChild(row);
+        }
+        texMirror.textContent = '';
+        texMirror.appendChild(mFrag);
+        const mChildren = texMirror.children;
+        heights = new Array(nLines);
+        for (let i = 0; i < nLines; i++) {
+          heights[i] = mChildren[i] ? Math.max(20, mChildren[i].offsetHeight) : 20;
+        }
+      }
+
+      const gFrag = document.createDocumentFragment();
+      for (let i = 1; i <= nLines; i++) {
+        const div = document.createElement('div');
+        let cls = 'tex-gutter-ln';
+        if (i >= spanS && i <= spanE) cls += ' is-span-line';
+        else if (lockedLines.has(i)) cls += ' is-locked-line';
+        div.className = cls;
+        if (heights) {
+          div.style.height = `${heights[i - 1]}px`;
+        }
+        div.textContent = String(i);
+        gFrag.appendChild(div);
+      }
+      texGutter.textContent = '';
+      texGutter.appendChild(gFrag);
+      texGutter.scrollTop = texTextarea.scrollTop;
+    }
+
+    function getLineCharOffsets(text, startLine, endLine) {
+      const lines = text.split('\n');
+      const total = lines.length;
+      const sLn = Math.max(1, Math.min(total, Number(startLine) || 1));
+      const eLn = Math.max(sLn, Math.min(total, Number(endLine) || sLn));
+      let charStart = 0;
+      for (let i = 0; i < sLn - 1; i++) {
+        charStart += lines[i].length + 1;
+      }
+      let charEnd = charStart;
+      for (let i = sLn - 1; i < eLn; i++) {
+        charEnd += lines[i].length + (i < eLn - 1 ? 1 : 0);
+      }
+      return { sLn, eLn, charStart, charEnd };
+    }
+
+    function jumpToTexLine(startLine, endLine = startLine, itemId = null, focusEditor = false) {
+      if (!texTextarea || !currentTex || !currentTex.available) return;
+      const val = texTextarea.value || '';
+      const { sLn, eLn, charStart } = getLineCharOffsets(val, startLine, endLine);
+      activeTexItemId = itemId;
+      activeTexRange = [sLn, eLn];
+      if (texJumpSelect) {
+        texJumpSelect.value = (itemId && itemById[itemId]) ? itemId : '';
+      }
+      renderTexGutter();
+      updateTexSpanBanner(sLn);
+
+      const gRow = texGutter.children[sLn - 1];
+      const topPx = gRow ? (gRow.offsetTop - 10) : ((sLn - 1) * 20);
+      const targetScroll = Math.max(0, topPx - Math.round(texTextarea.clientHeight * 0.22));
+      texTextarea.scrollTo({ top: targetScroll, behavior: 'smooth' });
+      texGutter.scrollTop = targetScroll;
+
+      if (focusEditor) {
+        texTextarea.focus({ preventScroll: true });
+        texTextarea.setSelectionRange(charStart, charStart);
+      }
+    }
+
+    function jumpToTexItem(itemId, focusEditor = false) {
+      if (!itemId) return;
+      selectedZhId = itemId;
+      const sp = getSpanForItem(itemId);
+      if (sp) {
+        jumpToTexLine(sp[0], sp[1], itemId, focusEditor);
+      } else {
+        activeTexItemId = itemId;
+        activeTexRange = null;
+        updateTexSpanBanner();
+        showToast(`未在 .tex 中定位到 ${itemId} 的精确行号，可直接在上方搜索框查找`);
+      }
+    }
+
+    function syncCursorToTexSpan() {
+      if (!texTextarea || !currentTex || !currentTex.available) return;
+      const pos = texTextarea.selectionStart || 0;
+      const curLine = texTextarea.value.slice(0, pos).split('\n').length;
+      let hitId = null;
+      let hitRange = null;
+      if (currentTex.spans) {
+        for (const [cid, rng] of Object.entries(currentTex.spans)) {
+          if (Array.isArray(rng) && curLine >= rng[0] && curLine <= rng[1]) {
+            if (!hitRange || (rng[1] - rng[0]) < (hitRange[1] - hitRange[0])) {
+              hitId = cid;
+              hitRange = [rng[0], rng[1]];
+            }
+          }
+        }
+      }
+      const changedSpan = hitId !== activeTexItemId;
+      activeTexItemId = hitId;
+      activeTexRange = hitRange;
+      if (texJumpSelect && hitId && itemById[hitId]) {
+        texJumpSelect.value = hitId;
+      }
+      updateTexSpanBanner(curLine);
+      if (changedSpan && texGutter) {
+        const s = hitRange ? hitRange[0] : -1;
+        const e = hitRange ? hitRange[1] : -1;
+        for (let i = 0; i < texGutter.children.length; i++) {
+          const ln = i + 1;
+          texGutter.children[i].classList.toggle('is-span-line', ln >= s && ln <= e);
+        }
+      }
+    }
+
+    function renderTexDiagnostics(errors = [], warnings = []) {
+      if (!texDiagBar) return;
+      texDiagBar.textContent = '';
+      if (!Array.isArray(errors) || errors.length === 0) {
+        texDiagBar.classList.remove('open');
+        return;
+      }
+      errors.forEach(err => {
+        const row = document.createElement('div');
+        row.className = 'tex-diag-item';
+        const ln = err && Number.isInteger(err.line) ? err.line : null;
+        row.textContent = ln ? `❌ L${ln}: ${err.message}` : `❌ ${err?.message || err}`;
+        if (ln) {
+          row.title = `点击跳至第 ${ln} 行修复`;
+          row.onclick = () => jumpToTexLine(ln, ln, null, true);
+        }
+        texDiagBar.appendChild(row);
+      });
+      texDiagBar.classList.add('open');
+    }
+
+    async function loadTex(forceDisk = false, isAuto = false) {
+      if (texInFlight) return;
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      const epoch = fileSwitchEpoch;
+      texInFlight = true;
+      updateTexStatusHeader();
+      try {
+        let data;
+        if (IS_MCP_APP) {
+          if (!MCP_BRIDGE) return;
+          data = await MCP_BRIDGE.callTool(
+            'app_get_tex',
+            {
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            isAuto ? 1 : 9,
+          );
+          if (data && data.encoding === 'json+gzip' && typeof data.tex_gz_b64 === 'string' && data.tex_gz_b64) {
+            data = JSON.parse(await decodeGzipBase64ToText(data.tex_gz_b64));
+          }
+        } else {
+          const url = `/api/tex${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
+          const res = await fetch(url, { cache: 'no-store' });
+          if (!res.ok) return;
+          data = await res.json();
+        }
+        if (epoch !== fileSwitchEpoch || !data) return;
+        if (data.tex_path) currentTexPath = data.tex_path;
+        if (data.tex_uri) currentTexUri = data.tex_uri;
+        updateOpenTexButton();
+
+        if (texDirty && !forceDisk && currentTex && currentTex.available) {
+          currentTex.spans = data.spans || currentTex.spans;
+          if (data.mtime && data.mtime !== currentTex.mtime) {
+            showToast('检测到磁盘 .tex 有外部修改（当前编辑器有未保存内容，未自动覆盖）');
+          }
+          return;
+        }
+
+        const prevScroll = texTextarea ? texTextarea.scrollTop : 0;
+        currentTex = data;
+        if (texTextarea) {
+          if (data.available) {
+            texTextarea.disabled = false;
+            texTextarea.value = data.content || '';
+          } else {
+            texTextarea.disabled = true;
+            texTextarea.value = data.error || '未找到对应的 .tex 源码文件。';
+          }
+        }
+        texDirty = false;
+        texConflictPending = false;
+        renderTexDiagnostics([]);
+        rebuildTexJumpDropdown();
+        updateTexStatusHeader();
+        renderTexGutter();
+        updateTexSpanBanner();
+        if (preserveScrollNeeded(isAuto, forceDisk) && texTextarea) {
+          texTextarea.scrollTop = prevScroll;
+          if (texGutter) texGutter.scrollTop = prevScroll;
+        }
+        if (forceDisk && !isAuto) {
+          showToast(`已从磁盘重读 ${data.tex || '.tex'}`);
+        }
+      } catch (e) {
+        console.error(e);
+        if (!isAuto) showToast('加载 .tex 源码失败: ' + (e?.message || e));
+      } finally {
+        texInFlight = false;
+        updateTexStatusHeader();
+      }
+    }
+
+    function preserveScrollNeeded(isAuto, forceDisk) {
+      return Boolean(isAuto || forceDisk);
+    }
+
+    async function saveTexContent(forceOverride = false) {
+      if (!currentTex || !currentTex.available || !texTextarea || texSaving) return false;
+      const force = Boolean(forceOverride || texConflictPending);
+      texSaving = true;
+      updateTexStatusHeader();
+      try {
+        const content = texTextarea.value;
+        let res;
+        if (IS_MCP_APP) {
+          res = await MCP_BRIDGE.callTool(
+            'app_save_tex',
+            {
+              content,
+              expected_mtime: currentTex.mtime || undefined,
+              force,
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            10,
+          );
+        } else {
+          const httpRes = await fetch('/api/tex', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Viewer-Token': VIEWER_TOKEN,
+            },
+            body: JSON.stringify({
+              file: currentFile,
+              content,
+              expected_mtime: currentTex.mtime || null,
+              force,
+            }),
+          });
+          res = await httpRes.json();
+        }
+        if (res && res.conflict) {
+          texConflictPending = true;
+          updateTexStatusHeader();
+          showToast(res.error || '磁盘文件已变动，再次点击「⚠ 确认覆盖」将强制写入');
+          return false;
+        }
+        if (!res || !res.ok) {
+          showToast('保存失败: ' + (res?.error || 'unknown error'));
+          return false;
+        }
+        currentTex.mtime = res.mtime;
+        currentTex.mtime_str = res.mtime_str;
+        currentTex.line_count = res.line_count;
+        if (res.spans) currentTex.spans = res.spans;
+        if (currentMeta) currentMeta.tex_mtime = res.mtime;
+        texDirty = false;
+        texConflictPending = false;
+        rebuildTexJumpDropdown();
+        renderTexGutter();
+        updateTexStatusHeader();
+        showToast(`已保存 ${res.tex || '.tex'} (${res.mtime_str})`);
+        return true;
+      } catch (e) {
+        console.error(e);
+        showToast('保存异常: ' + (e?.message || e));
+        return false;
+      } finally {
+        texSaving = false;
+        updateTexStatusHeader();
+      }
+    }
+
+    async function saveAndCompileTex() {
+      if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
+      const force = Boolean(texConflictPending);
+      texCompiling = true;
+      liveDot.classList.add('updating');
+      updateTexStatusHeader();
+      showToast('正在保存并运行 pdflatex 编译...');
+      try {
+        const content = texTextarea.value;
+        let res;
+        if (IS_MCP_APP) {
+          res = await MCP_BRIDGE.callTool(
+            'app_compile_tex',
+            {
+              content,
+              expected_mtime: currentTex.mtime || undefined,
+              force,
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            10,
+          );
+        } else {
+          const httpRes = await fetch('/api/compile', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Viewer-Token': VIEWER_TOKEN,
+            },
+            body: JSON.stringify({
+              file: currentFile,
+              content,
+              expected_mtime: currentTex.mtime || null,
+              force,
+            }),
+          });
+          res = await httpRes.json();
+        }
+        if (res && res.conflict) {
+          texConflictPending = true;
+          updateTexStatusHeader();
+          showToast(res.error || '磁盘文件已变动，请先点「⚠ 确认覆盖」或「重读」');
+          return;
+        }
+        if (res && res.saved) {
+          currentTex.mtime = res.tex_mtime || currentTex.mtime;
+          currentTex.mtime_str = res.tex_mtime_str || currentTex.mtime_str;
+          if (res.spans) currentTex.spans = res.spans;
+          if (currentMeta && res.tex_mtime) currentMeta.tex_mtime = res.tex_mtime;
+          texDirty = false;
+          texConflictPending = false;
+          rebuildTexJumpDropdown();
+          renderTexGutter();
+        }
+        if (!res || !res.ok) {
+          renderTexDiagnostics(res?.errors || [{ line: null, message: res?.error || '编译失败' }], res?.warnings || []);
+          showToast(`编译存在错误：${res?.error || '请查看上方红色诊断条'}`);
+          return;
+        }
+        renderTexDiagnostics([], res.warnings || []);
+        await Promise.all([loadMeta(true, false), loadZh(false)]);
+        const warnNote = (Array.isArray(res.warnings) && res.warnings.length > 0) ? `（含 ${res.warnings.length} 处 Overfull 提示）` : '';
+        showToast(`✅ 编译成功 (${res.elapsed_sec}s)，左侧 PDF 已实时更新${warnNote}`);
+      } catch (e) {
+        console.error(e);
+        showToast('编译请求失败: ' + (e?.message || e));
+      } finally {
+        texCompiling = false;
+        setTimeout(() => liveDot.classList.remove('updating'), 350);
+        updateTexStatusHeader();
+      }
+    }
+
+    function runTexSearch(reverse = false) {
+      if (!texTextarea || !texSearchInput || !currentTex || !currentTex.available) return;
+      const raw = texSearchInput.value.trim();
+      if (!raw) return;
+      const lineMatch = raw.match(/^:(\d+)$/);
+      if (lineMatch) {
+        const ln = Number(lineMatch[1]);
+        jumpToTexLine(ln, ln, null, true);
+        showToast(`已跳至第 ${ln} 行`);
+        return;
+      }
+      const hay = texTextarea.value.toLowerCase();
+      const needle = raw.toLowerCase();
+      if (lastTexSearchQuery !== needle) {
+        lastTexSearchQuery = needle;
+        lastTexSearchPos = -1;
+      }
+      let idx = -1;
+      if (reverse) {
+        const from = lastTexSearchPos > 0 ? (lastTexSearchPos - 1) : (hay.length - 1);
+        idx = hay.lastIndexOf(needle, from);
+        if (idx === -1) idx = hay.lastIndexOf(needle);
+      } else {
+        const from = Math.max(0, (lastTexSearchPos >= 0 ? lastTexSearchPos + 1 : (texTextarea.selectionStart || 0)));
+        idx = hay.indexOf(needle, from);
+        if (idx === -1) idx = hay.indexOf(needle, 0);
+      }
+      if (idx === -1) {
+        showToast(`源码中未找到 "${raw}"`);
+        return;
+      }
+      lastTexSearchPos = idx;
+      const hitLine = texTextarea.value.slice(0, idx).split('\n').length;
+      jumpToTexLine(hitLine, hitLine, activeTexItemId, false);
+      texTextarea.focus({ preventScroll: true });
+      texTextarea.setSelectionRange(idx, idx + raw.length);
+      syncCursorToTexSpan();
     }
 
     function computePageWidth() {
@@ -2545,6 +5160,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       zoomScale = clamped;
       zoomMode = 'manual';
       applyZoom();
+      scheduleSaveUiState();
 
       viewer.scrollLeft = Math.max(0, ratioX * viewer.scrollWidth - relX);
       viewer.scrollTop = Math.max(0, ratioY * viewer.scrollHeight - relY);
@@ -2683,13 +5299,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
             flashPdfBlock(hit.id);
           }
           jumpToZhItem(hit.id, true);
+          if (rightPaneMode === 'tex') {
+            jumpToTexItem(hit.id, false);
+          }
           requestAnimationFrame(() => {
             updateZhSentenceClasses();
             if (sentHit && sentHit.zhIndices && sentHit.zhIndices.length) {
               const targetSpan = zhList.querySelector(
                 `.zh-card[data-id="${CSS.escape(hit.id)}"] .zh-sent[data-sidx="${sentHit.zhIndices[0]}"]`
               );
-              if (targetSpan) targetSpan.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              if (targetSpan) scrollChildIntoContainer(zhList, targetSpan, 'center', 'smooth');
             }
           });
         }
@@ -2699,75 +5318,315 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const _measureCanvas = document.createElement('canvas');
     const _measureCtx = _measureCanvas.getContext('2d');
 
+    function populateSinglePageTextLayer(card, pInfo) {
+      if (!card || !pInfo) return;
+      const tl = card.querySelector('.page-text-layer');
+      if (!tl) return;
+      tl.textContent = '';
+      const pw = pInfo.w || Number(card.dataset.pw) || 612;
+      const ph = pInfo.h || Number(card.dataset.ph) || 792;
+      const frag = document.createDocumentFragment();
+      (pInfo.runs || []).forEach(run => {
+        const [x0, y0, rw, rh, txt, sep] = run;
+        if (!txt) return;
+        // Defensive skip for degenerate vertical/rotated bounding boxes
+        if (rh > rw * 1.8 && rh > 20) return;
+        const fsPt = Math.max(4.5, Math.min(36, rh * 0.86));
+        _measureCtx.font = `${fsPt.toFixed(2)}px "Times New Roman", Times, Georgia, serif`;
+        const natW = Math.max(1.0, _measureCtx.measureText(txt).width);
+        const sx = Math.max(0.55, Math.min(1.65, rw / natW));
+
+        const sp = document.createElement('span');
+        sp.className = 'pdf-tl-span';
+        sp.dataset.x0 = (x0 / pw).toFixed(4);
+        sp.dataset.x1 = ((x0 + rw) / pw).toFixed(4);
+        sp.dataset.nx = ((x0 + rw * 0.5) / pw).toFixed(4);
+        sp.dataset.ny = ((y0 + rh * 0.5) / ph).toFixed(4);
+        sp.style.left = ((x0 / pw) * 100).toFixed(3) + '%';
+        sp.style.top = ((y0 / ph) * 100).toFixed(3) + '%';
+        sp.style.fontSize = `calc(var(--page-scale) * ${fsPt.toFixed(2)}px)`;
+        sp.style.transform = `scaleX(${sx.toFixed(4)})`;
+        sp.textContent = txt;
+        frag.appendChild(sp);
+        if (sep) frag.appendChild(document.createTextNode(sep));
+      });
+      tl.appendChild(frag);
+    }
+
     function populateTextLayers(textData) {
       if (!textData || !Array.isArray(textData.pages)) return;
+      if (currentMeta && textData.file && textData.file !== currentMeta.file) return;
       viewer.querySelectorAll('.page-card').forEach(card => {
         const pIdx = Number(card.dataset.page) - 1;
-        const tl = card.querySelector('.page-text-layer');
         const pInfo = textData.pages[pIdx];
-        if (!tl || !pInfo) return;
-        tl.innerHTML = '';
-        const pw = pInfo.w || 612;
-        const ph = pInfo.h || 792;
-        const frag = document.createDocumentFragment();
-        (pInfo.runs || []).forEach(run => {
-          const [x0, y0, rw, rh, txt, sep] = run;
-          if (!txt) return;
-          const fsPt = Math.max(4.5, rh * 0.86);
-          _measureCtx.font = `${fsPt.toFixed(2)}px "Times New Roman", Times, Georgia, serif`;
-          const natW = Math.max(1.0, _measureCtx.measureText(txt).width);
-          const sx = Math.max(0.55, Math.min(1.65, rw / natW));
-
-          const sp = document.createElement('span');
-          sp.className = 'pdf-tl-span';
-          sp.dataset.nx = ((x0 + rw * 0.5) / pw).toFixed(4);
-          sp.dataset.ny = ((y0 + rh * 0.5) / ph).toFixed(4);
-          sp.style.left = ((x0 / pw) * 100).toFixed(3) + '%';
-          sp.style.top = ((y0 / ph) * 100).toFixed(3) + '%';
-          sp.style.fontSize = `calc(var(--page-scale) * ${fsPt.toFixed(2)}px)`;
-          sp.style.transform = `scaleX(${sx.toFixed(4)})`;
-          sp.textContent = txt;
-          frag.appendChild(sp);
-          if (sep) frag.appendChild(document.createTextNode(sep));
-        });
-        tl.appendChild(frag);
+        if (pInfo) {
+          mcpLoadedTextPages.set(pIdx, pInfo);
+          populateSinglePageTextLayer(card, pInfo);
+        }
       });
     }
 
-    async function loadTextLayer() {
+    function scrollChildIntoContainer(container, child, block = 'start', behavior = 'smooth') {
+      if (!container || !child) return;
+      const cRect = container.getBoundingClientRect();
+      const tRect = child.getBoundingClientRect();
+      const relTop = tRect.top - cRect.top + container.scrollTop;
+      let nextTop = relTop;
+      if (block === 'center') {
+        nextTop = relTop - (container.clientHeight - tRect.height) / 2;
+      } else if (block === 'end') {
+        nextTop = relTop - (container.clientHeight - tRect.height);
+      } else {
+        nextTop = relTop - 8;
+      }
+      container.scrollTo({ top: Math.max(0, Math.round(nextTop)), behavior });
+    }
+
+    async function decodeGzipBase64ToArrayBuffer(b64) {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('DecompressionStream unavailable');
+      }
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const ds = new DecompressionStream('gzip');
+      const stream = new Blob([bytes]).stream().pipeThrough(ds);
+      return await new Response(stream).arrayBuffer();
+    }
+
+    async function decodeGzipBase64ToText(b64) {
+      const ab = await decodeGzipBase64ToArrayBuffer(b64);
+      return new TextDecoder('utf-8').decode(ab);
+    }
+
+    async function decodeGzipBase64ToBlobUrl(b64, mimeType = 'image/svg+xml;charset=utf-8') {
+      const ab = await decodeGzipBase64ToArrayBuffer(b64);
+      const blobUrl = URL.createObjectURL(new Blob([ab], { type: mimeType }));
+      activeBlobUrls.add(blobUrl);
+      return blobUrl;
+    }
+
+    function setImageSrcAndWait(img, src) {
+      if (!img || !src) {
+        return Promise.reject(new Error('Missing image element or src'));
+      }
+      // In mock/headless DOMs without HTMLImageElement.prototype.decode, set src synchronously and resolve.
+      if (typeof img.decode !== 'function') {
+        img.src = src;
+        return Promise.resolve();
+      }
+      img.loading = 'eager';
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (ok, err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          img.removeEventListener('load', onLoad);
+          img.removeEventListener('error', onError);
+          if (ok) resolve();
+          else reject(err);
+        };
+        const onLoad = () => finish(true);
+        const onError = () => finish(false, new Error('Image failed to decode'));
+        const timer = setTimeout(() => finish(true), 4000);
+        img.addEventListener('load', onLoad, { once: true });
+        img.addEventListener('error', onError, { once: true });
+        img.src = src;
+        if (img.complete && img.naturalWidth > 0) {
+          finish(true);
+        }
+      });
+    }
+
+    async function loadMcpPageAssets(card, pageIdx, meta, epoch, priority = 2, signal = null) {
+      if (!IS_MCP_APP || !MCP_BRIDGE) return;
+      if (epoch !== fileSwitchEpoch) return;
+      if (card.dataset.mcpLoaded === '1' || card.dataset.mcpLoading === '1') return;
+      card.dataset.mcpLoading = '1';
+      const img = card.querySelector('img');
       try {
-        const url = `/api/text${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = await res.json();
-        populateTextLayers(data);
-      } catch (e) {
-        console.error(e);
+        const svgRes = await MCP_BRIDGE.callTool(
+          'app_get_page_svg',
+          { page_idx: pageIdx, pdf_path: currentPdfPath || undefined, file: meta.file },
+          { priority, signal },
+        );
+        if (epoch !== fileSwitchEpoch) return;
+        let resolvedSrc = '';
+        if (svgRes && typeof svgRes.svg === 'string' && svgRes.svg) {
+          const blobUrl = URL.createObjectURL(new Blob([svgRes.svg], { type: 'image/svg+xml;charset=utf-8' }));
+          activeBlobUrls.add(blobUrl);
+          resolvedSrc = blobUrl;
+        } else if (svgRes && typeof svgRes.svg_gz_b64 === 'string' && svgRes.svg_gz_b64) {
+          resolvedSrc = await decodeGzipBase64ToBlobUrl(svgRes.svg_gz_b64, 'image/svg+xml;charset=utf-8');
+        } else if (
+          svgRes &&
+          svgRes.encoding === 'svg+gzip+chunked' &&
+          typeof svgRes.svg_gz_chunk === 'string' &&
+          svgRes.svg_gz_chunk &&
+          Number.isInteger(svgRes.total_chunks) &&
+          svgRes.total_chunks >= 1
+        ) {
+          const totalChunks = svgRes.total_chunks;
+          const chunkParts = new Array(totalChunks);
+          chunkParts[0] = svgRes.svg_gz_chunk;
+          const chunkId = typeof svgRes.chunk_id === 'string' && svgRes.chunk_id ? svgRes.chunk_id : undefined;
+          for (let ci = 1; ci < totalChunks; ci++) {
+            if (epoch !== fileSwitchEpoch) return;
+            const nextRes = await MCP_BRIDGE.callTool(
+              'app_get_page_svg',
+              {
+                page_idx: pageIdx,
+                chunk_idx: ci,
+                chunk_id: chunkId,
+                pdf_path: currentPdfPath || undefined,
+                file: meta.file,
+              },
+              { priority, signal },
+            );
+            if (epoch !== fileSwitchEpoch) return;
+            if (!nextRes || typeof nextRes.svg_gz_chunk !== 'string' || !nextRes.svg_gz_chunk) {
+              throw new Error(`Missing SVG chunk ${ci + 1}/${totalChunks} for page ${pageIdx + 1}`);
+            }
+            chunkParts[ci] = nextRes.svg_gz_chunk;
+          }
+          const fullGzB64 = chunkParts.join('');
+          if (Number.isInteger(svgRes.total_b64_len) && fullGzB64.length !== svgRes.total_b64_len) {
+            throw new Error(`Chunked SVG length mismatch: got ${fullGzB64.length}, expected ${svgRes.total_b64_len}`);
+          }
+          resolvedSrc = await decodeGzipBase64ToBlobUrl(fullGzB64, 'image/svg+xml;charset=utf-8');
+        } else if (svgRes && typeof svgRes.png_b64 === 'string' && svgRes.png_b64) {
+          resolvedSrc = `data:${svgRes.mime_type || 'image/png'};base64,${svgRes.png_b64}`;
+        }
+        if (!resolvedSrc || !img) {
+          throw new Error('Empty or truncated page payload from app_get_page_svg');
+        }
+        await setImageSrcAndWait(img, resolvedSrc);
+        if (epoch !== fileSwitchEpoch) return;
+        card.dataset.mcpLoaded = '1';
+      } catch (err) {
+        if (err?.name === 'AbortError' || epoch !== fileSwitchEpoch) return;
+        // Graceful fallback to PNG data URI if SVG fails or exceeds host payload budget
+        for (const fallbackZoom of [2.0, 1.5]) {
+          try {
+            const pngRes = await MCP_BRIDGE.callTool(
+              'app_get_page_png',
+              { page_idx: pageIdx, zoom: fallbackZoom, pdf_path: currentPdfPath || undefined, file: meta.file },
+              { priority, signal },
+            );
+            if (epoch !== fileSwitchEpoch) return;
+            if (pngRes && typeof pngRes.png_b64 === 'string' && pngRes.png_b64 && img) {
+              const dataUrl = `data:${pngRes.mime_type || 'image/png'};base64,${pngRes.png_b64}`;
+              await setImageSrcAndWait(img, dataUrl);
+              if (epoch !== fileSwitchEpoch) return;
+              card.dataset.mcpLoaded = '1';
+              break;
+            }
+          } catch (err2) {
+            if (err2?.name === 'AbortError' || epoch !== fileSwitchEpoch) return;
+            console.error('[chengmen] PNG fallback error:', err2);
+          }
+        }
+      } finally {
+        delete card.dataset.mcpLoading;
+      }
+
+      if (epoch !== fileSwitchEpoch || card.dataset.tlLoaded === '1') return;
+      try {
+        const tlRes = await MCP_BRIDGE.callTool(
+          'app_get_text_layer',
+          { page_idx: pageIdx, pdf_path: currentPdfPath || undefined, file: meta.file },
+          { priority: Math.max(0, priority - 1), signal },
+        );
+        if (epoch !== fileSwitchEpoch) return;
+        if (tlRes && Array.isArray(tlRes.runs)) {
+          const pInfo = {
+            w: tlRes.w || Number(card.dataset.pw) || 612,
+            h: tlRes.h || Number(card.dataset.ph) || 792,
+            runs: tlRes.runs,
+          };
+          mcpLoadedTextPages.set(pageIdx, pInfo);
+          populateSinglePageTextLayer(card, pInfo);
+          card.dataset.tlLoaded = '1';
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError') console.error(err);
       }
     }
 
-    function buildPages(meta, preserveScroll = false) {
+    function ensureMcpPageLoaded(pageNum, priority = 8) {
+      if (!IS_MCP_APP || !MCP_BRIDGE || !currentMeta) return;
+      const total = currentMeta.page_count || 1;
+      const center = Math.max(1, Math.min(total, Number(pageNum) || 1));
+      const signal = textAbortCtrl && !textAbortCtrl.signal.aborted ? textAbortCtrl.signal : null;
+      const targets = [
+        [center, priority],
+        [center + 1, Math.max(2, priority - 2)],
+        [center - 1, Math.max(2, priority - 2)],
+      ];
+      targets.forEach(([pg, prio]) => {
+        if (pg < 1 || pg > total) return;
+        const card = viewer.querySelector(`.page-card[data-page="${pg}"]`);
+        if (!card) return;
+        if (card.dataset.mcpLoaded === '1' && card.dataset.tlLoaded === '1') return;
+        loadMcpPageAssets(card, pg - 1, currentMeta, fileSwitchEpoch, prio, signal);
+      });
+    }
+
+    async function loadTextLayer(expectedFile = currentFile, epoch = fileSwitchEpoch) {
+      if (IS_MCP_APP) return; // MCP App mode loads text layer on demand per page
+      if (textAbortCtrl) textAbortCtrl.abort();
+      textAbortCtrl = new AbortController();
+      const signal = textAbortCtrl.signal;
+      try {
+        const url = `/api/text${expectedFile ? '?file=' + encodeURIComponent(expectedFile) : ''}`;
+        const res = await fetch(url, { cache: 'no-store', signal });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (epoch !== fileSwitchEpoch) return;
+        if (currentMeta && data.file && data.file !== currentMeta.file) return;
+        populateTextLayers(data);
+      } catch (e) {
+        if (e?.name !== 'AbortError') console.error(e);
+      }
+    }
+
+    function buildPages(meta, preserveScroll = false, epoch = fileSwitchEpoch) {
       const prevScrollTop = viewer.scrollTop;
       const prevScrollLeft = viewer.scrollLeft;
       const prevScrollRatio = viewer.scrollHeight > 0 ? prevScrollTop / viewer.scrollHeight : 0;
       const w = computePageWidth();
 
-      viewerInner.innerHTML = '';
+      if (IS_MCP_APP) {
+        revokeAllBlobUrls();
+        if (textAbortCtrl) textAbortCtrl.abort();
+        textAbortCtrl = new AbortController();
+      }
+      const pageSignal = textAbortCtrl ? textAbortCtrl.signal : null;
+
+      viewerInner.textContent = '';
+      const pagesArr = meta.pages || meta.sizes || [];
+      const cards = [];
       for (let i = 0; i < meta.page_count; i++) {
-        const p = meta.pages[i] || { w: 612, h: 792 };
+        const p = pagesArr[i] || { w: 612, h: 792 };
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
         card.dataset.pw = String(p.w);
+        card.dataset.ph = String(p.h);
         card.style.width = w + 'px';
         card.style.setProperty('--page-scale', (w / p.w).toFixed(5));
         card.style.aspectRatio = `${p.w} / ${p.h}`;
 
         const img = document.createElement('img');
-        img.loading = i < 3 ? 'eager' : 'lazy';
+        img.loading = IS_MCP_APP ? 'eager' : (i < 3 ? 'eager' : 'lazy');
         img.draggable = false;
         img.alt = `Page ${i + 1}`;
-        img.src = `/api/page/${i}.svg?file=${encodeURIComponent(meta.file)}&v=${encodeURIComponent(meta.mtime)}`;
+        if (!IS_MCP_APP) {
+          img.src = `/api/page/${i}.svg?file=${encodeURIComponent(meta.file)}&v=${encodeURIComponent(meta.mtime)}`;
+        }
 
         const overlay = document.createElement('div');
         overlay.className = 'page-overlay';
@@ -2785,10 +5644,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
         card.appendChild(badge);
         attachPageInteraction(card, i + 1);
         viewerInner.appendChild(card);
+        cards.push(card);
       }
 
       renderPdfOverlays();
-      loadTextLayer();
+      if (IS_MCP_APP) {
+        if (MCP_BRIDGE) {
+          if (typeof IntersectionObserver !== 'undefined') {
+            mcpPageObserver = new IntersectionObserver((entries) => {
+              entries.forEach(entry => {
+                if (!entry.isIntersecting) return;
+                const card = entry.target;
+                const idx = Number(card.dataset.page) - 1;
+                if (idx >= 0) {
+                  loadMcpPageAssets(card, idx, meta, epoch, 3, pageSignal);
+                }
+              });
+            }, { root: viewer, rootMargin: '420px 0px' });
+            cards.forEach(card => mcpPageObserver.observe(card));
+          }
+          // Eagerly kick off the first 2 pages with higher priority
+          for (let i = 0; i < Math.min(2, cards.length); i++) {
+            loadMcpPageAssets(cards[i], i, meta, epoch, 5, pageSignal);
+          }
+        }
+      } else {
+        loadTextLayer(meta.file, epoch);
+      }
 
       if (preserveScroll) {
         requestAnimationFrame(() => {
@@ -2819,12 +5701,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
       filterTodoBtn.classList.toggle('active', zhFilterMode === 'todo');
       filterPageBtn.textContent = `仅当前页 (P${currentPage})`;
       autoSyncBtn.classList.toggle('active', autoFollow);
+      lastRenderedFilterPage = zhFilterMode === 'page' ? currentPage : null;
       renderLockControls();
+
+      const zhTitleEl = zhPane.querySelector('.zh-title');
+      if (zhTitleEl) {
+        zhTitleEl.title = (currentZh && currentZh.available && currentZh.title_zh) ? currentZh.title_zh : '';
+      }
 
       if (!currentZh || !currentZh.available) {
         zhCountPill.textContent = '无';
-        zhUpdatedAt.textContent = '未挂载对照';
-        zhList.innerHTML = `<div class="zh-empty">${currentZh?.note || '当前 PDF 暂无中文对照 JSON。'}</div>`;
+        zhUpdatedAt.textContent = currentZh?.error ? 'JSON 异常' : '未挂载对照';
+        zhList.textContent = '';
+        const emptyDiv = document.createElement('div');
+        emptyDiv.className = 'zh-empty';
+        if (currentZh?.error) {
+          emptyDiv.textContent = `中文对照 JSON 解析失败：${currentZh.error}`;
+        } else {
+          emptyDiv.textContent = currentZh?.note || '当前 PDF 暂无中文对照 JSON。';
+        }
+        zhList.appendChild(emptyDiv);
         return;
       }
 
@@ -2832,7 +5728,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const q = zhFilterInput.value.trim().toLowerCase();
       const allItems = currentZh.items || [];
       const filtered = allItems.filter(item => {
-        if (zhFilterMode === 'page' && Number(item.page) !== currentPage) return false;
+        if (zhFilterMode === 'page' && !itemMatchesPage(item, currentPage)) return false;
         if (zhFilterMode === 'locked' && !lockedSet.has(item.id)) return false;
         if (zhFilterMode === 'todo' && !item.is_todo) return false;
         if (q) {
@@ -2844,7 +5740,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       zhCountPill.textContent = `${filtered.length}/${allItems.length} 段`;
       if (!filtered.length) {
-        zhList.innerHTML = `<div class="zh-empty">当前筛选条件下无匹配段落。</div>`;
+        zhList.textContent = '';
+        const emptyDiv = document.createElement('div');
+        emptyDiv.className = 'zh-empty';
+        emptyDiv.textContent = '当前筛选条件下无匹配段落。';
+        zhList.appendChild(emptyDiv);
         return;
       }
 
@@ -2855,7 +5755,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         card.className = 'zh-card';
         card.dataset.id = item.id;
         card.dataset.page = String(item.page);
-        if (Number(item.page) === currentPage) card.classList.add('is-current-page');
+        if (itemMatchesPage(item, currentPage)) card.classList.add('is-current-page');
         if (item.id === selectedZhId) card.classList.add('is-selected');
         if (item.is_todo) card.classList.add('is-todo');
         if (isLocked) card.classList.add('is-locked');
@@ -2902,6 +5802,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         };
         metaRow.appendChild(copyBtn);
 
+        const editTexBtn = document.createElement('button');
+        editTexBtn.className = 'edit-tex-card-btn';
+        editTexBtn.textContent = '📝 改英文';
+        editTexBtn.title = `在右侧切换至 LaTeX 源码并直接定位到 ${item.id} 对应行改写英文`;
+        editTexBtn.onclick = (e) => {
+          e.stopPropagation();
+          setRightPaneMode('tex', item.id, true);
+        };
+        metaRow.appendChild(editTexBtn);
+
         const lockBtn = document.createElement('button');
         lockBtn.className = 'lock-card-btn' + (isLocked ? ' is-locked' : '');
         lockBtn.textContent = isLocked ? '🔒 已锁定' : '🔓 锁定';
@@ -2911,6 +5821,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
           postLockAction('toggle', [item.id]);
         };
         metaRow.appendChild(lockBtn);
+
+        if (IS_MCP_APP) {
+          const ctxBtn = document.createElement('button');
+          ctxBtn.className = 'mcp-action-btn mcp-ctx-btn' + (mcpCapabilities.updateModelContext ? '' : ' mcp-cap-hidden');
+          ctxBtn.textContent = '📎 对话';
+          ctxBtn.title = '将该段落上下文附加到下一条 Agent 对话';
+          ctxBtn.onclick = (e) => {
+            e.stopPropagation();
+            attachContextToAgent(item);
+          };
+          metaRow.appendChild(ctxBtn);
+
+          const msgBtn = document.createElement('button');
+          msgBtn.className = 'mcp-action-btn mcp-msg-btn' + (mcpCapabilities.message ? '' : ' mcp-cap-hidden');
+          msgBtn.textContent = '✨ 审校';
+          msgBtn.title = '发送该段落给 Agent 进行学术审校或润色';
+          msgBtn.onclick = (e) => {
+            e.stopPropagation();
+            sendReviewToAgent(item);
+          };
+          metaRow.appendChild(msgBtn);
+        }
 
         const heading = document.createElement('div');
         heading.className = 'zh-card-heading';
@@ -2956,7 +5888,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 }
                 e.stopPropagation();
                 selectedZhId = item.id;
-                suppressNextAutoFollow = true;
+                suppressAutoFollowBriefly(700);
                 const isSameSingle = activeSent
                   && activeSent.itemId === item.id
                   && activeSent.zhIndices.length === 1
@@ -2971,7 +5903,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 }
                 highlightZhCards(false);
                 updateZhSentenceClasses();
-                setTimeout(() => { suppressNextAutoFollow = false; }, 700);
               });
               body.appendChild(sp);
             }
@@ -2992,12 +5923,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           }
           selectedZhId = item.id;
           activeSent = null;
-          suppressNextAutoFollow = true;
+          suppressAutoFollowBriefly(700);
           jumpToPdfItem(item.id, item.page);
           flashPdfBlock(item.id);
           highlightZhCards(false);
           updateZhSentenceClasses();
-          setTimeout(() => { suppressNextAutoFollow = false; }, 700);
         };
 
         frag.appendChild(card);
@@ -3049,12 +5979,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       renderPdfActiveOverlays();
 
       if (commitDomAndScroll) {
-        suppressNextAutoFollow = true;
+        suppressAutoFollowBriefly(700);
         highlightZhCards(false);
         updateZhSentenceClasses();
         const rects = getEnRectsFor(targetItemId, enIndices);
         jumpToPdfRects(rects, targetItemId, it.page);
-        setTimeout(() => { suppressNextAutoFollow = false; }, 700);
       }
       return true;
     }
@@ -3078,72 +6007,175 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function highlightZhCards(scrollToActive = false) {
       filterPageBtn.textContent = `仅当前页 (P${currentPage})`;
-      if (zhFilterMode === 'page') {
+      if (zhFilterMode === 'page' && lastRenderedFilterPage !== currentPage) {
         renderZhPane(false);
         return;
       }
       let firstForPage = null;
       zhList.querySelectorAll('.zh-card').forEach(card => {
-        const isPg = Number(card.dataset.page) === currentPage;
+        const it = itemById[card.dataset.id];
+        const isPg = it ? itemMatchesPage(it, currentPage) : (Number(card.dataset.page) === currentPage);
         card.classList.toggle('is-current-page', isPg);
         card.classList.toggle('is-selected', card.dataset.id === selectedZhId);
         if (isPg && !firstForPage) firstForPage = card;
       });
       if (scrollToActive && autoFollow && !suppressNextAutoFollow && firstForPage) {
-        const listRect = zhList.getBoundingClientRect();
-        const cardRect = firstForPage.getBoundingClientRect();
-        if (cardRect.top < listRect.top || cardRect.top > listRect.bottom - 80) {
-          firstForPage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (rightPaneMode === 'tex') {
+          if (document.activeElement !== texTextarea && currentTex && currentTex.available) {
+            jumpToTexItem(firstForPage.dataset.id, false);
+          }
+        } else {
+          const listRect = zhList.getBoundingClientRect();
+          const cardRect = firstForPage.getBoundingClientRect();
+          if (cardRect.top < listRect.top || cardRect.top > listRect.bottom - 80) {
+            scrollChildIntoContainer(zhList, firstForPage, 'start', 'smooth');
+          }
         }
+      }
+    }
+
+    function applyLoadedMeta(meta, preserveScroll = false, isAuto = false, epoch = fileSwitchEpoch) {
+      if (!meta || epoch !== fileSwitchEpoch) return;
+      const prevTexMtime = currentMeta ? currentMeta.tex_mtime : 0;
+      if (meta.pdf_path) currentPdfPath = meta.pdf_path;
+      if (meta.paper_dir) currentPaperDir = meta.paper_dir;
+      if (meta.tex_path) currentTexPath = meta.tex_path;
+      if (meta.tex_uri) {
+        currentTexUri = meta.tex_uri;
+      } else if (!currentZh?.tex_uri) {
+        currentTexUri = '';
+      }
+      updateOpenTexButton();
+      const filesChanged = !currentMeta || JSON.stringify(currentMeta.files || []) !== JSON.stringify(meta.files || []);
+      const changed = !currentMeta || currentMeta.file !== meta.file || currentMeta.mtime !== meta.mtime;
+      if (changed) {
+        liveDot.classList.add('updating');
+        currentMeta = meta;
+        indexMetaLinks(meta);
+        syncFileDropdown(meta);
+        pageCountEl.textContent = meta.page_count;
+        pageInput.max = meta.page_count;
+        updatedAt.textContent = meta.mtime_str;
+        buildPages(meta, preserveScroll, epoch);
+        if (isAuto) showToast(`已自动刷新 ${meta.file} (${meta.mtime_str})`);
+        setTimeout(() => liveDot.classList.remove('updating'), 400);
+      } else {
+        if (currentMeta && meta.tex_mtime) currentMeta.tex_mtime = meta.tex_mtime;
+        if (filesChanged && currentMeta) {
+          currentMeta.files = meta.files;
+          syncFileDropdown(meta);
+        }
+      }
+      if (isAuto && meta.tex_mtime && prevTexMtime && meta.tex_mtime !== prevTexMtime && currentTex && !texDirty && !texSaving && !texCompiling) {
+        loadTex(false, true);
+      }
+    }
+
+    function applyLoadedZh(zh, isAuto = false) {
+      if (!zh) return;
+      if (zh.tex_path) currentTexPath = zh.tex_path;
+      if (zh.tex_uri) {
+        currentTexUri = zh.tex_uri;
+      }
+      updateOpenTexButton();
+      const changed = !currentZh
+        || currentZh.mtime !== zh.mtime
+        || currentZh.pdf_mtime !== zh.pdf_mtime
+        || currentZh.locks_mtime !== zh.locks_mtime
+        || currentZh.available !== zh.available
+        || currentZh.file !== zh.file
+        || currentZh.error !== zh.error
+        || currentZh.note !== zh.note;
+      if (changed) {
+        const textUpdated = currentZh && currentZh.mtime !== zh.mtime;
+        currentZh = zh;
+        indexZhData(zh);
+        renderZhPane(true);
+        rebuildTexJumpDropdown();
+        scheduleRenderTexGutter(60);
+        renderPdfOverlays();
+        if (isAuto && textUpdated && zh.available) showToast(`已同步更新中文对照 (${zh.mtime_str})`);
       }
     }
 
     async function loadMeta(preserveScroll = false, isAuto = false) {
+      if (isAuto && (metaInFlight || document.hidden)) return;
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      const epoch = fileSwitchEpoch;
+      const reqFile = currentFile;
+      if (!isAuto && metaAbortCtrl) metaAbortCtrl.abort();
+      const ctrl = new AbortController();
+      metaAbortCtrl = ctrl;
+      metaInFlight = true;
       try {
-        const url = `/api/meta${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) return;
-        const meta = await res.json();
-        const changed = !currentMeta || currentMeta.file !== meta.file || currentMeta.mtime !== meta.mtime;
-        if (changed) {
-          liveDot.classList.add('updating');
-          currentMeta = meta;
-          indexMetaLinks(meta);
-          syncFileDropdown(meta);
-          pageCountEl.textContent = meta.page_count;
-          pageInput.max = meta.page_count;
-          updatedAt.textContent = meta.mtime_str;
-          buildPages(meta, preserveScroll);
-          if (isAuto) showToast(`已自动刷新 ${meta.file} (${meta.mtime_str})`);
-          setTimeout(() => liveDot.classList.remove('updating'), 400);
+        let meta;
+        if (IS_MCP_APP) {
+          if (!MCP_BRIDGE) return;
+          meta = await MCP_BRIDGE.callTool(
+            'app_get_meta',
+            {
+              pdf_path: currentPdfPath || undefined,
+              paper_dir: currentPaperDir || undefined,
+              file: reqFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            { priority: isAuto ? 1 : 9, signal: ctrl.signal },
+          );
+        } else {
+          const url = `/api/meta${reqFile ? '?file=' + encodeURIComponent(reqFile) : ''}`;
+          const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+          if (!res.ok) return;
+          meta = await res.json();
         }
+        if (epoch !== fileSwitchEpoch || !meta) return;
+        if (reqFile && meta.file !== reqFile && currentFile === reqFile) {
+          currentFile = meta.file;
+        }
+        applyLoadedMeta(meta, preserveScroll, isAuto, epoch);
       } catch (e) {
-        console.error(e);
+        if (e?.name !== 'AbortError') console.error(e);
+      } finally {
+        if (metaAbortCtrl === ctrl) metaInFlight = false;
       }
     }
 
     async function loadZh(isAuto = false) {
+      if (isAuto && (zhInFlight || document.hidden)) return;
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      const epoch = fileSwitchEpoch;
+      const reqFile = currentFile;
+      if (!isAuto && zhAbortCtrl) zhAbortCtrl.abort();
+      const ctrl = new AbortController();
+      zhAbortCtrl = ctrl;
+      zhInFlight = true;
       try {
-        const url = `/api/zh${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) return;
-        const zh = await res.json();
-        const changed = !currentZh
-          || currentZh.mtime !== zh.mtime
-          || currentZh.pdf_mtime !== zh.pdf_mtime
-          || currentZh.locks_mtime !== zh.locks_mtime
-          || currentZh.available !== zh.available
-          || currentZh.file !== zh.file;
-        if (changed) {
-          const textUpdated = currentZh && currentZh.mtime !== zh.mtime;
-          currentZh = zh;
-          indexZhData(zh);
-          renderZhPane(true);
-          renderPdfOverlays();
-          if (isAuto && textUpdated && zh.available) showToast(`已同步更新中文对照 (${zh.mtime_str})`);
+        let zh;
+        if (IS_MCP_APP) {
+          if (!MCP_BRIDGE) return;
+          zh = await MCP_BRIDGE.callTool(
+            'app_get_zh',
+            {
+              pdf_path: currentPdfPath || undefined,
+              file: reqFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            { priority: isAuto ? 1 : 9, signal: ctrl.signal },
+          );
+          if (zh && zh.encoding === 'json+gzip' && typeof zh.zh_gz_b64 === 'string' && zh.zh_gz_b64) {
+            zh = JSON.parse(await decodeGzipBase64ToText(zh.zh_gz_b64));
+          }
+        } else {
+          const url = `/api/zh${reqFile ? '?file=' + encodeURIComponent(reqFile) : ''}`;
+          const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+          if (!res.ok) return;
+          zh = await res.json();
         }
+        if (epoch !== fileSwitchEpoch || !zh) return;
+        applyLoadedZh(zh, isAuto);
       } catch (e) {
-        console.error(e);
+        if (e?.name !== 'AbortError') console.error(e);
+      } finally {
+        if (zhAbortCtrl === ctrl) zhInFlight = false;
       }
     }
 
@@ -3151,9 +6183,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (!currentMeta) return;
       const target = Math.max(1, Math.min(currentMeta.page_count, Number(n) || 1));
       currentPage = target;
+      ensureMcpPageLoaded(target, 8);
       const el = viewer.querySelector(`.page-card[data-page="${target}"]`);
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        scrollChildIntoContainer(viewer, el, 'start', 'smooth');
         pageInput.value = target;
       }
       highlightZhCards(false);
@@ -3172,6 +6205,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       if (best !== currentPage) {
         currentPage = best;
+        ensureMcpPageLoaded(best, 5);
         highlightZhCards(true);
       }
     }
@@ -3180,22 +6214,77 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const q = searchInput.value.trim();
       if (!q) {
         searchDrawer.classList.remove('open');
-        searchDrawer.innerHTML = '';
+        searchDrawer.textContent = '';
         return;
       }
-      const res = await fetch(`/api/search?file=${encodeURIComponent(currentFile)}&q=${encodeURIComponent(q)}`);
-      const data = await res.json();
+      let data = { matches: [] };
+      if (IS_MCP_APP) {
+        if (!MCP_BRIDGE) return;
+        const qLow = q.toLowerCase();
+        try {
+          if (currentMeta && mcpLoadedTextPages.size < currentMeta.page_count) {
+            const fullTl = await MCP_BRIDGE.callTool(
+              'app_get_text_layer',
+              { pdf_path: currentPdfPath || undefined, file: currentFile || undefined },
+              8,
+            );
+            if (fullTl && Array.isArray(fullTl.pages)) {
+              fullTl.pages.forEach((pg, idx) => mcpLoadedTextPages.set(idx, pg));
+            }
+          }
+        } catch (_) {}
+        const matches = [];
+        const totalPages = currentMeta ? currentMeta.page_count : mcpLoadedTextPages.size;
+        for (let idx = 0; idx < totalPages; idx++) {
+          const pg = mcpLoadedTextPages.get(idx);
+          if (!pg || !Array.isArray(pg.runs)) continue;
+          const fullTxt = pg.runs.map(r => r[4] || '').join(' ');
+          const low = fullTxt.toLowerCase();
+          const pos = low.indexOf(qLow);
+          if (pos !== -1) {
+            let count = 0;
+            let curPos = pos;
+            while (curPos !== -1) {
+              count += 1;
+              curPos = low.indexOf(qLow, curPos + qLow.length);
+            }
+            const start = Math.max(0, pos - 40);
+            const end = Math.min(fullTxt.length, pos + q.length + 60);
+            matches.push({ page: idx + 1, count, snippet: fullTxt.slice(start, end).replace(/\s+/g, ' ').trim() });
+          }
+        }
+        data = { matches };
+      } else {
+        const res = await fetch(`/api/search?file=${encodeURIComponent(currentFile)}&q=${encodeURIComponent(q)}`);
+        if (!res.ok) return;
+        data = await res.json();
+      }
       searchDrawer.classList.add('open');
-      if (!data.matches.length) {
-        searchDrawer.innerHTML = `<div class="muted" style="padding:8px;">未找到 "${q}"</div>`;
+      searchDrawer.textContent = '';
+      if (!data.matches || !data.matches.length) {
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.style.padding = '8px';
+        empty.textContent = `未找到 "${q}"`;
+        searchDrawer.appendChild(empty);
         return;
       }
-      searchDrawer.innerHTML = `<div class="muted" style="margin-bottom:6px;">共 ${data.matches.length} 页匹配</div>`;
+      const hdr = document.createElement('div');
+      hdr.className = 'muted';
+      hdr.style.marginBottom = '6px';
+      hdr.textContent = `共 ${data.matches.length} 页匹配`;
+      searchDrawer.appendChild(hdr);
       data.matches.forEach(m => {
         const div = document.createElement('div');
         div.className = 'search-item';
-        div.innerHTML = `<div class="pg">第 ${m.page} 页 (${m.count} 处)</div><div class="snip"></div>`;
-        div.querySelector('.snip').textContent = m.snippet;
+        const pgEl = document.createElement('div');
+        pgEl.className = 'pg';
+        pgEl.textContent = `第 ${m.page} 页 (${m.count} 处)`;
+        const snipEl = document.createElement('div');
+        snipEl.className = 'snip';
+        snipEl.textContent = m.snippet;
+        div.appendChild(pgEl);
+        div.appendChild(snipEl);
         div.onclick = () => jumpToPage(m.page);
         searchDrawer.appendChild(div);
       });
@@ -3224,6 +6313,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         viewer.style.flex = `1 1 ${(100 - pct).toFixed(1)}%`;
       }
       if (zoomMode === 'fit') applyZoom();
+      if (rightPaneMode === 'tex' && zhVisible && texWrap) {
+        scheduleRenderTexGutter(80);
+      }
     });
     window.addEventListener('mouseup', () => {
       if (!isDragging) return;
@@ -3233,12 +6325,109 @@ HTML_PAGE = r"""<!DOCTYPE html>
     });
 
     fileSelect.addEventListener('change', () => {
-      currentFile = fileSelect.value;
+      const nextFile = fileSelect.value;
+      if (IS_MCP_APP) {
+        if (MCP_BRIDGE) {
+          selectPaperViaMcp({ paper_dir: currentPaperDir || undefined, file: nextFile });
+        }
+        return;
+      }
+      fileSwitchEpoch += 1;
+      if (metaAbortCtrl) metaAbortCtrl.abort();
+      if (zhAbortCtrl) zhAbortCtrl.abort();
+      if (textAbortCtrl) textAbortCtrl.abort();
+      currentFile = nextFile;
       currentMeta = null;
       currentZh = null;
+      currentTex = null;
+      texDirty = false;
+      texConflictPending = false;
+      activeTexItemId = null;
+      activeTexRange = null;
+      currentPage = 1;
       selectedZhId = null;
+      activeSent = null;
+      hoverSent = null;
+      hoveredPdfLink = null;
+      hoveredItemId = null;
+      hoveredPage = null;
+      jumpHistory = [];
+      updateBackJumpBtn();
+      hoverPill.style.display = 'none';
       loadMeta(false, false);
       loadZh(false);
+      if (rightPaneMode === 'tex' && zhVisible) {
+        loadTex(false, false);
+      }
+    });
+    if (openPaperPickerBtn) {
+      openPaperPickerBtn.onclick = () => showEmptyGuide();
+    }
+    if (guideCloseBtn) {
+      guideCloseBtn.onclick = () => hideEmptyGuide();
+    }
+    if (guideOpenBtn) {
+      guideOpenBtn.onclick = () => {
+        const raw = (guidePdfInput?.value || '').trim();
+        const zhRaw = (guideZhInput?.value || '').trim();
+        if (!raw) {
+          showToast('请输入本地 PDF 路径或论文目录');
+          return;
+        }
+        const args = {};
+        if (/\.pdf$/i.test(raw)) {
+          args.pdf_path = raw;
+        } else {
+          args.paper_dir = raw;
+        }
+        if (zhRaw) args.zh_path = zhRaw;
+        selectPaperViaMcp(args);
+      };
+    }
+    if (guidePdfInput) {
+      guidePdfInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && guideOpenBtn) guideOpenBtn.click();
+      });
+    }
+    if (openTexBtn) {
+      openTexBtn.onclick = async () => {
+        if (!IS_MCP_APP || !MCP_BRIDGE || !currentTexUri) return;
+        const res = await MCP_BRIDGE.openFileInAuxPane(currentTexUri);
+        if (res && res.ok) {
+          showToast('已在侧栏打开 .tex 源码');
+        } else if (res && res.unsupported) {
+          auxPaneUnsupported = true;
+          updateOpenTexButton();
+        } else {
+          showToast('当前视图无法在侧栏打开源码');
+        }
+      };
+    }
+    if (selEditTexBtn) {
+      selEditTexBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (!lastSelectionPayload) return;
+        jumpToTexSelection(lastSelectionPayload);
+      };
+    }
+    if (selAttachBtn) {
+      selAttachBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (!lastSelectionPayload) return;
+        attachContextToAgent(lastSelectionPayload.item, lastSelectionPayload.snippet);
+      };
+    }
+    if (selReviewBtn) {
+      selReviewBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (!lastSelectionPayload) return;
+        sendReviewToAgent(lastSelectionPayload.item, lastSelectionPayload.snippet);
+      };
+    }
+    document.addEventListener('mousedown', (e) => {
+      if (selActionBar && selActionBar.classList.contains('open') && !selActionBar.contains(e.target)) {
+        hideSelectionActionBar();
+      }
     });
     document.getElementById('prevBtn').onclick = () => jumpToPage(Number(pageInput.value) - 1);
     document.getElementById('nextBtn').onclick = () => jumpToPage(Number(pageInput.value) + 1);
@@ -3256,6 +6445,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       zoomMode = 'fit';
       applyZoom();
       viewer.scrollLeft = 0;
+      scheduleSaveUiState();
     };
 
     viewer.addEventListener('wheel', (e) => {
@@ -3274,6 +6464,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       viewer.classList.toggle('force-pan', active);
       if (panModeBtn) panModeBtn.classList.toggle('active', panMode);
     }
+    function isInteractiveTarget(el) {
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A' || !!el.isContentEditable;
+    }
     if (panModeBtn) {
       panModeBtn.onclick = () => {
         panMode = !panMode;
@@ -3282,9 +6477,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       };
     }
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && document.activeElement?.tagName !== 'INPUT') {
-        spaceHeld = true;
-        updatePanCursorMode();
+      if (e.code === 'Space' && !isInteractiveTarget(document.activeElement)) {
+        e.preventDefault();
+        if (!spaceHeld) {
+          spaceHeld = true;
+          updatePanCursorMode();
+        }
       }
       if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -3296,6 +6494,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         spaceHeld = false;
         updatePanCursorMode();
       }
+    });
+    window.addEventListener('blur', () => {
+      spaceHeld = false;
+      isMouseDownInZh = false;
+      isDragging = false;
+      panState = null;
+      viewer.classList.remove('panning');
+      splitter.classList.remove('dragging');
+      document.body.style.userSelect = '';
+      updatePanCursorMode();
     });
 
     viewer.addEventListener('mousedown', (e) => {
@@ -3342,27 +6550,49 @@ HTML_PAGE = r"""<!DOCTYPE html>
       // If user drag-selected English text on the PDF, keep selection intact for Ctrl+C AND sync matching Chinese sentence!
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.rangeCount > 0 && sel.toString().trim().length > 0) {
+        const selText = sel.toString().trim();
         const range = sel.getRangeAt(0);
+        if (zhList && zhList.contains(range.commonAncestorContainer)) {
+          const cardEl = range.commonAncestorContainer.nodeType === 1
+            ? range.commonAncestorContainer.closest?.('.zh-card')
+            : range.commonAncestorContainer.parentElement?.closest?.('.zh-card');
+          const matchedItem = cardEl ? itemById[cardEl.dataset.id] : (selectedZhId ? itemById[selectedZhId] : null);
+          showSelectionActionBar(range, { item: matchedItem || null, snippet: selText });
+          return;
+        }
         if (viewer.contains(range.commonAncestorContainer)) {
           suppressNextPdfClick = true;
           setTimeout(() => { suppressNextPdfClick = false; }, 180);
-          let hitCard = null;
           const hitSpans = [];
           viewer.querySelectorAll('.pdf-tl-span').forEach(sp => {
             try {
               if (range.intersectsNode(sp)) {
-                if (!hitCard) hitCard = sp.closest('.page-card');
                 hitSpans.push(sp);
               }
             } catch (_) {}
           });
-          if (hitCard && hitSpans.length) {
-            const pg = Number(hitCard.dataset.page);
+          let matchedItemObj = null;
+          if (hitSpans.length) {
             const zhSet = new Set();
             const enSet = new Set();
             let targetItem = null;
             hitSpans.forEach(sp => {
-              const sh = hitTestSentence(pg, Number(sp.dataset.nx), Number(sp.dataset.ny));
+              const spCard = sp.closest('.page-card');
+              const pg = spCard ? Number(spCard.dataset.page) : currentPage;
+              const x0 = Number(sp.dataset.x0);
+              const x1 = Number(sp.dataset.x1);
+              let nx = Number(sp.dataset.nx);
+              const ny = Number(sp.dataset.ny);
+              const txtLen = (sp.textContent || '').length;
+              if (Number.isFinite(x0) && Number.isFinite(x1) && x1 > x0 && txtLen > 0) {
+                let sOff = 0;
+                let eOff = txtLen;
+                const tn = sp.firstChild;
+                if (tn && range.startContainer === tn) sOff = Math.max(0, Math.min(txtLen, range.startOffset));
+                if (tn && range.endContainer === tn) eOff = Math.max(sOff, Math.min(txtLen, range.endOffset));
+                nx = x0 + (((sOff + eOff) / 2) / txtLen) * (x1 - x0);
+              }
+              const sh = hitTestSentence(pg, nx, ny);
               if (sh) {
                 if (!targetItem) targetItem = sh.itemId;
                 if (sh.itemId === targetItem) {
@@ -3378,23 +6608,182 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 zhIndices: Array.from(zhSet).sort((a, b) => a - b),
                 enIndices: Array.from(enSet).sort((a, b) => a - b),
               };
+              const targetObj = itemById[targetItem];
+              matchedItemObj = targetObj || null;
+              if (!zhVisible) {
+                zhVisible = true;
+                applyLayoutState();
+              }
+              let needRerender = false;
+              if (zhFilterInput.value.trim()) {
+                zhFilterInput.value = '';
+                needRerender = true;
+              }
+              if (targetObj && zhFilterMode === 'todo' && !targetObj.is_todo) {
+                zhFilterMode = 'all';
+                safeStorageSet('paper_zh_filter', 'all');
+                scheduleSaveUiState();
+                needRerender = true;
+              } else if (targetObj && zhFilterMode === 'locked' && !lockedSet.has(targetObj.id)) {
+                zhFilterMode = 'all';
+                safeStorageSet('paper_zh_filter', 'all');
+                scheduleSaveUiState();
+                needRerender = true;
+              } else if (targetObj && zhFilterMode === 'page' && !itemMatchesPage(targetObj, currentPage)) {
+                zhFilterMode = 'all';
+                safeStorageSet('paper_zh_filter', 'all');
+                scheduleSaveUiState();
+                needRerender = true;
+              }
+              if (needRerender) {
+                renderZhPane(false);
+              } else {
+                highlightZhCards(false);
+              }
               renderPdfActiveOverlays();
-              highlightZhCards(false);
               updateZhSentenceClasses();
-              const targetSpan = zhList.querySelector(
-                `.zh-card[data-id="${CSS.escape(targetItem)}"] .zh-sent[data-sidx="${activeSent.zhIndices[0]}"]`
-              );
-              if (targetSpan) targetSpan.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              if (activeSent.zhIndices.length > 0 && rightPaneMode === 'zh') {
+                const targetSpan = zhList.querySelector(
+                  `.zh-card[data-id="${CSS.escape(targetItem)}"] .zh-sent[data-sidx="${activeSent.zhIndices[0]}"]`
+                );
+                if (targetSpan) scrollChildIntoContainer(zhList, targetSpan, 'center', 'smooth');
+              } else if (rightPaneMode === 'tex') {
+                jumpToTexItem(targetItem, false);
+              }
             }
           }
+          showSelectionActionBar(range, { item: matchedItemObj, snippet: selText });
         }
       }
     });
 
     zhToggleBtn.onclick = () => {
-      zhVisible = !zhVisible;
-      applyLayoutState();
+      if (!zhVisible) {
+        setRightPaneMode('zh');
+      } else if (rightPaneMode !== 'zh') {
+        setRightPaneMode('zh');
+      } else {
+        zhVisible = false;
+        applyLayoutState();
+      }
     };
+    if (texToggleBtn) {
+      texToggleBtn.onclick = () => {
+        if (!zhVisible || rightPaneMode !== 'tex') {
+          setRightPaneMode('tex', selectedZhId || null, true);
+        } else {
+          zhVisible = false;
+          applyLayoutState();
+        }
+      };
+    }
+    if (paneTabZhBtn) {
+      paneTabZhBtn.onclick = () => setRightPaneMode('zh', activeTexItemId || selectedZhId || null, false);
+    }
+    if (paneTabTexBtn) {
+      paneTabTexBtn.onclick = () => setRightPaneMode('tex', selectedZhId || activeTexItemId || null, true);
+    }
+    if (texWrapBtn) {
+      texWrapBtn.onclick = () => {
+        texWrap = !texWrap;
+        applyLayoutState(true);
+        renderTexGutter();
+        showToast(texWrap ? '已开启 LaTeX 自动换行' : '已切换为不换行模式');
+      };
+    }
+    if (texJumpSelect) {
+      texJumpSelect.onchange = () => {
+        const val = texJumpSelect.value;
+        if (!val) return;
+        jumpToTexItem(val, true);
+        const it = itemById[val];
+        if (it) jumpToPdfItem(val, it.page || currentPage);
+      };
+    }
+    if (texJumpPdfBtn) {
+      texJumpPdfBtn.onclick = () => {
+        syncCursorToTexSpan();
+        const cid = activeTexItemId || selectedZhId;
+        if (cid && itemById[cid]) {
+          selectedZhId = cid;
+          jumpToPdfItem(cid, itemById[cid].page || currentPage);
+          flashPdfBlock(cid);
+        } else {
+          showToast('请先将光标置于某个正文段落或图表源码内');
+        }
+      };
+    }
+    if (texReloadDiskBtn) {
+      texReloadDiskBtn.onclick = () => loadTex(true, false);
+    }
+    if (texSaveBtn) {
+      texSaveBtn.onclick = () => saveTexContent(false);
+    }
+    if (texCompileBtn) {
+      texCompileBtn.onclick = () => saveAndCompileTex();
+    }
+    if (texSearchInput) {
+      texSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          runTexSearch(e.shiftKey);
+        } else if (e.key === 'Escape') {
+          texSearchInput.value = '';
+          if (texTextarea) texTextarea.focus();
+        }
+      });
+    }
+    if (texTextarea) {
+      texTextarea.addEventListener('scroll', () => {
+        if (texGutter) texGutter.scrollTop = texTextarea.scrollTop;
+      }, { passive: true });
+      texTextarea.addEventListener('input', () => {
+        texDirty = true;
+        texConflictPending = false;
+        updateTexStatusHeader();
+        scheduleRenderTexGutter(120);
+      });
+      texTextarea.addEventListener('click', () => syncCursorToTexSpan());
+      texTextarea.addEventListener('keyup', (e) => {
+        if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Enter') {
+          syncCursorToTexSpan();
+        }
+      });
+      texTextarea.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+          e.preventDefault();
+          saveTexContent(false);
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          saveAndCompileTex();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+          if (texSearchInput) {
+            e.preventDefault();
+            const sel = texTextarea.value.slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0).trim();
+            if (sel && !sel.includes('\n') && sel.length <= 64) {
+              texSearchInput.value = sel;
+            }
+            texSearchInput.focus();
+            texSearchInput.select();
+          }
+          return;
+        }
+        if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          const start = texTextarea.selectionStart || 0;
+          const end = texTextarea.selectionEnd || 0;
+          texTextarea.setRangeText('  ', start, end, 'end');
+          texDirty = true;
+          texConflictPending = false;
+          updateTexStatusHeader();
+          scheduleRenderTexGutter(120);
+        }
+      });
+    }
     splitDirBtn.onclick = () => {
       splitDir = splitDir === 'row' ? 'col' : 'row';
       zhPane.style.flex = '0 0 42%';
@@ -3405,7 +6794,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (!btn) return;
       btn.onclick = () => {
         zhFilterMode = btn.dataset.filter;
-        localStorage.setItem('paper_zh_filter', zhFilterMode);
+        safeStorageSet('paper_zh_filter', zhFilterMode);
+        scheduleSaveUiState();
         renderZhPane(false);
       };
     });
@@ -3413,7 +6803,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       pdfLockMarkBtn.classList.toggle('active', showPdfLockMarks);
       pdfLockMarkBtn.onclick = () => {
         showPdfLockMarks = !showPdfLockMarks;
-        localStorage.setItem('paper_pdf_lock_marks', showPdfLockMarks ? '1' : '0');
+        safeStorageSet('paper_pdf_lock_marks', showPdfLockMarks ? '1' : '0');
+        scheduleSaveUiState();
         pdfLockMarkBtn.classList.toggle('active', showPdfLockMarks);
         renderPdfLockOverlays();
         showToast(showPdfLockMarks ? '已开启左侧 PDF 细锁边条' : '已隐藏左侧 PDF 锁标（保持纯净 PDF 排版视图）');
@@ -3436,17 +6827,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     autoSyncBtn.onclick = () => {
       autoFollow = !autoFollow;
-      localStorage.setItem('paper_zh_follow', autoFollow ? '1' : '0');
+      safeStorageSet('paper_zh_follow', autoFollow ? '1' : '0');
+      scheduleSaveUiState();
       autoSyncBtn.classList.toggle('active', autoFollow);
       showToast(autoFollow ? '已开启滚动跟随' : '已暂停滚动跟随');
     };
     zhFilterInput.addEventListener('input', () => renderZhPane(false));
     document.getElementById('reloadBtn').onclick = () => {
+      fileSwitchEpoch += 1;
+      if (metaAbortCtrl) metaAbortCtrl.abort();
+      if (zhAbortCtrl) zhAbortCtrl.abort();
+      if (textAbortCtrl) textAbortCtrl.abort();
       currentMeta = null;
       currentZh = null;
       loadMeta(true, false);
       loadZh(false);
-      showToast('已刷新 PDF 与中文对照');
+      if (rightPaneMode === 'tex' && !texDirty) {
+        loadTex(false, false);
+      }
+      showToast('已刷新 PDF 与右侧面板');
     };
     document.getElementById('searchBtn').onclick = runSearch;
     searchInput.addEventListener('keydown', e => {
@@ -3454,15 +6853,123 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (e.key === 'Escape') { searchInput.value = ''; runSearch(); }
     });
     viewer.addEventListener('scroll', updateCurrentPageOnScroll, { passive: true });
-    window.addEventListener('resize', () => { if (zoomMode === 'fit') applyZoom(); });
+    window.addEventListener('resize', () => {
+      if (zoomMode === 'fit') applyZoom();
+      if (rightPaneMode === 'tex' && zhVisible && texWrap) {
+        scheduleRenderTexGutter(100);
+      }
+    });
 
-    applyLayoutState();
-    loadMeta(false, false);
-    loadZh(false);
-    setInterval(() => {
-      loadMeta(true, true);
-      loadZh(true);
-    }, 1500);
+    function scheduleNextPoll() {
+      if (pollTimer) clearTimeout(pollTimer);
+      const intervalMs = IS_MCP_APP ? 3000 : 1500;
+      pollTimer = setTimeout(async () => {
+        if (!document.hidden && (!IS_MCP_APP || currentPdfPath || currentFile)) {
+          await Promise.all([loadMeta(true, true), loadZh(true)]);
+        }
+        scheduleNextPoll();
+      }, intervalMs);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (!IS_MCP_APP || currentPdfPath || currentFile)) {
+        loadMeta(true, true);
+        loadZh(true);
+      }
+    });
+
+    applyLayoutState(false);
+    if (IS_MCP_APP) {
+      if (!MCP_BRIDGE) {
+        showEmptyGuide('未检测到 MCP 桥接模块，请在 Antigravity 中通过 open_paper 打开。');
+      } else {
+        let receivedInitialToolInput = false;
+        let receivedInitialToolResult = false;
+        let lastInputArgs = null;
+        let startupFallbackTimer = null;
+        const cancelStartupFallback = () => {
+          if (startupFallbackTimer) {
+            clearTimeout(startupFallbackTimer);
+            startupFallbackTimer = null;
+          }
+        };
+        const runStartupStateFallback = async (overrideArgs = null) => {
+          startupFallbackTimer = null;
+          if (receivedInitialToolResult || currentMeta) return;
+          try {
+            const st = await MCP_BRIDGE.callTool('app_get_state', {}, 8);
+            if (receivedInitialToolResult || currentMeta) return;
+            if (st) {
+              if (Array.isArray(st.recent_papers)) recentPapers = st.recent_papers;
+              if (st.ui_state) hydrateUiState(st.ui_state);
+            }
+            const reqPdf = (overrideArgs && overrideArgs.pdf_path) || (st && st.last_pdf) || '';
+            const reqDir = (overrideArgs && overrideArgs.paper_dir) || '';
+            const reqZh = (overrideArgs && overrideArgs.zh_path) || (st && st.last_zh) || undefined;
+            if (reqPdf || reqDir) {
+              try {
+                const payload = await MCP_BRIDGE.callTool(
+                  'app_select_paper',
+                  {
+                    pdf_path: reqPdf || undefined,
+                    paper_dir: reqDir || undefined,
+                    file: (overrideArgs && overrideArgs.file) || undefined,
+                    zh_path: reqZh,
+                    jump_id: (overrideArgs && overrideArgs.jump_id) || undefined,
+                    page: (overrideArgs && overrideArgs.page) || undefined,
+                  },
+                  8,
+                );
+                if (receivedInitialToolResult || currentMeta) return;
+                if (payload && payload.has_paper !== false && !payload.error) {
+                  await applyOpenPaperPayload(payload);
+                } else {
+                  showEmptyGuide();
+                }
+              } catch (_) {
+                if (!receivedInitialToolResult && !currentMeta) showEmptyGuide();
+              }
+            } else {
+              showEmptyGuide();
+            }
+          } catch (_) {
+            if (!receivedInitialToolResult && !currentMeta) showEmptyGuide();
+          }
+        };
+        MCP_BRIDGE.onToolInput((params) => {
+          receivedInitialToolInput = true;
+          cancelStartupFallback();
+          const args = params?.arguments || {};
+          lastInputArgs = args;
+          if (args.pdf_path || args.paper_dir) {
+            showToast('正在加载论文...');
+          }
+          // Safety fallback in case host omitted an oversized historical CallToolResult
+          if (!receivedInitialToolResult) {
+            startupFallbackTimer = setTimeout(() => runStartupStateFallback(lastInputArgs), 1200);
+          }
+        });
+        MCP_BRIDGE.onToolResult((result) => {
+          receivedInitialToolResult = true;
+          cancelStartupFallback();
+          const sc = result && result.structuredContent !== undefined ? result.structuredContent : result;
+          applyOpenPaperPayload(sc);
+        });
+        MCP_BRIDGE.onHostContextChanged(() => {
+          applyCapabilityVisibility();
+        });
+        MCP_BRIDGE.ready.then(() => {
+          applyCapabilityVisibility();
+          scheduleNextPoll();
+          if (receivedInitialToolInput || receivedInitialToolResult || currentMeta) return;
+          startupFallbackTimer = setTimeout(() => runStartupStateFallback(null), 350);
+        }).catch((err) => {
+          console.error('[chengmen] MCP bridge connect failed:', err);
+          showEmptyGuide('未检测到 MCP 宿主连接，请在 Antigravity 中通过 open_paper 打开。');
+        });
+      }
+    } else {
+      Promise.all([loadMeta(false, false), loadZh(false)]).finally(scheduleNextPoll);
+    }
   </script>
 </body>
 </html>
@@ -3470,37 +6977,103 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 
 class ViewerHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 60
+
     def log_message(self, format, *args):
         pass
 
-    def _send(self, code: int, body: bytes, content_type: str):
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        if port == 80:
+            hosts.update({"127.0.0.1", "localhost", "[::1]"})
+        return hosts
+
+    def _allowed_origins(self) -> set[str]:
+        port = self.server.server_address[1]
+        origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
+        if port == 80:
+            origins.update({"http://127.0.0.1", "http://localhost", "http://[::1]"})
+        return origins
+
+    def _is_valid_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in self._allowed_hosts()
+
+    def _is_valid_origin_or_referer(self) -> bool:
+        allowed = self._allowed_origins()
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            return origin.lower() in allowed
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            p = urllib.parse.urlparse(referer)
+            return f"{p.scheme}://{p.netloc}".lower() in allowed
+        return True
+
+    def _send(self, code: int, body: bytes, content_type: str, extra_headers: dict[str, str] | None = None):
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _send_json(self, code: int, payload: Any):
+        self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _render_html_page(self) -> tuple[bytes, dict[str, str]]:
+        nonce = secrets.token_urlsafe(16)
+        html = render_viewer_html(mode="http", viewer_token=SESSION_TOKEN, csp_nonce=nonce)
+        csp = (
+            f"default-src 'self'; "
+            f"script-src 'nonce-{nonce}'; "
+            f"style-src 'self' 'unsafe-inline'; "
+            f"img-src 'self' data:; "
+            f"connect-src 'self'; "
+            f"object-src 'none'; "
+            f"base-uri 'none'; "
+            f"frame-ancestors 'self'"
+        )
+        return html.encode("utf-8"), {"Content-Security-Policy": csp}
 
     def do_GET(self):
+        if not self._is_valid_host():
+            self._send(403, b"Forbidden: invalid Host header", "text/plain; charset=utf-8")
+            return
+
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
         file_param = qs.get("file", [None])[0]
 
         try:
             if parsed.path in ("/", "/index.html"):
-                self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                body, headers = self._render_html_page()
+                self._send(200, body, "text/html; charset=utf-8", extra_headers=headers)
             elif parsed.path == "/api/meta":
                 data = get_meta(file_param)
-                self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                self._send_json(200, data)
             elif parsed.path == "/api/text":
                 data = get_text_layer(file_param)
-                self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                self._send_json(200, data)
             elif parsed.path == "/api/zh":
                 data = get_zh_companion(file_param)
-                self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                self._send_json(200, data)
+            elif parsed.path == "/api/tex":
+                data = get_tex(file_param)
+                self._send_json(200, data)
             elif parsed.path == "/api/locks":
                 pdf_path = resolve_pdf(file_param)
-                ldata = paper_lock.load_locks(pdf_path)
+                ldata = _call_load_locks(pdf_path)
                 lp = paper_lock.lock_path_for(pdf_path)
                 out = {
                     "file": pdf_path.name,
@@ -3510,94 +7083,276 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     "locks": ldata.get("locks") or {},
                     "locks_mtime": lp.stat().st_mtime if lp.exists() else 0.0,
                 }
-                self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                self._send_json(200, out)
             elif parsed.path == "/api/search":
                 q = qs.get("q", [""])[0]
                 matches = search_pdf(file_param, q)
-                self._send(200, json.dumps({"matches": matches}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                self._send_json(200, {"matches": matches})
             elif parsed.path.startswith("/api/page/") and parsed.path.endswith(".svg"):
                 idx_str = parsed.path[len("/api/page/"):-len(".svg")]
-                svg_bytes, _ = render_page_svg(file_param, int(idx_str))
+                try:
+                    page_idx = int(idx_str)
+                except ValueError:
+                    raise ValueError("Invalid page index")
+                svg_bytes, _ = render_page_svg(file_param, page_idx)
                 self._send(200, svg_bytes, "image/svg+xml; charset=utf-8")
             elif parsed.path.startswith("/api/page/") and parsed.path.endswith(".png"):
                 idx_str = parsed.path[len("/api/page/"):-len(".png")]
-                png_bytes, _ = render_page_png(file_param, int(idx_str))
+                try:
+                    page_idx = int(idx_str)
+                except ValueError:
+                    raise ValueError("Invalid page index")
+                png_bytes, _ = render_page_png(file_param, page_idx)
                 self._send(200, png_bytes, "image/png")
             else:
-                self._send(404, b"Not Found", "text/plain")
-        except Exception as e:
-            self._send(500, str(e).encode("utf-8"), "text/plain; charset=utf-8")
+                self._send(404, b"Not Found", "text/plain; charset=utf-8")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except ValueError as e:
+            self._send(400, str(e).encode("utf-8"), "text/plain; charset=utf-8")
+        except (FileNotFoundError, IndexError) as e:
+            self._send(404, str(e).encode("utf-8"), "text/plain; charset=utf-8")
+        except Exception:
+            self._send(500, b"Internal Server Error", "text/plain; charset=utf-8")
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        try:
-            if parsed.path != "/api/locks":
-                self._send(404, b"Not Found", "text/plain")
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile"):
+            self._send(404, b"Not Found", "text/plain; charset=utf-8")
+            return
+
+        if not self._is_valid_host():
+            self._send_json(403, {"error": "Forbidden: invalid Host header"})
+            return
+        if not self._is_valid_origin_or_referer():
+            self._send_json(403, {"error": "Forbidden: cross-origin request rejected"})
+            return
+
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self._send_json(415, {"error": "Unsupported Media Type: expected application/json"})
+            return
+
+        token_hdr = (self.headers.get("X-Viewer-Token") or "").strip()
+        if not token_hdr or not secrets.compare_digest(token_hdr, SESSION_TOKEN):
+            self._send_json(403, {"error": "Forbidden: missing or invalid X-Viewer-Token"})
+            return
+
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            length = 0
+        else:
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header"})
                 return
-            length = int(self.headers.get("Content-Length", "0") or "0")
+        if length < 0:
+            self._send_json(400, {"error": "Invalid negative Content-Length"})
+            return
+        if length > MAX_POST_BODY_BYTES:
+            self._send_json(413, {"error": f"Payload Too Large (limit {MAX_POST_BODY_BYTES} bytes)"})
+            return
+
+        try:
             body = self.rfile.read(length) if length > 0 else b"{}"
-            payload = json.loads(body.decode("utf-8"))
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+                return
+
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "JSON payload must be an object"})
+                return
+
             file_param = payload.get("file")
-            action = str(payload.get("action") or "toggle")
-            ids = payload.get("ids") or []
+            if file_param is not None and not isinstance(file_param, str):
+                self._send_json(400, {"error": "'file' must be a string"})
+                return
+
+            if parsed.path == "/api/tex":
+                content = payload.get("content")
+                if not isinstance(content, str):
+                    self._send_json(400, {"error": "'content' must be a string"})
+                    return
+                pdf_path = resolve_pdf(file_param)
+                out = save_tex_for(
+                    pdf_path,
+                    content,
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                    expected_mtime=payload.get("expected_mtime"),
+                    force=bool(payload.get("force")),
+                )
+                self._send_json(409 if out.get("conflict") else 200, out)
+                return
+
+            if parsed.path == "/api/compile":
+                pdf_path = resolve_pdf(file_param)
+                content = payload.get("content")
+                save_res = None
+                if content is not None:
+                    if not isinstance(content, str):
+                        self._send_json(400, {"error": "'content' must be a string"})
+                        return
+                    save_res = save_tex_for(
+                        pdf_path,
+                        content,
+                        explicit_zh=EXPLICIT_ZH_PATH,
+                        default_file=DEFAULT_FILE or None,
+                        expected_mtime=payload.get("expected_mtime"),
+                        force=bool(payload.get("force")),
+                    )
+                    if not save_res.get("ok"):
+                        self._send_json(409 if save_res.get("conflict") else 400, save_res)
+                        return
+                engine = payload.get("engine", "auto")
+                if not isinstance(engine, str):
+                    self._send_json(400, {"error": "'engine' must be a string"})
+                    return
+                comp = compile_tex_for(
+                    pdf_path,
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                    engine=engine,
+                )
+                if save_res:
+                    comp["saved"] = True
+                    comp["tex_mtime"] = save_res.get("mtime")
+                    comp["tex_mtime_str"] = save_res.get("mtime_str")
+                    comp["spans"] = save_res.get("spans", {})
+                self._send_json(200, comp)
+                return
+
+            action = payload.get("action")
+            if action not in ("lock", "unlock", "toggle", "set_mode"):
+                self._send_json(400, {"error": "Invalid 'action': must be one of lock, unlock, toggle, set_mode"})
+                return
+
             mode = payload.get("mode")
+            if action == "set_mode":
+                if mode not in ("deny", "force_ask"):
+                    self._send_json(400, {"error": "Invalid 'mode': must be 'deny' or 'force_ask'"})
+                    return
+                ids: list[str] = []
+            else:
+                raw_ids = payload.get("ids", [])
+                if not isinstance(raw_ids, list) or not all(isinstance(x, str) and x.strip() for x in raw_ids):
+                    self._send_json(400, {"error": "'ids' must be a list of non-empty strings"})
+                    return
+                ids = [x.strip() for x in raw_ids]
+                if mode is not None and mode not in ("deny", "force_ask"):
+                    self._send_json(400, {"error": "Invalid 'mode': must be 'deny' or 'force_ask'"})
+                    return
 
             pdf_path = resolve_pdf(file_param)
             zh_path = resolve_zh_path(pdf_path)
-            items = []
-            if zh_path and zh_path.exists():
-                items = json.loads(zh_path.read_text(encoding="utf-8")).get("items", [])
+            items: list[dict] = []
+            tex_path: Path | None = None
+            if zh_path is not None and zh_path.is_file():
+                raw_zh, zh_err = _load_zh_json(zh_path)
+                if zh_err is not None or raw_zh is None:
+                    if action in ("lock", "toggle"):
+                        self._send_json(400, {"error": f"Companion JSON error: {zh_err}"})
+                        return
+                else:
+                    target_file = _safe_str(raw_zh.get("file") or pdf_path.name).strip()
+                    if target_file and target_file != pdf_path.name:
+                        if action in ("lock", "toggle"):
+                            self._send_json(400, {"error": f"Companion JSON belongs to {target_file}, not {pdf_path.name}"})
+                            return
+                    else:
+                        items, _ = _sanitize_zh_items(raw_zh.get("items", []))
+                        tex_path = _call_tex_path_for(pdf_path, tex_hint=raw_zh.get("tex"), base_dir=zh_path.parent)
 
-            ldata = paper_lock.update_locks_for_pdf(pdf_path, items, action=action, ids=ids, mode=mode)
+            ldata = _call_update_locks_for_pdf(pdf_path, items, action=action, ids=ids, mode=mode, tex_path=tex_path)
             lp = paper_lock.lock_path_for(pdf_path)
             out = {
                 "ok": True,
                 "file": pdf_path.name,
-                "tex": ldata.get("tex", pdf_path.with_suffix(".tex").name),
+                "tex": ldata.get("tex", (tex_path or pdf_path.with_suffix(".tex")).name),
                 "mode": ldata.get("mode", "deny"),
                 "locked_ids": sorted((ldata.get("locks") or {}).keys()),
                 "locks_mtime": lp.stat().st_mtime if lp.exists() else 0.0,
+                "unmatched": ldata.get("unmatched") or [],
+                "warnings": ldata.get("warnings") or [],
             }
-            self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
-        except Exception as e:
-            self._send(500, json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            self._send_json(200, out)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except ValueError as e:
+            self._send_json(400, {"error": str(e)})
+        except FileNotFoundError as e:
+            self._send_json(404, {"error": str(e)})
+        except Exception:
+            self._send_json(500, {"error": "Internal server error while updating locks"})
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Live Bilingual Vector-SVG PDF Paper Viewer")
     parser.add_argument("--pdf", type=str, default=None, help="Path to target PDF file (e.g. paper/main.pdf)")
     parser.add_argument("--paper-dir", type=str, default=None, help="Directory containing PDF files (if --pdf is not given)")
     parser.add_argument("--default", type=str, default=None, help="Default PDF filename inside --paper-dir")
     parser.add_argument("--zh", type=str, default=None, help="Optional path to Chinese companion JSON")
-    parser.add_argument("--port", type=int, default=8788, help="Local HTTP port (default: 8788)")
-    return parser.parse_args()
+    parser.add_argument("--port", type=int, default=8788, help="Local HTTP port (0-65535, default: 8788)")
+    return parser.parse_args(argv)
 
 
-def main():
-    global PAPER_DIR, DEFAULT_FILE, EXPLICIT_ZH_PATH, PORT
-    args = parse_args()
+def main(argv: list[str] | None = None):
+    global PAPER_DIR, DEFAULT_FILE, EXPLICIT_ZH_PATH, PORT, SESSION_TOKEN
+    args = parse_args(argv)
+    if args.port < 0 or args.port > 65535:
+        raise SystemExit(f"Invalid --port {args.port}: must be between 0 and 65535")
     PORT = args.port
+    EXPLICIT_ZH_PATH = None
 
     if args.pdf:
         pdf_path = Path(args.pdf).resolve()
-        if not pdf_path.exists():
-            raise SystemExit(f"PDF not found: {pdf_path}")
+        if not pdf_path.exists() or not pdf_path.is_file():
+            raise SystemExit(f"PDF file not found: {pdf_path}")
+        if pdf_path.suffix.lower() != ".pdf":
+            raise SystemExit(f"Not a PDF file: {pdf_path}")
         PAPER_DIR = pdf_path.parent
         DEFAULT_FILE = pdf_path.name
     elif args.paper_dir:
-        PAPER_DIR = Path(args.paper_dir).resolve()
-        DEFAULT_FILE = args.default or ""
+        paper_dir = Path(args.paper_dir).resolve()
+        if not paper_dir.exists() or not paper_dir.is_dir():
+            raise SystemExit(f"Paper directory not found: {paper_dir}")
+        PAPER_DIR = paper_dir
+        default_name = (args.default or "").strip()
+        if default_name:
+            if "/" in default_name or "\\" in default_name or ".." in default_name:
+                raise SystemExit(f"Invalid --default filename: {default_name}")
+            if not (PAPER_DIR / default_name).is_file():
+                print(f"[paper_viewer] Warning: default PDF '{default_name}' not found in {PAPER_DIR}", file=sys.stderr, flush=True)
+        DEFAULT_FILE = default_name
     else:
         raise SystemExit("Please pass --pdf <path/to/main.pdf> or --paper-dir <path/to/dir>")
 
     if args.zh:
-        EXPLICIT_ZH_PATH = Path(args.zh).resolve()
+        zh_path = Path(args.zh).resolve()
+        if not zh_path.exists() or not zh_path.is_file():
+            raise SystemExit(f"Companion JSON file not found: {zh_path}")
+        EXPLICIT_ZH_PATH = zh_path
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), ViewerHandler)
-    print(f"[paper_viewer] Serving {PAPER_DIR / DEFAULT_FILE} at http://127.0.0.1:{PORT}", flush=True)
+    SESSION_TOKEN = secrets.token_urlsafe(32)
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), ViewerHandler)
+    except OSError as exc:
+        raise SystemExit(f"Failed to bind 127.0.0.1:{PORT}: {exc}")
+
+    PORT = server.server_address[1]
+    target_display = (PAPER_DIR / DEFAULT_FILE) if DEFAULT_FILE else PAPER_DIR
+    print(f"[paper_viewer] Serving {target_display} at http://127.0.0.1:{PORT}", flush=True)
     if EXPLICIT_ZH_PATH:
         print(f"[paper_viewer] Companion JSON: {EXPLICIT_ZH_PATH}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

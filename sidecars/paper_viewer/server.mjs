@@ -1,0 +1,451 @@
+/**
+ * Native Antigravity UI Sidecar for Chengmen Paper Viewer.
+ *
+ * - Listens strictly on loopback 127.0.0.1:${ANTIGRAVITY_SIDECAR_WEB_PORT}.
+ * - Drives a persistent stdio child of `mcp_server.py` sharing the exact same
+ *   plugin data directory (`~/.gemini/antigravity/plugin_data/chengmen-paper-viewer`),
+ *   so `open_paper` tool calls in chat and the UI Plugins side pane stay synced.
+ * - Serves `/`, `/ui.html`, `/preload.js`, `/healthz`, `/_chengmen_rpc`, and
+ *   standard `/_sidecar/*` Agent API endpoints (`window.sidecar.agent.sendMessage`).
+ */
+
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = resolve(__dirname, '..', '..');
+const MCP_SERVER_PY = join(PLUGIN_ROOT, 'mcp_server.py');
+const SIDECAR_BRIDGE_JS = join(__dirname, 'sidecar_bridge.js');
+
+const BIND_HOST = '127.0.0.1';
+const PORT = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || '18788', 10);
+const UI_TOKEN = (
+  process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+  process.env.ANTIGRAVITY_SIDECAR_AUTH_TOKEN ||
+  process.env.ANTIGRAVITY_SIDECAR_WEB_TOKEN ||
+  ''
+).trim();
+const RPC_TOKEN = randomBytes(24).toString('hex');
+
+function resolvePythonExe() {
+  if (process.env.CHENGMEN_PYTHON && process.env.CHENGMEN_PYTHON.trim()) {
+    return process.env.CHENGMEN_PYTHON.trim();
+  }
+  const candidates = [];
+  if (process.env.CONDA_PREFIX) {
+    candidates.push(
+      join(process.env.CONDA_PREFIX, 'python.exe'),
+      join(process.env.CONDA_PREFIX, 'bin', 'python'),
+    );
+  }
+  candidates.push('python', 'python3');
+  for (const cand of candidates) {
+    try {
+      execFileSync(cand, ['-c', 'import pymupdf'], {
+        stdio: 'ignore',
+        timeout: 4000,
+        windowsHide: true,
+      });
+      return cand;
+    } catch {
+      // try next candidate
+    }
+  }
+  return 'python';
+}
+
+const PYTHON_EXE = resolvePythonExe();
+
+function resolveDataDir() {
+  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
+    return process.env.PLUGIN_DATA.trim();
+  }
+  const agyPluginDataParent = join(homedir(), '.gemini', 'antigravity', 'plugin_data');
+  if (existsSync(agyPluginDataParent)) {
+    return join(agyPluginDataParent, 'chengmen-paper-viewer');
+  }
+  return join(homedir(), '.chengmen_paper_viewer');
+}
+
+const DATA_DIR = resolveDataDir();
+
+function loadPreloadJs() {
+  const candidates = [
+    join(homedir(), '.gemini', 'config', 'node_modules', 'sidecar_sdk', 'preload.js'),
+    join(homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'preload.js'),
+    join(process.cwd(), '..', '..', 'node_modules', 'sidecar_sdk', 'preload.js'),
+  ];
+  for (const p of candidates) {
+    try {
+      if (existsSync(p)) return readFileSync(p, 'utf-8');
+    } catch {
+      // try next
+    }
+  }
+  return '// Antigravity sidecar preload stub\n';
+}
+
+const PRELOAD_JS = loadPreloadJs();
+
+const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
+  <script>window.__CHENGMEN_RPC_TOKEN__ = ${JSON.stringify(RPC_TOKEN)};</script>
+  <style>
+    /* Shield viewer variables on <body> so preload.js theme-change on <html> never darkens contrast */
+    body {
+      --bg: #1a1c20;
+      --toolbar: #25282e;
+      --panel: #202228;
+      --card: #282b33;
+      --card-hover: #2f333d;
+      --card-active: #2a354a;
+      --border: #3a3e47;
+      --border-subtle: #333845;
+      --text: #eaecef;
+      --zh-text: #eef1f6;
+      --muted: #98a0ad;
+      --tertiary: #7f8794;
+      --accent: #6aa1ff;
+      --accent-soft: rgba(106, 161, 255, 0.16);
+      --todo: #f6b73c;
+      --todo-soft: rgba(246, 183, 60, 0.16);
+      --btn-bg: #32363f;
+      --btn-hover: #404550;
+    }
+    [data-theme="light"] body {
+      --bg: #f4f6f9;
+      --toolbar: #ffffff;
+      --panel: #f8f9fb;
+      --card: #ffffff;
+      --card-hover: #eef2f7;
+      --card-active: rgba(37, 99, 235, 0.10);
+      --border: #d5dbe4;
+      --border-subtle: #e2e8f0;
+      --text: #1b2230;
+      --zh-text: #1f2937;
+      --muted: #5f6b7d;
+      --tertiary: #7a8599;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.12);
+      --btn-bg: #eef2f7;
+      --btn-hover: #dde4ee;
+    }
+  </style>`;
+
+// ---- Persistent stdio bridge to mcp_server.py ----
+
+let pyProc = null;
+let nextRpcId = 1;
+const pendingRpc = new Map();
+
+function ensurePythonWorker() {
+  if (pyProc && !pyProc.killed && pyProc.exitCode === null) {
+    return pyProc;
+  }
+  const child = spawn(
+    PYTHON_EXE,
+    ['-B', MCP_SERVER_PY, '--data-dir', DATA_DIR],
+    {
+      cwd: PLUGIN_ROOT,
+      env: {
+        ...process.env,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUTF8: '1',
+        CHENGMEN_BRIDGE_JS_PATH: SIDECAR_BRIDGE_JS,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const msg = JSON.parse(trimmed);
+      if (msg && msg.id !== undefined && pendingRpc.has(msg.id)) {
+        const entry = pendingRpc.get(msg.id);
+        pendingRpc.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
+    } catch (err) {
+      console.error('[chengmen-sidecar] invalid JSON from mcp_server.py:', err);
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    const s = chunk.toString('utf-8').trim();
+    if (s) console.error('[chengmen-sidecar][py]', s);
+  });
+
+  child.on('exit', (code, sig) => {
+    if (pyProc === child) pyProc = null;
+    for (const [id, entry] of pendingRpc.entries()) {
+      pendingRpc.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`mcp_server.py exited (code=${code}, sig=${sig})`));
+    }
+  });
+
+  pyProc = child;
+  return child;
+}
+
+function callMcpRpc(method, params = {}, timeoutMs = 65000) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = ensurePythonWorker();
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const id = nextRpcId++;
+    const timer = setTimeout(() => {
+      pendingRpc.delete(id);
+      reject(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    pendingRpc.set(id, { resolve, reject, timer });
+    const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    child.stdin.write(payload, 'utf-8', (err) => {
+      if (err) {
+        pendingRpc.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  });
+}
+
+// ---- Sidecar Agent API helper ----
+
+function execAgentApi(args, { projectId } = {}) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env };
+    if (projectId) env.ANTIGRAVITY_PROJECT_ID = projectId;
+    const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+    const file = exe || 'agentapi';
+    const execArgs = exe ? ['agentapi', ...args] : args;
+
+    execFile(
+      file,
+      execArgs,
+      {
+        encoding: 'utf-8',
+        env,
+        timeout: 30000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error((stderr || stdout || err.message || String(err)).trim()));
+          return;
+        }
+        const trimmed = (stdout || '').trim();
+        if (!trimmed) {
+          resolve({});
+          return;
+        }
+        try {
+          resolve(JSON.parse(trimmed));
+        } catch {
+          resolve({ ok: true, output: trimmed });
+        }
+      },
+    );
+  });
+}
+
+function sendJson(res, status, obj) {
+  const buf = Buffer.from(JSON.stringify(obj), 'utf-8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(buf.length),
+  });
+  res.end(buf);
+}
+
+function readBody(req, limitBytes = 12 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > limitBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function isSidecarTokenValid(req, url) {
+  if (!UI_TOKEN) return true;
+  const hdr = req.headers['x-sidecar-token'];
+  const provided =
+    (typeof hdr === 'string' ? hdr.trim() : '') || (url.searchParams.get('token') || '').trim();
+  return provided === UI_TOKEN;
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${BIND_HOST}:${PORT}`);
+  const pathname = url.pathname;
+
+  if (req.method === 'GET' && pathname === '/preload.js') {
+    res.writeHead(200, {
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(PRELOAD_JS);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/healthz') {
+    sendJson(res, 200, {
+      ok: true,
+      python: PYTHON_EXE,
+      dataDir: DATA_DIR,
+      mcpServerExists: existsSync(MCP_SERVER_PY),
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/_chengmen_rpc') {
+    const tok = req.headers['x-chengmen-token'];
+    if (typeof tok !== 'string' || tok.trim() !== RPC_TOKEN) {
+      sendJson(res, 403, { error: { code: 403, message: 'Forbidden: invalid X-Chengmen-Token' } });
+      return;
+    }
+    try {
+      const raw = await readBody(req);
+      const body = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+      if (!body || typeof body.name !== 'string') {
+        sendJson(res, 400, { error: { code: 400, message: 'Missing tool name' } });
+        return;
+      }
+      const rpcResp = await callMcpRpc('tools/call', {
+        name: body.name,
+        arguments: body.arguments && typeof body.arguments === 'object' ? body.arguments : {},
+      });
+      sendJson(res, 200, rpcResp);
+    } catch (err) {
+      sendJson(res, 500, { error: { code: 500, message: String(err?.message || err) } });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/_sidecar/')) {
+    if (!isSidecarTokenValid(req, url)) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      return;
+    }
+    try {
+      const raw = await readBody(req, 2 * 1024 * 1024);
+      const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+      if (pathname === '/_sidecar/get-conversation-metadata') {
+        if (!data.conversationId) {
+          sendJson(res, 400, { error: 'missing conversationId' });
+          return;
+        }
+        const out = await execAgentApi(['get-conversation-metadata', String(data.conversationId)]);
+        sendJson(res, 200, out);
+        return;
+      }
+      if (pathname === '/_sidecar/send-message') {
+        if (!data.conversationId || !data.message) {
+          sendJson(res, 400, { error: 'missing conversationId or message' });
+          return;
+        }
+        const args = ['send-message'];
+        if (data.title) args.push('--title', String(data.title));
+        args.push(String(data.conversationId), String(data.message));
+        const out = await execAgentApi(args, { projectId: data.projectId });
+        sendJson(res, 200, out);
+        return;
+      }
+      if (pathname === '/_sidecar/new-conversation') {
+        if (!data.message) {
+          sendJson(res, 400, { error: 'missing message' });
+          return;
+        }
+        const args = ['new-conversation', '--model', String(data.model || 'flash'), String(data.message)];
+        const out = await execAgentApi(args, { projectId: data.projectId });
+        sendJson(res, 200, out);
+        return;
+      }
+      sendJson(res, 404, { error: 'unknown sidecar endpoint' });
+    } catch (err) {
+      sendJson(res, 500, { error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/ui.html')) {
+    try {
+      const rpcResp = await callMcpRpc('resources/read', { uri: 'ui://chengmen/viewer.html' }, 15000);
+      const rawHtml = rpcResp?.result?.contents?.[0]?.text || '';
+      if (!rawHtml) {
+        throw new Error('Empty viewer HTML returned by mcp_server.py');
+      }
+      const html = rawHtml.replace('<meta charset="UTF-8" />', `<meta charset="UTF-8" />\n  ${HEAD_SHIELD_INJECT}`);
+      const buf = Buffer.from(html, 'utf-8');
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Content-Length': String(buf.length),
+      });
+      res.end(buf);
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Failed to render Chengmen Paper Viewer: ' + String(err?.message || err));
+    }
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not found');
+});
+
+ensurePythonWorker();
+
+server.listen(PORT, BIND_HOST, () => {
+  console.log(`[chengmen-paper-viewer] sidecar listening on http://${BIND_HOST}:${PORT} (python=${PYTHON_EXE}, data=${DATA_DIR})`);
+});
+
+function shutdown() {
+  if (pyProc && !pyProc.killed) {
+    try {
+      pyProc.kill();
+    } catch {
+      // ignore
+    }
+  }
+  server.close(() => process.exit(0));
+}
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, shutdown);
+}
+process.on('exit', () => {
+  if (pyProc && !pyProc.killed) {
+    try {
+      pyProc.kill();
+    } catch {
+      // ignore
+    }
+  }
+});

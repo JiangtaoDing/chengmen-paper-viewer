@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["server.mjs"],
+  "restart_policy": "always",
+  "display_name": "Chengmen 论文双语阅读器",
+  "description": "中英双栏实时矢量论文阅读与 LaTeX 源码直改台：左侧无损矢量 SVG PDF，右侧一键切换中文逐句对照与 LaTeX (.tex) 源码直接改写保存及编译刷新。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Chengmen 论文双语阅读器",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Chengmen 论文双语阅读器"
+      }
+    ]
+  }
+}
