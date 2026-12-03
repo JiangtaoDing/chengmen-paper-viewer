@@ -1694,28 +1694,93 @@ def _compute_tex_span_map(tex_text: str, items: list[dict]) -> dict[str, list[in
     return out
 
 
+def _build_project_tex_index(
+    root_tex: Path,
+    items: list[dict],
+    locked_set: set[str],
+) -> tuple[list[dict], dict[str, dict]]:
+    if not root_tex.is_file():
+        return [], {}
+    proj_files = (
+        paper_lock.discover_tex_project_files(root_tex)
+        if hasattr(paper_lock, "discover_tex_project_files")
+        else [{"rel": root_tex.name, "path": root_tex, "is_root": True}]
+    )
+    proj_spans = (
+        paper_lock.locate_project_tex_spans(root_tex, items)
+        if (items and hasattr(paper_lock, "locate_project_tex_spans"))
+        else {}
+    )
+    item_files: dict[str, dict] = {}
+    counts_by_rel: dict[str, int] = {}
+    locked_by_rel: dict[str, int] = {}
+    for cid, sp in (proj_spans or {}).items():
+        if not isinstance(sp, dict):
+            continue
+        sl, el = sp.get("start_line"), sp.get("end_line")
+        if isinstance(sl, int) and isinstance(el, int):
+            rel = str(sp.get("tex_rel") or root_tex.name)
+            item_files[cid] = {"rel": rel, "span": [int(sl), int(el)]}
+            counts_by_rel[rel] = counts_by_rel.get(rel, 0) + 1
+            if cid in locked_set:
+                locked_by_rel[rel] = locked_by_rel.get(rel, 0) + 1
+
+    tex_files: list[dict] = []
+    for pf in proj_files:
+        fp = Path(pf["path"])
+        rel = str(pf["rel"])
+        lc = 0
+        if fp.is_file():
+            try:
+                txt = fp.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                lc = len(txt.split("\n")) if txt else 1
+            except OSError:
+                lc = 0
+        tex_files.append({
+            "rel": rel,
+            "is_root": bool(pf.get("is_root")),
+            "lines": lc,
+            "item_count": counts_by_rel.get(rel, 0),
+            "locked_count": locked_by_rel.get(rel, 0),
+        })
+    return tex_files, item_files
+
+
 def get_tex_for(
     pdf_path: Path,
     *,
     explicit_zh: Path | None = None,
     default_file: str | None = None,
+    tex_rel: str | None = None,
 ) -> dict:
     path = Path(pdf_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"PDF not found: {path.name}")
     zh_path, raw_zh, items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
-    tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+    root_tex, root_tex_path_str, _root_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
     ldata = _call_load_locks(path)
     locked_ids = sorted((ldata.get("locks") or {}).keys())
+    locked_set = set(locked_ids)
+
+    if hasattr(paper_lock, "resolve_project_subfile"):
+        tex_p, active_rel = paper_lock.resolve_project_subfile(root_tex, tex_rel)
+    else:
+        tex_p, active_rel = root_tex, root_tex.name
+
+    tex_files, item_files = _build_project_tex_index(root_tex, items, locked_set)
 
     if not tex_p.is_file():
         return {
             "available": False,
             "file": path.name,
             "pdf_path": str(path),
-            "tex": tex_p.name,
+            "tex": active_rel,
+            "root_tex": root_tex.name,
+            "tex_rel": active_rel,
             "tex_path": str(tex_p),
             "tex_uri": "",
+            "tex_files": tex_files,
+            "item_files": item_files,
             "content": "",
             "line_count": 0,
             "mtime": 0.0,
@@ -1731,20 +1796,27 @@ def get_tex_for(
     text = raw_bytes.decode("utf-8-sig", errors="replace")
     norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
     st = tex_p.stat()
-    spans = _compute_tex_span_map(norm_text, items)
-    line_count = norm_text.count("\n") + (1 if norm_text and not norm_text.endswith("\n") else (0 if not norm_text else 0))
-    if norm_text.endswith("\n"):
-        line_count = len(norm_text.split("\n"))
+    if item_files:
+        spans = {cid: info["span"] for cid, info in item_files.items() if info["rel"] == active_rel}
     else:
-        line_count = len(norm_text.split("\n")) if norm_text else 1
+        spans = _compute_tex_span_map(norm_text, items)
+    line_count = len(norm_text.split("\n")) if norm_text else 1
+    try:
+        target_uri = tex_p.resolve().as_uri()
+    except ValueError:
+        target_uri = ""
 
     return {
         "available": True,
         "file": path.name,
         "pdf_path": str(path),
-        "tex": tex_p.name,
-        "tex_path": tex_path_str or str(tex_p),
-        "tex_uri": tex_uri,
+        "tex": active_rel,
+        "root_tex": root_tex.name,
+        "tex_rel": active_rel,
+        "tex_path": str(tex_p) if active_rel != root_tex.name else (root_tex_path_str or str(tex_p)),
+        "tex_uri": target_uri,
+        "tex_files": tex_files,
+        "item_files": item_files,
         "content": norm_text,
         "line_count": line_count,
         "mtime": st.st_mtime,
@@ -1756,8 +1828,13 @@ def get_tex_for(
     }
 
 
-def get_tex(filename: str | None) -> dict:
-    return get_tex_for(resolve_pdf(filename), explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None)
+def get_tex(filename: str | None, tex_rel: str | None = None) -> dict:
+    return get_tex_for(
+        resolve_pdf(filename),
+        explicit_zh=EXPLICIT_ZH_PATH,
+        default_file=DEFAULT_FILE or None,
+        tex_rel=tex_rel,
+    )
 
 
 def save_tex_for(
@@ -1768,6 +1845,7 @@ def save_tex_for(
     default_file: str | None = None,
     expected_mtime: float | None = None,
     force: bool = False,
+    tex_rel: str | None = None,
 ) -> dict:
     if not isinstance(content, str):
         raise ValueError("'content' must be a string.")
@@ -1776,7 +1854,12 @@ def save_tex_for(
         raise FileNotFoundError(f"PDF not found: {path.name}")
 
     zh_path, raw_zh, items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
-    tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+    root_tex, root_tex_path_str, _root_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+    if hasattr(paper_lock, "resolve_project_subfile"):
+        tex_p, active_rel = paper_lock.resolve_project_subfile(root_tex, tex_rel)
+    else:
+        tex_p, active_rel = root_tex, root_tex.name
+
     if tex_p.suffix.lower() != ".tex" or tex_p.name.lower().endswith(".locks.json"):
         raise ValueError(f"Refusing to write non-TeX file: {tex_p.name}")
     if not tex_p.is_file():
@@ -1792,11 +1875,12 @@ def save_tex_for(
             return {
                 "ok": False,
                 "conflict": True,
-                "tex": tex_p.name,
+                "tex": active_rel,
+                "tex_rel": active_rel,
                 "tex_path": str(tex_p),
                 "current_mtime": cur_st.st_mtime,
                 "mtime_str": time.strftime("%H:%M:%S", time.localtime(cur_st.st_mtime)),
-                "error": "磁盘上的 .tex 已被外部更新；请先点「重读源码」合并，或再次点击保存强制覆盖。",
+                "error": f"磁盘上的 {active_rel} 已被外部更新；请先点「重读」合并，或再次点击保存强制覆盖。",
             }
 
     old_bytes = tex_p.read_bytes()
@@ -1839,19 +1923,27 @@ def save_tex_for(
             except OSError:
                 pass
 
-    # Re-anchor existing paragraph/section locks after human author edit so line numbers & hashes stay aligned
-    spans = _compute_tex_span_map(norm_text, items)
+    # Re-anchor existing paragraph/section locks across the project after human author edit
+    locked_set: set[str] = set()
     with _locks_io_lock:
         try:
             ldata = paper_lock.load_locks(path, strict=False)
             locks_dict = ldata.get("locks") if isinstance(ldata.get("locks"), dict) else {}
-            if locks_dict and items and hasattr(paper_lock, "locate_tex_spans"):
-                located = paper_lock.locate_tex_spans(norm_text, items)
+            locked_set = set(locks_dict.keys())
+            if locks_dict and items:
+                if hasattr(paper_lock, "locate_project_tex_spans"):
+                    located = paper_lock.locate_project_tex_spans(root_tex, items)
+                elif hasattr(paper_lock, "locate_tex_spans"):
+                    located = paper_lock.locate_tex_spans(norm_text, items)
+                else:
+                    located = {}
                 updated_any = False
                 for cid, entry in list(locks_dict.items()):
                     if cid in located and isinstance(entry, dict):
                         sp = located[cid]
                         snip = sp.get("tex_snippet", "")
+                        if sp.get("tex_rel"):
+                            entry["tex_rel"] = str(sp["tex_rel"])
                         entry["tex_start_line"] = sp["start_line"]
                         entry["tex_end_line"] = sp["end_line"]
                         entry["tex_snippet"] = snip
@@ -1866,15 +1958,29 @@ def save_tex_for(
         except Exception:
             pass
 
+    tex_files, item_files = _build_project_tex_index(root_tex, items, locked_set)
+    if item_files:
+        spans = {cid: info["span"] for cid, info in item_files.items() if info["rel"] == active_rel}
+    else:
+        spans = _compute_tex_span_map(norm_text, items)
+
     new_st = tex_p.stat()
     line_count = len(norm_text.split("\n")) if norm_text else 1
+    try:
+        target_uri = tex_p.resolve().as_uri()
+    except ValueError:
+        target_uri = ""
     return {
         "ok": True,
         "conflict": False,
         "file": path.name,
-        "tex": tex_p.name,
-        "tex_path": tex_path_str or str(tex_p),
-        "tex_uri": tex_uri,
+        "tex": active_rel,
+        "root_tex": root_tex.name,
+        "tex_rel": active_rel,
+        "tex_path": str(tex_p) if active_rel != root_tex.name else (root_tex_path_str or str(tex_p)),
+        "tex_uri": target_uri,
+        "tex_files": tex_files,
+        "item_files": item_files,
         "line_count": line_count,
         "mtime": new_st.st_mtime,
         "mtime_str": time.strftime("%H:%M:%S", time.localtime(new_st.st_mtime)),
@@ -2987,6 +3093,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .tex-controls.open { display: flex; }
     .zh-controls.hidden { display: none; }
+    .tex-file-select {
+      max-width: 168px;
+      height: 23px;
+      font-size: 11px;
+      padding: 0 5px;
+      font-weight: 600;
+      border-color: var(--accent);
+    }
     .tex-jump-select {
       max-width: 156px;
       height: 23px;
@@ -3272,7 +3386,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <input id="zhFilterInput" class="zh-filter-input" type="text" placeholder="筛编号/中文..." />
             </div>
             <div id="texControlsRow" class="tex-controls">
-              <select id="texJumpSelect" class="tex-jump-select" title="按章节或图表一键跳转至对应 LaTeX 源码行">
+              <select id="texFileSelect" class="tex-file-select" style="display:none;" title="切换主文件或 \input 子文件直接编辑"></select>
+              <select id="texJumpSelect" class="tex-jump-select" title="按章节或图表一键跳转至对应 LaTeX 源码行（自动切换所属子文件）">
                 <option value="">跳至段落...</option>
               </select>
               <button id="texWrapBtn" class="active" title="切换自动换行（开启便于直接改写英文段落，关闭便于查看宽表格）">换行</button>
@@ -3502,6 +3617,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const texDirtyPill = document.getElementById('texDirtyPill');
     const zhControlsRow = document.getElementById('zhControlsRow');
     const texControlsRow = document.getElementById('texControlsRow');
+    const texFileSelect = document.getElementById('texFileSelect');
     const texJumpSelect = document.getElementById('texJumpSelect');
     const texWrapBtn = document.getElementById('texWrapBtn');
     const texSearchInput = document.getElementById('texSearchInput');
@@ -4610,7 +4726,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         const jumpId = targetItemId || selectedZhId;
         if (jumpId) {
-          jumpToTexItem(jumpId, focusEditor);
+          await jumpToTexItem(jumpId, focusEditor);
         } else {
           renderTexGutter();
           if (focusEditor && texTextarea) texTextarea.focus();
@@ -4622,7 +4738,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function parseLineRangeFallback(linesStr) {
       if (!linesStr || typeof linesStr !== 'string') return null;
-      const m = linesStr.match(/L?(\d+)(?:\s*[-–—]\s*L?(\d+))?/i);
+      const tail = linesStr.includes(':') ? linesStr.split(':').pop() : linesStr;
+      const m = tail.match(/L?(\d+)(?:\s*[-–—]\s*L?(\d+))?/i);
       if (!m) return null;
       const s = Number(m[1]);
       const e = m[2] ? Number(m[2]) : s;
@@ -4630,17 +4747,46 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       return [s, Math.max(s, e)];
     }
 
-    function getSpanForItem(itemId) {
+    function getSpanForItem(itemId, onlyCurrentFile = true) {
       if (!itemId) return null;
       if (currentTex && currentTex.spans && Array.isArray(currentTex.spans[itemId])) {
         const [s, e] = currentTex.spans[itemId];
         if (s >= 1) return [s, Math.max(s, e || s)];
+      }
+      if (!onlyCurrentFile && currentTex && currentTex.item_files && currentTex.item_files[itemId]) {
+        const sp = currentTex.item_files[itemId].span;
+        if (Array.isArray(sp) && sp[0] >= 1) return [sp[0], Math.max(sp[0], sp[1] || sp[0])];
+      }
+      if (currentTex && Array.isArray(currentTex.tex_files) && currentTex.tex_files.length > 1) {
+        return null;
       }
       const it = itemById[itemId];
       if (it && it.lines) {
         return parseLineRangeFallback(it.lines);
       }
       return null;
+    }
+
+    function rebuildTexFileDropdown() {
+      if (!texFileSelect) return;
+      const files = (currentTex && Array.isArray(currentTex.tex_files)) ? currentTex.tex_files : [];
+      if (files.length <= 1) {
+        texFileSelect.style.display = 'none';
+        texFileSelect.innerHTML = '';
+        return;
+      }
+      texFileSelect.style.display = 'inline-block';
+      texFileSelect.innerHTML = '';
+      const activeRel = currentTex.tex_rel || currentTex.tex || '';
+      files.forEach(tf => {
+        const opt = document.createElement('option');
+        opt.value = tf.rel;
+        const lockMark = tf.locked_count > 0 ? '🔒 ' : '';
+        const roleTag = tf.is_root ? '主入口' : `${tf.lines}行`;
+        opt.textContent = `${lockMark}${tf.rel} (${roleTag})`;
+        if (tf.rel === activeRel) opt.selected = true;
+        texFileSelect.appendChild(opt);
+      });
     }
 
     function rebuildTexJumpDropdown() {
@@ -4651,13 +4797,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       defOpt.value = '';
       defOpt.textContent = '跳至段落...';
       texJumpSelect.appendChild(defOpt);
+      const isMulti = Boolean(currentTex && Array.isArray(currentTex.tex_files) && currentTex.tex_files.length > 1);
       const items = (currentZh && Array.isArray(currentZh.items)) ? currentZh.items : [];
       items.forEach(it => {
-        const sp = getSpanForItem(it.id);
+        const fInfo = currentTex && currentTex.item_files ? currentTex.item_files[it.id] : null;
+        const sp = fInfo ? fInfo.span : getSpanForItem(it.id, false);
         const opt = document.createElement('option');
         opt.value = it.id;
-        const lnTag = sp ? `L${sp[0]}-${sp[1]}` : (`P${it.page}`);
-        const ttl = (it.title || it.section || '').slice(0, 22);
+        const relShort = (isMulti && fInfo && fInfo.rel) ? `${fInfo.rel.replace(/\.tex$/i, '')}:` : '';
+        const lnTag = sp ? `${relShort}L${sp[0]}-${sp[1]}` : (`P${it.page}`);
+        const ttl = (it.title || it.section || '').slice(0, 20);
         opt.textContent = `${it.id} (${lnTag})${ttl ? ' · ' + ttl : ''}`;
         texJumpSelect.appendChild(opt);
       });
@@ -4677,7 +4826,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const id = activeTexItemId;
       const it = id ? itemById[id] : null;
       const rng = activeTexRange;
-      const lnPart = cursorLine ? `第 ${cursorLine} 行 · ` : '';
+      const fileTag = currentTex.tex_rel || currentTex.tex || '.tex';
+      const lnPart = cursorLine ? `${fileTag} · 第 ${cursorLine} 行 · ` : `${fileTag} · `;
       if (it && rng) {
         texSpanInfo.textContent = `${lnPart}当前段：${it.id} (L${rng[0]}–${rng[1]}) · ${it.section || ''} ${it.title || ''}`;
         if (lockedSet.has(it.id)) {
@@ -4689,7 +4839,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       } else if (rng) {
         texSpanInfo.textContent = `${lnPart}定位范围：L${rng[0]}–${rng[1]}（共 ${currentTex.line_count || 0} 行）`;
       } else {
-        texSpanInfo.textContent = `${lnPart}${currentTex.tex}（共 ${(texTextarea?.value || '').split('\n').length} 行 · 点击左侧 PDF 可自动定位）`;
+        texSpanInfo.textContent = `${lnPart}共 ${(texTextarea?.value || '').split('\n').length} 行 · 点击左侧 PDF 可自动切换子文件并定位`;
       }
     }
 
@@ -4801,17 +4951,26 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    function jumpToTexItem(itemId, focusEditor = false) {
+    async function jumpToTexItem(itemId, focusEditor = false) {
       if (!itemId) return;
       selectedZhId = itemId;
-      const sp = getSpanForItem(itemId);
+      const targetInfo = currentTex && currentTex.item_files ? currentTex.item_files[itemId] : null;
+      const activeRel = currentTex ? (currentTex.tex_rel || currentTex.tex || '') : '';
+      if (targetInfo && targetInfo.rel && targetInfo.rel !== activeRel) {
+        if (texDirty) {
+          showToast(`当前 ${activeRel} 有未保存修改，请先按 Ctrl+S 保存后再跨文件跳至 ${targetInfo.rel}`);
+          return;
+        }
+        await loadTex(false, false, targetInfo.rel);
+      }
+      const sp = getSpanForItem(itemId, true);
       if (sp) {
         jumpToTexLine(sp[0], sp[1], itemId, focusEditor);
       } else {
         activeTexItemId = itemId;
         activeTexRange = null;
         updateTexSpanBanner();
-        showToast(`未在 .tex 中定位到 ${itemId} 的精确行号，可直接在上方搜索框查找`);
+        showToast(`未在当前 .tex 中定位到 ${itemId} 的精确行号，可直接在上方搜索框查找`);
       }
     }
 
@@ -4869,10 +5028,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       texDiagBar.classList.add('open');
     }
 
-    async function loadTex(forceDisk = false, isAuto = false) {
+    async function loadTex(forceDisk = false, isAuto = false, targetRel = null) {
       if (texInFlight) return;
       if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
       const epoch = fileSwitchEpoch;
+      const reqRel = targetRel !== null ? (targetRel || '') : (currentTex?.tex_rel || '');
       texInFlight = true;
       updateTexStatusHeader();
       try {
@@ -4885,6 +5045,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               pdf_path: currentPdfPath || undefined,
               file: currentFile || undefined,
               zh_path: currentZhPath || undefined,
+              tex_rel: reqRel || undefined,
             },
             isAuto ? 1 : 9,
           );
@@ -4892,7 +5053,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             data = JSON.parse(await decodeGzipBase64ToText(data.tex_gz_b64));
           }
         } else {
-          const url = `/api/tex${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
+          const qsParts = [];
+          if (currentFile) qsParts.push('file=' + encodeURIComponent(currentFile));
+          if (reqRel) qsParts.push('tex_rel=' + encodeURIComponent(reqRel));
+          const url = `/api/tex${qsParts.length ? '?' + qsParts.join('&') : ''}`;
           const res = await fetch(url, { cache: 'no-store' });
           if (!res.ok) return;
           data = await res.json();
@@ -4902,8 +5066,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (data.tex_uri) currentTexUri = data.tex_uri;
         updateOpenTexButton();
 
-        if (texDirty && !forceDisk && currentTex && currentTex.available) {
+        if (texDirty && !forceDisk && targetRel === null && currentTex && currentTex.available) {
           currentTex.spans = data.spans || currentTex.spans;
+          if (data.item_files) currentTex.item_files = data.item_files;
+          if (data.tex_files) currentTex.tex_files = data.tex_files;
           if (data.mtime && data.mtime !== currentTex.mtime) {
             showToast('检测到磁盘 .tex 有外部修改（当前编辑器有未保存内容，未自动覆盖）');
           }
@@ -4911,7 +5077,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
 
         const prevScroll = texTextarea ? texTextarea.scrollTop : 0;
+        const switchedSubfile = Boolean(currentTex && data.tex_rel && data.tex_rel !== currentTex.tex_rel);
         currentTex = data;
+        if (switchedSubfile) {
+          activeTexItemId = null;
+          activeTexRange = null;
+        }
         if (texTextarea) {
           if (data.available) {
             texTextarea.disabled = false;
@@ -4924,16 +5095,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         texDirty = false;
         texConflictPending = false;
         renderTexDiagnostics([]);
+        rebuildTexFileDropdown();
         rebuildTexJumpDropdown();
         updateTexStatusHeader();
         renderTexGutter();
         updateTexSpanBanner();
-        if (preserveScrollNeeded(isAuto, forceDisk) && texTextarea) {
+        if (!switchedSubfile && preserveScrollNeeded(isAuto, forceDisk) && texTextarea) {
           texTextarea.scrollTop = prevScroll;
           if (texGutter) texGutter.scrollTop = prevScroll;
+        } else if (switchedSubfile && texTextarea) {
+          texTextarea.scrollTop = 0;
+          if (texGutter) texGutter.scrollTop = 0;
         }
         if (forceDisk && !isAuto) {
-          showToast(`已从磁盘重读 ${data.tex || '.tex'}`);
+          showToast(`已从磁盘重读 ${data.tex_rel || data.tex || '.tex'}`);
         }
       } catch (e) {
         console.error(e);
@@ -4951,6 +5126,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     async function saveTexContent(forceOverride = false) {
       if (!currentTex || !currentTex.available || !texTextarea || texSaving) return false;
       const force = Boolean(forceOverride || texConflictPending);
+      const activeRel = currentTex.tex_rel || undefined;
       texSaving = true;
       updateTexStatusHeader();
       try {
@@ -4961,6 +5137,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             'app_save_tex',
             {
               content,
+              tex_rel: activeRel,
               expected_mtime: currentTex.mtime || undefined,
               force,
               pdf_path: currentPdfPath || undefined,
@@ -4978,6 +5155,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             },
             body: JSON.stringify({
               file: currentFile,
+              tex_rel: activeRel || null,
               content,
               expected_mtime: currentTex.mtime || null,
               force,
@@ -4999,13 +5177,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         currentTex.mtime_str = res.mtime_str;
         currentTex.line_count = res.line_count;
         if (res.spans) currentTex.spans = res.spans;
+        if (res.item_files) currentTex.item_files = res.item_files;
+        if (res.tex_files) currentTex.tex_files = res.tex_files;
         if (currentMeta) currentMeta.tex_mtime = res.mtime;
         texDirty = false;
         texConflictPending = false;
+        rebuildTexFileDropdown();
         rebuildTexJumpDropdown();
         renderTexGutter();
         updateTexStatusHeader();
-        showToast(`已保存 ${res.tex || '.tex'} (${res.mtime_str})`);
+        showToast(`已保存 ${res.tex_rel || res.tex || '.tex'} (${res.mtime_str})`);
         return true;
       } catch (e) {
         console.error(e);
@@ -5020,10 +5201,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     async function saveAndCompileTex() {
       if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
       const force = Boolean(texConflictPending);
+      const activeRel = currentTex.tex_rel || undefined;
       texCompiling = true;
       liveDot.classList.add('updating');
       updateTexStatusHeader();
-      showToast('正在保存并运行 pdflatex 编译...');
+      showToast('正在保存并运行主文件 pdflatex 编译...');
       try {
         const content = texTextarea.value;
         let res;
@@ -5032,6 +5214,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             'app_compile_tex',
             {
               content,
+              tex_rel: activeRel,
               expected_mtime: currentTex.mtime || undefined,
               force,
               pdf_path: currentPdfPath || undefined,
@@ -5049,6 +5232,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             },
             body: JSON.stringify({
               file: currentFile,
+              tex_rel: activeRel || null,
               content,
               expected_mtime: currentTex.mtime || null,
               force,
@@ -5066,9 +5250,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           currentTex.mtime = res.tex_mtime || currentTex.mtime;
           currentTex.mtime_str = res.tex_mtime_str || currentTex.mtime_str;
           if (res.spans) currentTex.spans = res.spans;
+          if (res.item_files) currentTex.item_files = res.item_files;
+          if (res.tex_files) currentTex.tex_files = res.tex_files;
           if (currentMeta && res.tex_mtime) currentMeta.tex_mtime = res.tex_mtime;
           texDirty = false;
           texConflictPending = false;
+          rebuildTexFileDropdown();
           rebuildTexJumpDropdown();
           renderTexGutter();
         }
@@ -6691,6 +6878,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         showToast(texWrap ? '已开启 LaTeX 自动换行' : '已切换为不换行模式');
       };
     }
+    if (texFileSelect) {
+      texFileSelect.onchange = async () => {
+        const nextRel = texFileSelect.value;
+        const curRel = currentTex ? (currentTex.tex_rel || currentTex.tex || '') : '';
+        if (!nextRel || nextRel === curRel) return;
+        if (texDirty) {
+          texFileSelect.value = curRel;
+          showToast(`当前 ${curRel} 有未保存修改，请先按 Ctrl+S 保存或点「重读」放弃后再切换文件`);
+          return;
+        }
+        await loadTex(false, false, nextRel);
+        showToast(`已切换至 ${nextRel}`);
+      };
+    }
     if (texJumpSelect) {
       texJumpSelect.onchange = () => {
         const val = texJumpSelect.value;
@@ -7069,7 +7270,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 data = get_zh_companion(file_param)
                 self._send_json(200, data)
             elif parsed.path == "/api/tex":
-                data = get_tex(file_param)
+                tex_rel_param = qs.get("tex_rel", [None])[0]
+                data = get_tex(file_param, tex_rel=tex_rel_param)
                 self._send_json(200, data)
             elif parsed.path == "/api/locks":
                 pdf_path = resolve_pdf(file_param)
@@ -7176,6 +7378,10 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(content, str):
                     self._send_json(400, {"error": "'content' must be a string"})
                     return
+                tex_rel_arg = payload.get("tex_rel")
+                if tex_rel_arg is not None and not isinstance(tex_rel_arg, str):
+                    self._send_json(400, {"error": "'tex_rel' must be a string or null"})
+                    return
                 pdf_path = resolve_pdf(file_param)
                 out = save_tex_for(
                     pdf_path,
@@ -7184,6 +7390,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     default_file=DEFAULT_FILE or None,
                     expected_mtime=payload.get("expected_mtime"),
                     force=bool(payload.get("force")),
+                    tex_rel=tex_rel_arg,
                 )
                 self._send_json(409 if out.get("conflict") else 200, out)
                 return
@@ -7191,6 +7398,10 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             if parsed.path == "/api/compile":
                 pdf_path = resolve_pdf(file_param)
                 content = payload.get("content")
+                tex_rel_arg = payload.get("tex_rel")
+                if tex_rel_arg is not None and not isinstance(tex_rel_arg, str):
+                    self._send_json(400, {"error": "'tex_rel' must be a string or null"})
+                    return
                 save_res = None
                 if content is not None:
                     if not isinstance(content, str):
@@ -7203,6 +7414,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                         default_file=DEFAULT_FILE or None,
                         expected_mtime=payload.get("expected_mtime"),
                         force=bool(payload.get("force")),
+                        tex_rel=tex_rel_arg,
                     )
                     if not save_res.get("ok"):
                         self._send_json(409 if save_res.get("conflict") else 400, save_res)
@@ -7222,6 +7434,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     comp["tex_mtime"] = save_res.get("mtime")
                     comp["tex_mtime_str"] = save_res.get("mtime_str")
                     comp["spans"] = save_res.get("spans", {})
+                    comp["item_files"] = save_res.get("item_files", {})
+                    comp["tex_files"] = save_res.get("tex_files", [])
                 self._send_json(200, comp)
                 return
 

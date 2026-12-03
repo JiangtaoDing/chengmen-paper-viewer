@@ -37,7 +37,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.4.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -419,10 +419,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "app_get_tex",
         "title": "Get LaTeX Source (App)",
-        "description": "Read the linked LaTeX (.tex) source content, mtime, and paragraph line-span map for the right-pane editor.",
+        "description": "Read the linked LaTeX (.tex) source content (root or \\input subfile), mtime, and paragraph line-span map for the right-pane editor.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "tex_rel": {"type": "string"},
                 "pdf_path": {"type": "string"},
                 "file": {"type": "string"},
                 "zh_path": {"type": "string"},
@@ -434,11 +435,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "app_save_tex",
         "title": "Save LaTeX Source (App)",
-        "description": "Atomically save human-edited LaTeX (.tex) content with mtime conflict detection and automatic lock re-anchoring.",
+        "description": "Atomically save human-edited LaTeX (.tex) content (root or \\input subfile) with mtime conflict detection and automatic lock re-anchoring.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "content": {"type": "string"},
+                "tex_rel": {"type": "string"},
                 "expected_mtime": {"type": ["number", "null"]},
                 "force": {"type": "boolean"},
                 "pdf_path": {"type": "string"},
@@ -453,11 +455,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "app_compile_tex",
         "title": "Save and Compile LaTeX Source (App)",
-        "description": "Optionally save LaTeX (.tex) content and run pdflatex/xelatex to refresh the PDF, returning structured line diagnostics.",
+        "description": "Optionally save LaTeX (.tex) content (root or \\input subfile) and run pdflatex/xelatex on the root manuscript to refresh the PDF.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "content": {"type": ["string", "null"]},
+                "tex_rel": {"type": "string"},
                 "expected_mtime": {"type": ["number", "null"]},
                 "force": {"type": "boolean"},
                 "engine": {"type": "string"},
@@ -827,6 +830,7 @@ class ChengmenMcpServer:
                 "section": entry.get("section", ""),
                 "title": entry.get("title", ""),
                 "kind": entry.get("kind", "prose"),
+                "tex_rel": entry.get("tex_rel", ldata.get("tex", "")),
                 "tex_start_line": entry.get("tex_start_line"),
                 "tex_end_line": entry.get("tex_end_line"),
                 "locked_at": entry.get("locked_at", ""),
@@ -877,13 +881,24 @@ class ChengmenMcpServer:
 
         tex_matched_count = 0
         tex_missing: list[str] = []
+        tex_files_list: list[str] = []
         warnings: list[str] = list(zh_data.get("warnings") or [])
-        if tex_exists and items:
-            tex_text = tp.read_text(encoding="utf-8-sig", errors="replace")
-            spans = paper_lock.locate_tex_spans(tex_text, items)
-            tex_matched_count = sum(1 for cid in item_ids if cid in spans)
-            tex_missing = [cid for cid in item_ids if cid not in spans]
-        elif not tex_exists:
+        if tex_exists:
+            proj_files = (
+                paper_lock.discover_tex_project_files(tp)
+                if hasattr(paper_lock, "discover_tex_project_files")
+                else [{"rel": tp.name, "path": tp, "is_root": True}]
+            )
+            tex_files_list = [str(pf["rel"]) for pf in proj_files]
+            if items:
+                if hasattr(paper_lock, "locate_project_tex_spans"):
+                    spans = paper_lock.locate_project_tex_spans(tp, items)
+                else:
+                    tex_text = tp.read_text(encoding="utf-8-sig", errors="replace")
+                    spans = paper_lock.locate_tex_spans(tex_text, items)
+                tex_matched_count = sum(1 for cid in item_ids if cid in spans)
+                tex_missing = [cid for cid in item_ids if cid not in spans]
+        else:
             warnings.append(f"LaTeX source not found at {tp}")
 
         ldata = paper_lock.get_locks_for_pdf(pdf_path)
@@ -894,6 +909,8 @@ class ChengmenMcpServer:
             "available": bool(zh_data.get("available")),
             "tex_path": str(tp.resolve()),
             "tex_exists": tex_exists,
+            "tex_files": tex_files_list,
+            "subfile_count": len(tex_files_list),
             "total_items": len(item_ids),
             "pdf_matched_count": len(item_ids) - len(pdf_missing),
             "pdf_missing_ids": pdf_missing,
@@ -907,10 +924,11 @@ class ChengmenMcpServer:
         if not structured["available"]:
             msg = f"Companion JSON unavailable for {pdf_path.name}: {zh_data.get('error') or zh_data.get('note') or 'not found'}"
         else:
+            sub_note = f", {len(tex_files_list)} .tex files" if len(tex_files_list) > 1 else ""
             msg = (
                 f"Synced {pdf_path.name}: {structured['pdf_matched_count']}/{structured['total_items']} PDF anchors matched, "
                 f"{structured['tex_matched_count']}/{structured['total_items']} LaTeX spans matched "
-                f"(tex={'found' if tex_exists else 'missing'}, locks={structured['locked_count']})."
+                f"(tex={'found' if tex_exists else 'missing'}{sub_note}, locks={structured['locked_count']})."
             )
         return self._tool_ok(msg, structured)
 
@@ -946,8 +964,9 @@ class ChengmenMcpServer:
         pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
         zh_default = pdf_path.name if explicit_zh is not None else None
-        tex = paper_viewer.get_tex_for(pdf_path, explicit_zh=explicit_zh, default_file=zh_default)
-        summary = f"LaTeX source for {pdf_path.name} (available={bool(tex.get('available'))}, lines={tex.get('line_count', 0)})"
+        tex_rel = str(args.get("tex_rel") or "").strip() or None
+        tex = paper_viewer.get_tex_for(pdf_path, explicit_zh=explicit_zh, default_file=zh_default, tex_rel=tex_rel)
+        summary = f"LaTeX source {tex.get('tex_rel', pdf_path.stem + '.tex')} (available={bool(tex.get('available'))}, lines={tex.get('line_count', 0)})"
         res = self._tool_ok(summary, tex)
         if _json_wire_bytes(res) > MAX_ZH_INLINE_RESULT_BYTES:
             raw_bytes = json.dumps(tex, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -968,6 +987,7 @@ class ChengmenMcpServer:
         pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
         zh_default = pdf_path.name if explicit_zh is not None else None
+        tex_rel = str(args.get("tex_rel") or "").strip() or None
         out = paper_viewer.save_tex_for(
             pdf_path,
             content,
@@ -975,8 +995,9 @@ class ChengmenMcpServer:
             default_file=zh_default,
             expected_mtime=args.get("expected_mtime"),
             force=bool(args.get("force")),
+            tex_rel=tex_rel,
         )
-        msg = f"Saved {out.get('tex', pdf_path.stem + '.tex')}" if out.get("ok") else f"Save conflict/failure: {out.get('error', '')}"
+        msg = f"Saved {out.get('tex_rel') or out.get('tex', pdf_path.stem + '.tex')}" if out.get("ok") else f"Save conflict/failure: {out.get('error', '')}"
         return self._tool_ok(msg, out)
 
     def _tool_app_compile_tex(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -984,6 +1005,7 @@ class ChengmenMcpServer:
         assert pdf_path is not None
         zh_default = pdf_path.name if explicit_zh is not None else None
         content = args.get("content")
+        tex_rel = str(args.get("tex_rel") or "").strip() or None
         save_res: dict[str, Any] | None = None
         if content is not None:
             if not isinstance(content, str):
@@ -995,6 +1017,7 @@ class ChengmenMcpServer:
                 default_file=zh_default,
                 expected_mtime=args.get("expected_mtime"),
                 force=bool(args.get("force")),
+                tex_rel=tex_rel,
             )
             if not save_res.get("ok"):
                 return self._tool_ok(f"Save conflict before compile: {save_res.get('error', '')}", save_res)
@@ -1010,6 +1033,8 @@ class ChengmenMcpServer:
             comp["tex_mtime"] = save_res.get("mtime")
             comp["tex_mtime_str"] = save_res.get("mtime_str")
             comp["spans"] = save_res.get("spans", {})
+            comp["item_files"] = save_res.get("item_files", {})
+            comp["tex_files"] = save_res.get("tex_files", [])
         status_txt = "OK" if comp.get("ok") else f"FAILED ({comp.get('error', '')})"
         return self._tool_ok(f"Compile {pdf_path.name}: {status_txt}", comp)
 

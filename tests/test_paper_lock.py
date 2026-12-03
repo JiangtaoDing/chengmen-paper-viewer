@@ -774,6 +774,132 @@ class TestCliAndPowerShellLauncher(unittest.TestCase):
             self.assertNotEqual(r_zh.returncode, 0)
             self.assertIn("Companion JSON file not found", r_zh.stderr)
 
+    def test_modular_input_subfiles_lock_guard_and_anti_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            app_dir = pdir / "appendix"
+            app_dir.mkdir(parents=True)
+
+            main_tex = pdir / "main.tex"
+            intro_tex = pdir / "1-INTRO.tex"
+            app_tex = app_dir / "A-PROOF.tex"
+            pdf = pdir / "main.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+
+            main_tex.write_text(
+                "\\documentclass{article}\n"
+                "\\title{Modular Manuscript}\n"
+                "\\begin{document}\n"
+                "\\maketitle\n"
+                "\\input{1-INTRO}\n"
+                "\\appendix\n"
+                "\\input{appendix/A-PROOF}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            intro_tex.write_text(
+                "% !TeX root = main.tex\n"
+                "\\section{Introduction}\n"
+                "Locked modular intro paragraph with specific claims.\n\n"
+                "Unlocked second intro paragraph freely editable.\n",
+                encoding="utf-8",
+            )
+            app_tex.write_text(
+                "% !TeX root = ../main.tex\n"
+                "\\section{Proof Details}\n"
+                "Locked appendix proof derivation block.\n",
+                encoding="utf-8",
+            )
+            items = [
+                {"id": "Title", "section": "标题", "title": "Title", "kind": "prose", "anchor": "Modular Manuscript"},
+                {"id": "1-P1", "section": "§1", "title": "Intro P1", "kind": "prose", "anchor": "1 Introduction Locked modular intro"},
+                {"id": "1-P2", "section": "§1", "title": "Intro P2", "kind": "prose", "anchor": "Unlocked second intro paragraph"},
+                {"id": "AppA-P1", "section": "附录 A", "title": "Proof", "kind": "prose", "anchor": "A Proof Details Locked appendix proof"},
+            ]
+
+            files = paper_lock.discover_tex_project_files(main_tex)
+            self.assertEqual([f["rel"] for f in files], ["main.tex", "1-INTRO.tex", "appendix/A-PROOF.tex"])
+
+            spans = paper_lock.locate_project_tex_spans(main_tex, items)
+            self.assertEqual(spans["Title"]["tex_rel"], "main.tex")
+            self.assertEqual(spans["1-P1"]["tex_rel"], "1-INTRO.tex")
+            self.assertEqual(spans["1-P2"]["tex_rel"], "1-INTRO.tex")
+            self.assertEqual(spans["AppA-P1"]["tex_rel"], "appendix/A-PROOF.tex")
+
+            res = paper_lock.update_locks_for_pdf(pdf, action="lock", ids=["1-P1", "AppA-P1"], items=items)
+            self.assertEqual(res["unmatched"], [])
+            self.assertEqual(res["locks"]["1-P1"]["tex_rel"], "1-INTRO.tex")
+            self.assertEqual(res["locks"]["AppA-P1"]["tex_rel"], "appendix/A-PROOF.tex")
+
+            # 1. Editing locked paragraph in 1-INTRO.tex -> DENIED
+            _, out1, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": str(intro_tex),
+                        "Target": "Locked modular intro paragraph with specific claims.",
+                        "Replacement": "TAMPERED",
+                    },
+                },
+                "cwd": str(root),
+            })
+            self.assertEqual(out1["decision"], "deny")
+
+            # 2. Editing unlocked paragraph in 1-INTRO.tex -> ALLOWED
+            _, out2, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": str(intro_tex),
+                        "Target": "Unlocked second intro paragraph freely editable.",
+                        "Replacement": "Updated unlocked paragraph.",
+                    },
+                },
+                "cwd": str(root),
+            })
+            self.assertEqual(out2["decision"], "allow")
+
+            # 3. Editing locked paragraph in nested appendix/A-PROOF.tex -> DENIED
+            _, out3, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": str(app_tex),
+                        "Target": "Locked appendix proof derivation block.",
+                        "Replacement": "TAMPERED PROOF",
+                    },
+                },
+                "cwd": str(root),
+            })
+            self.assertEqual(out3["decision"], "deny")
+
+            # 4. Commenting out \input{1-INTRO} in main.tex to bypass subfile lock -> DENIED
+            _, out4, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": str(main_tex),
+                        "Target": "\\input{1-INTRO}",
+                        "Replacement": "% \\input{1-INTRO}",
+                    },
+                },
+                "cwd": str(root),
+            })
+            self.assertEqual(out4["decision"], "deny")
+
+            # 5. Destructive shell command targeting locked subfile -> DENIED
+            _, out5, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -f paper/1-INTRO.tex"}},
+                "cwd": str(root),
+            })
+            self.assertEqual(out5["decision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

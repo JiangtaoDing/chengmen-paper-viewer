@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.4.0")
+        self.assertEqual(pj["version"], "0.4.1")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -673,6 +673,100 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             sc_comp = r_comp["result"]["structuredContent"]
             self.assertTrue(sc_comp["ok"])
             self.assertTrue(sc_comp["saved"])
+
+    def test_modular_input_subfiles_sync_get_save_and_path_confinement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf, main_tex, zh = _make_sample_paper(root)
+            pdir = main_tex.parent
+            (pdir / "appendix").mkdir(parents=True, exist_ok=True)
+            intro_tex = pdir / "1-INTRO.tex"
+            app_tex = pdir / "appendix" / "A-EXTRA.tex"
+
+            main_tex.write_text(
+                "\\documentclass{article}\n"
+                "\\title{Sample Research Paper Title}\n"
+                "\\begin{document}\n"
+                "\\maketitle\n"
+                "\\input{1-INTRO}\n"
+                "\\input{appendix/2-EXP}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            intro_tex.write_text(
+                "% !TeX root = demo.tex\n"
+                "\\section{Introduction}\n"
+                "Large language models accelerate scientific research.\n\n"
+                "Second paragraph describes our method in detail.\n",
+                encoding="utf-8",
+            )
+            exp_tex = pdir / "appendix" / "2-EXP.tex"
+            exp_tex.write_text(
+                "% !TeX root = ../demo.tex\n"
+                "\\section{Experiments}\n"
+                "Empirical results confirm strong accuracy gains.\n",
+                encoding="utf-8",
+            )
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
+            })
+
+            # 1. sync_paper_companion discovers all 3 .tex files and matches spans across subfiles
+            r_sync = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "sync_paper_companion", "arguments": {}},
+            })
+            sc_sync = r_sync["result"]["structuredContent"]
+            self.assertEqual(sc_sync["subfile_count"], 3)
+            self.assertEqual(sc_sync["tex_files"], ["demo.tex", "1-INTRO.tex", "appendix/2-EXP.tex"])
+            self.assertEqual(sc_sync["tex_missing_ids"], [])
+
+            # 2. Lock 1-P1 (in 1-INTRO.tex), then load 1-INTRO.tex via app_get_tex
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "app_update_locks", "arguments": {"action": "lock", "ids": ["1-P1"]}},
+            })
+            r_sub = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "app_get_tex", "arguments": {"tex_rel": "1-INTRO.tex"}},
+            })
+            sc_sub = r_sub["result"]["structuredContent"]
+            self.assertEqual(sc_sub["tex_rel"], "1-INTRO.tex")
+            self.assertIn("1-P1", sc_sub["spans"])
+            self.assertEqual(sc_sub["item_files"]["1-P1"]["rel"], "1-INTRO.tex")
+            orig_lock_start = sc_sub["spans"]["1-P1"][0]
+
+            # 3. Human author inserts two comment lines at top of 1-INTRO.tex -> app_save_tex re-anchors lock line numbers
+            edited_intro = "% Line A\n% Line B\n" + sc_sub["content"]
+            r_save = srv.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "app_save_tex",
+                    "arguments": {
+                        "tex_rel": "1-INTRO.tex",
+                        "content": edited_intro,
+                        "expected_mtime": sc_sub["mtime"],
+                    },
+                },
+            })
+            self.assertTrue(r_save["result"]["structuredContent"]["ok"])
+            r_locks = srv.handle_message({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "list_paper_locks", "arguments": {}},
+            })
+            lock_info = r_locks["result"]["structuredContent"]["locks"][0]
+            self.assertEqual(lock_info["tex_rel"], "1-INTRO.tex")
+            self.assertEqual(lock_info["tex_start_line"], orig_lock_start + 2)
+
+            # 4. Path traversal outside paper directory is rejected
+            r_trav = srv.handle_message({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "app_get_tex", "arguments": {"tex_rel": "../outside.tex"}},
+            })
+            self.assertTrue(r_trav["result"]["isError"])
 
 
 if __name__ == "__main__":

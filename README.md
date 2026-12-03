@@ -10,11 +10,12 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Key Features / 核心特性
 
-1. **Right-Pane In-Place LaTeX (`.tex`) Source Editor & 1-Click Recompile (New in v0.4)**
+1. **Right-Pane In-Place LaTeX (`.tex`) Source Editor, Multi-File `\input` Support & 1-Click Recompile (New in v0.4.1)**
    - **Seamless Dual-Tab Right Pane (`中文对照` ↔ `LaTeX 源码`)**: Toggle the right-hand pane directly to the linked `.tex` manuscript via header tabs, the top toolbar, per-card **`📝 改英文`** buttons, or by drag-selecting any English phrase on the PDF and clicking **`📝 源码改写`** (which jumps directly to and highlights that exact English phrase inside `.tex`!).
+   - **Modular Multi-File `\input{...}` / `\include{...}` Manuscripts**: Automatically discovers all active sub-files (`1-INTRODUCTION.tex`, `appendix/A-PROOF.tex`, etc.), exposes a sub-file selector dropdown (`#texFileSelect`), and **switches to the owning sub-file automatically** whenever you click a paragraph/figure/table on the PDF or **`📝 改英文`**!
    - **Bidirectional PDF ↔ `.tex` Line Sync**: Clicking any paragraph, figure, or table on the left PDF jumps the editor to its exact `.tex` line span (`L_start–L_end`, with pixel-aligned wrapped line numbers and color-coded active/locked gutter bars); clicking **`↖ 定位 PDF`** jumps the left PDF back to the active `.tex` cursor span. Includes built-in keyword search (`Ctrl+F`) and `:line` jump (e.g., `:150`).
-   - **Conflict-Safe Save (`Ctrl+S`) & Automatic Lock Re-Anchoring**: Atomically saves UTF-8 `.tex` edits while preserving original `CRLF`/`LF` line endings and checking `mtime` conflicts. Human edits inside the viewer are never blocked by AI agent locks and **automatically re-anchor locked line numbers & SHA-256 hashes** in `<stem>.locks.json`.
-   - **1-Click Save & Compile (`Ctrl+Enter` / `⚡ 保存并编译`)**: Runs `pdflatex` / `xelatex` in the background (auto-detecting template `.sty`/`.bst` subdirectories), refreshes the left vector PDF live upon completion, and surfaces clickable compiler error line diagnostics (`❌ L123: ...`) on syntax errors.
+   - **Conflict-Safe Save (`Ctrl+S`) & Automatic Lock Re-Anchoring**: Atomically saves UTF-8 `.tex` edits while preserving original `CRLF`/`LF` line endings and checking `mtime` conflicts. Human edits inside the viewer are never blocked by AI agent locks and **automatically re-anchor locked line numbers & SHA-256 hashes** across sub-files in `<stem>.locks.json`.
+   - **1-Click Save & Compile (`Ctrl+Enter` / `⚡ 保存并编译`)**: Saves the active sub-file and runs `pdflatex` / `xelatex` on the root manuscript in the background (auto-detecting template `.sty`/`.bst` subdirectories), refreshes the left vector PDF live upon completion, and surfaces clickable compiler error line diagnostics (`❌ L123: ...`) on syntax errors.
 2. **Native Antigravity UI Sidecar + MCP App Plugin (SEP-1865)**
    - Ships with **both** a native **Antigravity UI Sidecar** (`sidecars/paper_viewer/`, appearing directly in the **UI Plugins (`插件`)** menu and openable via `[Chengmen 论文双语阅读器](sidecar://chengmen-paper-viewer/paper_viewer/)` chat pills) **and** a **SEP-1865 MCP App** (`open_paper` in the side pane `+` menu or left sidebar) — zero manual port management required.
    - Prebuilt `@modelcontextprotocol/ext-apps` bridge (`mcp_app/dist/mcp_bridge.js`) + 3-tier lossless chunked-gzipped SVG transport under strict 1 MiB MCP caps, requiring only Python 3.9+ + `pymupdf`.
@@ -77,7 +78,7 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
 
 | Path | Description |
 |---|---|
-| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.4.0) |
+| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.4.1) |
 | `mcp_config.json` | MCP server registration (`chengmen_viewer` over stdio) |
 | `hooks.json` | Bundled Antigravity `PreToolUse` paragraph-lock hook |
 | `sidecars/paper_viewer/` | Native Antigravity UI Sidecar (`sidecar.json`, `server.mjs`, `sidecar_bridge.js`) |

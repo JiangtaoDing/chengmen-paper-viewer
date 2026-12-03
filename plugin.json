@@ -1,7 +1,7 @@
 {
   "name": "chengmen-paper-viewer",
   "displayName": "Chengmen Paper Viewer",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Live bilingual vector-SVG LaTeX paper viewer, in-place .tex source editor, and paragraph-lock guard for Antigravity — inspect English PDFs alongside synchronized Chinese companions and edit/compile LaTeX directly in the side pane.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

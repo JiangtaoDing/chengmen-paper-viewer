@@ -224,6 +224,14 @@ def save_locks(
     }
     if data.get("tex_path"):
         payload["tex_path"] = str(data["tex_path"])
+    locks_obj = payload["locks"]
+    subfiles = sorted({
+        str(v.get("tex_rel"))
+        for v in locks_obj.values()
+        if isinstance(v, dict) and v.get("tex_rel")
+    })
+    if subfiles:
+        payload["subfiles"] = subfiles
 
     encoded = json.dumps(payload, ensure_ascii=False, indent=2)
 
@@ -884,6 +892,288 @@ def locate_tex_spans(tex_text: str, items: list[dict]) -> dict[str, dict]:
     return spans
 
 
+_INPUT_DIRECTIVE_RE = re.compile(r"\\(input|include|subfile)\s*\{([^}]+)\}")
+
+
+def _resolve_input_target(raw_ref: str, cur_dir: Path, root_dir: Path) -> Path | None:
+    ref = raw_ref.strip().strip("\"'")
+    if not ref:
+        return None
+    ref_p = Path(ref)
+    if ref_p.is_absolute():
+        return None
+    root_resolved = root_dir.resolve()
+    candidates: list[Path] = []
+    for base in (cur_dir.resolve(), root_resolved):
+        p = base / ref_p
+        candidates.append(p)
+        if not p.suffix:
+            candidates.append(p.with_suffix(".tex"))
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                continue
+        except (OSError, ValueError):
+            continue
+        if resolved.suffix.lower() != ".tex" or _is_locks_filename(resolved.name):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def discover_tex_project_files(root_tex: Path | str) -> list[dict]:
+    """Discover `root_tex` and all active `\\input{...}` / `\\include{...}` `.tex` sub-files in document order."""
+    root_p = Path(root_tex).resolve()
+    root_dir = root_p.parent
+    out: list[dict] = [{"rel": root_p.name, "path": root_p, "is_root": True}]
+    if not root_p.is_file():
+        return out
+
+    seen: set[Path] = {root_p}
+
+    def _walk(fp: Path, depth: int) -> None:
+        if depth > 5 or not fp.is_file():
+            return
+        try:
+            raw = fp.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return
+        active = _strip_inactive_latex(raw)
+        for m in _INPUT_DIRECTIVE_RE.finditer(active):
+            child = _resolve_input_target(m.group(2), fp.parent, root_dir)
+            if child is None or child in seen:
+                continue
+            seen.add(child)
+            rel = child.relative_to(root_dir).as_posix()
+            out.append({"rel": rel, "path": child, "is_root": False})
+            _walk(child, depth + 1)
+
+    _walk(root_p, 0)
+    return out
+
+
+def resolve_project_subfile(root_tex: Path | str, tex_rel: str | None = None) -> tuple[Path, str]:
+    """Safely resolve a relative `.tex` path inside `root_tex.parent`."""
+    root_p = Path(root_tex).resolve()
+    root_dir = root_p.parent
+    rel_raw = (tex_rel or "").strip().replace("\\", "/")
+    if not rel_raw or rel_raw == root_p.name:
+        return root_p, root_p.name
+    if rel_raw.startswith("/") or ":" in rel_raw:
+        raise ValueError(f"Invalid relative TeX path: {tex_rel!r}")
+    cand = (root_dir / rel_raw).resolve()
+    try:
+        norm_rel = cand.relative_to(root_dir).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"TeX subfile escapes project directory: {tex_rel!r}") from exc
+    if cand.suffix.lower() != ".tex" or _is_locks_filename(cand.name):
+        raise ValueError(f"Refusing non-TeX target: {tex_rel!r}")
+    return cand, norm_rel
+
+
+def _expand_tex_with_origins(root_tex: Path) -> tuple[str, list[tuple[str, Path, int]]]:
+    """Expand active `\\input`/`\\include` directives into a unified string + 0-based line origin table."""
+    root_p = Path(root_tex).resolve()
+    root_dir = root_p.parent
+    out_lines: list[str] = []
+    origins: list[tuple[str, Path, int]] = []
+
+    def _emit_file(fp: Path, rel: str, stack: frozenset[Path]) -> None:
+        if len(stack) > 6 or not fp.is_file():
+            return
+        try:
+            raw = _normalize_newlines(fp.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            return
+        file_lines = raw.split("\n")
+        in_comment_env = False
+        if_skip_depth = 0
+        if_tok_re = re.compile(r"\\(?:iffalse|if[a-zA-Z]+|fi)(?![a-zA-Z])")
+
+        for idx0, raw_ln in enumerate(file_lines):
+            ln_no = idx0 + 1
+            origin = (rel, fp, ln_no)
+            clean_ln = _strip_tex_comment_line(raw_ln)
+
+            if in_comment_env:
+                out_lines.append(raw_ln)
+                origins.append(origin)
+                if r"\end{comment}" in clean_ln:
+                    in_comment_env = False
+                continue
+
+            if r"\begin{comment}" in clean_ln and r"\end{comment}" not in clean_ln:
+                in_comment_env = True
+                out_lines.append(raw_ln)
+                origins.append(origin)
+                continue
+
+            # Track \iffalse ... \fi state across lines
+            was_skipping = if_skip_depth > 0
+            for tm in if_tok_re.finditer(clean_ln):
+                tok = tm.group(0)
+                if if_skip_depth == 0:
+                    if tok == r"\iffalse":
+                        if_skip_depth = 1
+                else:
+                    if tok == r"\fi":
+                        if_skip_depth -= 1
+                    elif tok.startswith(r"\if"):
+                        if_skip_depth += 1
+
+            if was_skipping or if_skip_depth > 0:
+                out_lines.append(raw_ln)
+                origins.append(origin)
+                continue
+
+            m_end_doc = re.search(r"\\end\{document\}", clean_ln)
+            active_part = clean_ln[:m_end_doc.start()] if m_end_doc else clean_ln
+
+            if _INPUT_DIRECTIVE_RE.search(active_part):
+                pos = 0
+                expanded_any = False
+                for im in _INPUT_DIRECTIVE_RE.finditer(active_part):
+                    before = active_part[pos:im.start()].strip()
+                    if before:
+                        out_lines.append(before)
+                        origins.append(origin)
+                    cmd_kind = im.group(1)
+                    child = _resolve_input_target(im.group(2), fp.parent, root_dir)
+                    if child is not None and child not in stack:
+                        expanded_any = True
+                        if cmd_kind == "include":
+                            out_lines.append(r"\clearpage")
+                            origins.append(origin)
+                        child_rel = child.relative_to(root_dir).as_posix()
+                        _emit_file(child, child_rel, stack | {child})
+                        if cmd_kind == "include":
+                            out_lines.append(r"\clearpage")
+                            origins.append(origin)
+                    pos = im.end()
+                after = active_part[pos:].strip()
+                if after:
+                    out_lines.append(after)
+                    origins.append(origin)
+                if m_end_doc:
+                    out_lines.append(clean_ln[m_end_doc.start():])
+                    origins.append(origin)
+                    break
+                if not expanded_any and not before and not after:
+                    out_lines.append(raw_ln)
+                    origins.append(origin)
+                continue
+
+            out_lines.append(raw_ln)
+            origins.append(origin)
+            if m_end_doc:
+                break
+
+    _emit_file(root_p, root_p.name, frozenset({root_p}))
+    return "\n".join(out_lines), origins
+
+
+def locate_project_tex_spans(root_tex: Path | str, items: list[dict]) -> dict[str, dict]:
+    """Locate every companion item across `root_tex` and any `\\input{...}` sub-files."""
+    root_p = Path(root_tex).resolve()
+    if not root_p.is_file() or not items:
+        return {}
+
+    proj_files = discover_tex_project_files(root_p)
+    if len(proj_files) <= 1:
+        tex_text = _normalize_newlines(root_p.read_text(encoding="utf-8-sig", errors="replace"))
+        single = locate_tex_spans(tex_text, items)
+        for sp in single.values():
+            sp["tex_rel"] = root_p.name
+            sp["tex_path"] = str(root_p)
+        return single
+
+    combined_text, origins = _expand_tex_with_origins(root_p)
+    virtual_spans = locate_tex_spans(combined_text, items)
+    if not virtual_spans:
+        return {}
+
+    file_lines_map: dict[str, list[str]] = {}
+    for pf in proj_files:
+        try:
+            raw_f = _normalize_newlines(pf["path"].read_text(encoding="utf-8-sig", errors="replace"))
+            file_lines_map[pf["rel"]] = raw_f.splitlines(keepends=True)
+        except OSError:
+            file_lines_map[pf["rel"]] = []
+
+    combined_lines = combined_text.split("\n")
+    out: dict[str, dict] = {}
+    for cid, vsp in virtual_spans.items():
+        v_ranges = vsp.get("tex_chunk_lines") or [[vsp["start_line"], vsp["end_line"]]]
+        # Count non-whitespace characters per owning sub-file to pick the primary sub-file
+        char_weights: dict[str, int] = {}
+        first_owner: tuple[str, Path] | None = None
+        for vr in v_ranges:
+            v_s, v_e = int(vr[0]), int(vr[1])
+            for v_ln in range(max(1, v_s), min(len(origins), v_e) + 1):
+                rel, fp, _loc_ln = origins[v_ln - 1]
+                txt_ln = _strip_tex_comment_line(combined_lines[v_ln - 1]).strip()
+                w = len(txt_ln)
+                if w > 0 and first_owner is None:
+                    first_owner = (rel, fp)
+                char_weights[rel] = char_weights.get(rel, 0) + max(1, w)
+
+        if not char_weights:
+            continue
+        best_rel = max(char_weights.items(), key=lambda kv: kv[1])[0]
+        best_path = next((pf["path"] for pf in proj_files if pf["rel"] == best_rel), root_p)
+
+        local_chunk_lines: list[list[int]] = []
+        for vr in v_ranges:
+            v_s, v_e = int(vr[0]), int(vr[1])
+            loc_nums = [
+                origins[v_ln - 1][2]
+                for v_ln in range(max(1, v_s), min(len(origins), v_e) + 1)
+                if origins[v_ln - 1][0] == best_rel
+            ]
+            if not loc_nums:
+                continue
+            # Group contiguous local line runs
+            run_s = loc_nums[0]
+            run_e = loc_nums[0]
+            for ln_n in loc_nums[1:]:
+                if ln_n <= run_e + 1:
+                    run_e = max(run_e, ln_n)
+                else:
+                    local_chunk_lines.append([run_s, run_e])
+                    run_s = run_e = ln_n
+            local_chunk_lines.append([run_s, run_e])
+
+        flines = file_lines_map.get(best_rel) or []
+        local_chunks: list[str] = []
+        cleaned_chunk_lines: list[list[int]] = []
+        for ls, le in local_chunk_lines:
+            if not flines:
+                continue
+            s_idx = max(0, ls - 1)
+            e_idx = min(len(flines), le)
+            snip_c = "".join(flines[s_idx:e_idx]).strip("\r\n")
+            if snip_c.strip():
+                local_chunks.append(snip_c)
+                cleaned_chunk_lines.append([s_idx + 1, e_idx])
+
+        if not local_chunks or not cleaned_chunk_lines:
+            continue
+
+        out[cid] = {
+            "tex_rel": best_rel,
+            "tex_path": str(best_path),
+            "start_line": cleaned_chunk_lines[0][0],
+            "end_line": cleaned_chunk_lines[-1][1],
+            "tex_snippet": local_chunks[0] if len(local_chunks) == 1 else "\n".join(local_chunks),
+            "tex_chunks": local_chunks,
+            "tex_chunk_lines": cleaned_chunk_lines,
+        }
+
+    return out
+
+
 def section_group_key(item: dict) -> str:
     """Group items into generic section buckets for 1-click whole-section locking."""
     cid = str(item.get("id") or "").strip()
@@ -1049,8 +1339,7 @@ def update_locks_for_pdf(
         spans: dict[str, dict] = {}
         tex_exists = tp.exists()
         if need_spans and tex_exists and items_list:
-            tex_text = _normalize_newlines(tp.read_text(encoding="utf-8-sig", errors="replace"))
-            spans = locate_tex_spans(tex_text, items_list)
+            spans = locate_project_tex_spans(tp, items_list)
 
         for cid in ids_list:
             is_locked = cid in locks
@@ -1088,6 +1377,7 @@ def update_locks_for_pdf(
                 "title": str(it.get("title") or ""),
                 "kind": str(it.get("kind") or "prose"),
                 "anchor": str(it.get("anchor") or ""),
+                "tex_rel": str(sp.get("tex_rel") or tp.name),
                 "tex_start_line": sp["start_line"],
                 "tex_end_line": sp["end_line"],
                 "tex_chunk_lines": chunk_lines,
@@ -1313,8 +1603,36 @@ def _discover_workspace_locks(data: dict, extra_dirs: Iterable[Path] = ()) -> li
     return found
 
 
+def _lock_root_tex_for(lp: Path, raw: dict) -> Path:
+    rec_tp = raw.get("tex_path")
+    if rec_tp:
+        try:
+            return Path(str(rec_tp)).resolve()
+        except OSError:
+            pass
+    return tex_path_for(lp, tex_hint=raw.get("tex")).resolve()
+
+
+def _active_input_rels(tex_text: str, root_tp: Path) -> set[str]:
+    """Return normalized relative paths of active `\\input`/`\\include` targets in `tex_text`."""
+    root_dir = root_tp.parent.resolve()
+    active = _strip_inactive_latex(tex_text)
+    rels: set[str] = set()
+    for m in _INPUT_DIRECTIVE_RE.finditer(active):
+        child = _resolve_input_target(m.group(2), root_dir, root_dir)
+        if child is not None:
+            rels.add(child.relative_to(root_dir).as_posix())
+        else:
+            raw_ref = m.group(2).strip().strip("\"'").replace("\\", "/")
+            if raw_ref and not raw_ref.endswith(".tex"):
+                raw_ref += ".tex"
+            if raw_ref:
+                rels.add(raw_ref)
+    return rels
+
+
 def _find_lock_files_for_tex(tex_path: Path, data: dict) -> list[Path]:
-    """Find all `.locks.json` files governing `tex_path` (direct, `.paper_viewer/`, or workspace `tex_path`)."""
+    """Find all `.locks.json` files governing `tex_path` (direct, `.paper_viewer/`, root `tex_path`, or `\\input` subfile)."""
     tp = tex_path.resolve()
     direct: list[Path] = []
     for cand in (
@@ -1325,8 +1643,11 @@ def _find_lock_files_for_tex(tex_path: Path, data: dict) -> list[Path]:
             direct.append(cand.resolve())
 
     seen = set(direct)
-    # Also match workspace lock files that explicitly point to this .tex (e.g. build/main.locks.json -> src/main.tex)
-    for lp in _discover_workspace_locks(data, extra_dirs=(tp.parent,)):
+    extra_scan = [tp.parent]
+    if tp.parent.parent != tp.parent:
+        extra_scan.append(tp.parent.parent)
+
+    for lp in _discover_workspace_locks(data, extra_dirs=extra_scan):
         if lp in seen:
             continue
         try:
@@ -1335,16 +1656,21 @@ def _find_lock_files_for_tex(tex_path: Path, data: dict) -> list[Path]:
             continue
         if not isinstance(raw, dict):
             continue
-        rec_tp = raw.get("tex_path")
-        if rec_tp:
-            try:
-                if Path(str(rec_tp)).resolve() == tp:
-                    direct.append(lp)
-                    seen.add(lp)
-                    continue
-            except OSError:
-                pass
-        if tex_path_for(lp, tex_hint=raw.get("tex")) == tp:
+        root_tp = _lock_root_tex_for(lp, raw)
+        if root_tp == tp:
+            direct.append(lp)
+            seen.add(lp)
+            continue
+        try:
+            rel_posix = tp.relative_to(root_tp.parent).as_posix()
+        except ValueError:
+            continue
+        raw_locks = raw.get("locks") if isinstance(raw.get("locks"), dict) else {}
+        subfiles = set(raw.get("subfiles") or [])
+        if rel_posix in subfiles or any(
+            isinstance(v, dict) and str(v.get("tex_rel") or "").replace("\\", "/") == rel_posix
+            for v in raw_locks.values()
+        ):
             direct.append(lp)
             seen.add(lp)
     return direct
@@ -1590,8 +1916,9 @@ def _inspect_tex_edit_or_write(
     if not lock_files:
         return {"decision": "allow"}
 
-    # Merge active locks across matching lock files (fail-closed if any is corrupted!)
+    # Merge active locks targeting `fpath` across matching lock files (fail-closed if any is corrupted!)
     merged_locks: dict[str, dict] = {}
+    root_subfile_locks: list[tuple[Path, str, list[dict]]] = []
     effective_mode = "force_ask"
     for lp in lock_files:
         try:
@@ -1605,15 +1932,46 @@ def _inspect_tex_edit_or_write(
                     f"请检查或修复 {lp.name} 后重试。"
                 ),
             }
-        if ldata.get("locks"):
-            merged_locks.update(ldata["locks"])
-            if ldata.get("mode", "deny") == "deny":
-                effective_mode = "deny"
+        raw_locks = ldata.get("locks") or {}
+        if not raw_locks:
+            continue
+        if ldata.get("mode", "deny") == "deny":
+            effective_mode = "deny"
 
-    if not merged_locks:
+        root_tp = _lock_root_tex_for(lp, ldata)
+        try:
+            target_rel = fpath.relative_to(root_tp.parent).as_posix()
+        except ValueError:
+            target_rel = fpath.name
+
+        by_sub: dict[str, list[dict]] = {}
+        for cid, entry in raw_locks.items():
+            if not isinstance(entry, dict):
+                continue
+            entry_rel = str(entry.get("tex_rel") or root_tp.name).replace("\\", "/")
+            if entry_rel == target_rel or (fpath == root_tp and not entry.get("tex_rel")):
+                merged_locks[cid] = entry
+            elif fpath == root_tp and entry_rel != root_tp.name:
+                by_sub.setdefault(entry_rel, []).append(entry)
+
+        for srel, sentries in by_sub.items():
+            root_subfile_locks.append((root_tp, srel, sentries))
+
+    if not merged_locks and not root_subfile_locks:
         return {"decision": "allow"}
 
     decision = "force_ask" if effective_mode == "force_ask" else "deny"
+
+    def _check_subfile_inputs(before_txt: str, after_txt: str) -> list[dict]:
+        if not root_subfile_locks:
+            return []
+        dropped: list[dict] = []
+        for root_tp, srel, sentries in root_subfile_locks:
+            before_rels = _active_input_rels(before_txt, root_tp)
+            after_rels = _active_input_rels(after_txt, root_tp)
+            if srel in before_rels and srel not in after_rels:
+                dropped.extend(sentries)
+        return dropped
 
     # Edit tools (Antigravity edit_file, Claude Edit / MultiEdit)
     if tname in ("edit_file", "edit", "multiedit", "multi_edit", "replace_file_content", "multi_replace_file_content"):
@@ -1687,6 +2045,7 @@ def _inspect_tex_edit_or_write(
             merged_locks,
             t_spans=None if len(edit_pairs) > 1 else all_t_spans,
         )
+        hits.extend(_check_subfile_inputs(src_n, after_n))
         if hits:
             return {"decision": decision, "reason": _format_block_reason(hits, effective_mode, fpath.name)}
         return {"decision": "allow"}
@@ -1703,6 +2062,7 @@ def _inspect_tex_edit_or_write(
         ))
         src_n = _normalize_newlines(fpath.read_text(encoding="utf-8-sig", errors="replace")) if fpath.exists() else ""
         hits = _check_post_edit_locks(src_n, content_n, merged_locks, t_spans=None)
+        hits.extend(_check_subfile_inputs(src_n, content_n))
         if hits:
             return {"decision": decision, "reason": _format_block_reason(hits, effective_mode, fpath.name)}
         return {"decision": "allow"}
@@ -1765,18 +2125,23 @@ def inspect_pre_tool_use(data: dict) -> dict:
                 continue
 
             tex_name = str(ldata.get("tex") or tex_path_for(lp).name)
-            tex_low = tex_name.lower()
+            protected_names = {tex_name.lower(): tex_name}
+            for entry in (ldata.get("locks") or {}).values():
+                if isinstance(entry, dict) and entry.get("tex_rel"):
+                    srel = str(entry["tex_rel"]).replace("\\", "/")
+                    protected_names[Path(srel).name.lower()] = srel
             for seg in segments:
-                if _segment_mutates_target(seg, tex_low):
-                    mode = ldata.get("mode", "deny")
-                    decision = "force_ask" if mode == "force_ask" else "deny"
-                    return {
-                        "decision": decision,
-                        "reason": (
-                            f"[PAPER-LOCK] 检测到命令试图写入已含锁定区域的 {tex_name}"
-                            f"（共 {len(ldata['locks'])} 处已锁）。请改用 edit_file/Edit 编辑未锁定区域，或在论文预览器 UI 中先解锁。"
-                        ),
-                    }
+                for pat_low, disp_name in protected_names.items():
+                    if _segment_mutates_target(seg, pat_low):
+                        mode = ldata.get("mode", "deny")
+                        decision = "force_ask" if mode == "force_ask" else "deny"
+                        return {
+                            "decision": decision,
+                            "reason": (
+                                f"[PAPER-LOCK] 检测到命令试图写入已含锁定区域的 {disp_name}"
+                                f"（共 {len(ldata['locks'])} 处已锁）。请改用 edit_file/Edit 编辑未锁定区域，或在论文预览器 UI 中先解锁。"
+                            ),
+                        }
 
     return {"decision": "allow"}
 
