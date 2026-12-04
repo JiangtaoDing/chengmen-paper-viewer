@@ -3446,6 +3446,7 @@ def manage_lan_room_for(
     port: int = 8790,
     host: str = "0.0.0.0",
     data_dir: Path | str | None = None,
+    url: str | None = None,
 ) -> dict[str, Any]:
     return _require_collab().manage_lan_room(
         pdf_path,
@@ -3453,6 +3454,7 @@ def manage_lan_room_for(
         port=port,
         host=host,
         data_dir=data_dir,
+        url=url,
     )
 
 
@@ -15310,6 +15312,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (collabDisconnectBtn) {
       collabDisconnectBtn.onclick = () => {
         disconnectCollabRoom(true);
+        uninstallRemoteRoomRpcProxy();
         showToast('已断开多人协同房间');
       };
     }
@@ -15323,8 +15326,66 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
       });
     }
+
+    // Remote Room RPC Proxy: allows an Antigravity Sidecar joining a host's LAN room
+    // to automatically load the host's PDF, Chinese companion, .tex tree & compile
+    // directly inside the Sidecar with ZERO git clone!
+    let _origLocalCallTool = null;
+    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state']);
+
+    function uninstallRemoteRoomRpcProxy() {
+      if (MCP_BRIDGE && _origLocalCallTool) {
+        MCP_BRIDGE.callTool = _origLocalCallTool;
+      }
+      collabState.remoteRpcUrl = '';
+    }
+
+    function installRemoteRoomRpcProxy(rpcUrl, token) {
+      if (!IS_MCP_APP || !MCP_BRIDGE || typeof MCP_BRIDGE.callTool !== 'function') return false;
+      if (!_origLocalCallTool) {
+        _origLocalCallTool = MCP_BRIDGE.callTool.bind(MCP_BRIDGE);
+      }
+      collabState.remoteRpcUrl = rpcUrl;
+      MCP_BRIDGE.callTool = async (name, args = {}, priorityOrOpts = 0) => {
+        const tname = String(name || '');
+        if (_LOCAL_ONLY_TOOLS.has(tname)) {
+          return await _origLocalCallTool(tname, args, priorityOrOpts);
+        }
+        const isLong = (tname === 'app_compile_tex' || tname === 'app_build_diff_pdf' || tname === 'app_git_sync');
+        const proxyRes = await _origLocalCallTool(
+          'app_collab_proxy',
+          {
+            url: rpcUrl,
+            method: 'POST',
+            token,
+            payload: { name: tname, arguments: args && typeof args === 'object' ? args : {} },
+            timeout: isLong ? 115 : 30,
+          },
+          priorityOrOpts,
+        );
+        const rpcData = proxyRes && proxyRes.data ? proxyRes.data : proxyRes;
+        if (!rpcData || typeof rpcData !== 'object') {
+          throw new Error('远端协同房间无响应');
+        }
+        if (rpcData.error) {
+          const emsg = typeof rpcData.error === 'string' ? rpcData.error : (rpcData.error.message || JSON.stringify(rpcData.error));
+          throw new Error(emsg);
+        }
+        const result = rpcData.result || rpcData;
+        if (result && result.isError) {
+          const txt = Array.isArray(result.content)
+            ? result.content.map((b) => (b && b.text) || '').join('\n').trim()
+            : '远端工具返回错误';
+          throw new Error(txt || '远端工具返回错误');
+        }
+        if (result && result.structuredContent !== undefined) return result.structuredContent;
+        return result;
+      };
+      return true;
+    }
+
     if (collabJoinBtn && collabJoinUrlInput) {
-      collabJoinBtn.onclick = () => {
+      collabJoinBtn.onclick = async () => {
         const rawUrl = collabJoinUrlInput.value.trim();
         if (!rawUrl) { showToast('请粘贴协作者邀请链接'); return; }
         let parsed;
@@ -15335,12 +15396,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           showToast('链接需包含 /r/<roomId>?token=<token>');
           return;
         }
+        if (!IS_MCP_APP) {
+          window.location.href = rawUrl;
+          return;
+        }
         const nick = (collabJoinNickInput && collabJoinNickInput.value.trim()) || collabState.user || 'Collaborator';
         collabState.user = nick.slice(0, 40);
         safeStorageSet('chengmen_collab_nick', collabState.user);
         if (collabNickInput) collabNickInput.value = collabState.user;
         const rid = decodeURIComponent(m[1]);
         const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+        const rpcUrl = `${parsed.origin}/r/${encodeURIComponent(rid)}/rpc`;
+
+        installRemoteRoomRpcProxy(rpcUrl, tok);
         connectCollabRoom({
           roomId: rid,
           roomTitle: rid,
@@ -15349,6 +15417,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           apiBase: `${parsed.origin}/r/${encodeURIComponent(rid)}/api`,
           user: collabState.user,
         });
+        showToast('正在从房主加载论文 PDF 与中文对照...');
+        try {
+          const sc = await MCP_BRIDGE.callTool('open_paper', {}, 10);
+          if (sc) {
+            applyOpenPaperPayload(sc);
+            if (collabPopover) collabPopover.classList.remove('open');
+            showToast(`✅ 已接入房间 ${rid}，论文与中文对照已自动加载！`);
+          }
+        } catch (err) {
+          uninstallRemoteRoomRpcProxy();
+          disconnectCollabRoom(true);
+          showToast('拉取房主论文失败: ' + (err?.message || err));
+        }
       };
     }
 
@@ -15389,6 +15470,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             action,
             port: extra.port !== undefined ? extra.port : undefined,
             host: extra.host || undefined,
+            url: extra.url || undefined,
             pdf_path: currentPdfPath || undefined,
             file: currentFile || undefined,
           },
@@ -15411,6 +15493,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           file: currentFile || undefined,
           port: extra.port || 8790,
           host: extra.host || '0.0.0.0',
+          url: extra.url || undefined,
         }),
       });
       return await resp.json();
@@ -15583,6 +15666,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const links = (lanRoomState.links_by_ip && lanRoomState.links_by_ip[ip]) || collabState.inviteLinks || {};
         const url = links.owner || links.editor || '';
         if (!url) { showToast('房间尚未就绪'); return; }
+        try {
+          const r = await callLanRoomApi('open_browser', { url });
+          if (r && r.ok) {
+            showToast('🌐 已在系统默认浏览器中打开协同房间');
+            return;
+          }
+        } catch (_) {}
         if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.openLink === 'function') {
           await MCP_BRIDGE.openLink(url);
         } else {
@@ -16007,6 +16097,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     action=act,
                     port=int(payload.get("port") or 8790),
                     host=str(payload.get("host") or "0.0.0.0"),
+                    url=payload.get("url"),
                 )
                 self._send_json(200, out)
                 return

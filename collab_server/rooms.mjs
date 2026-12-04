@@ -179,6 +179,7 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     app_list_files: 'viewer',
     app_synctex: 'viewer',
     app_get_diff_page_svg: 'viewer',
+    app_get_venue_refs: 'viewer',
     app_get_state: 'viewer',
     app_save_state: 'viewer',
 

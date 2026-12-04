@@ -1362,6 +1362,7 @@ def manage_lan_room(
     port: int = 8790,
     host: str = "0.0.0.0",
     data_dir: Path | str | None = None,
+    url: str | None = None,
 ) -> dict[str, Any]:
     act = (action or "status").strip().lower()
     if act == "status":
@@ -1372,11 +1373,21 @@ def manage_lan_room(
         return _LAN_ROOM_MGR.start(pdf_path, port=port, host=host, data_dir=data_dir)
     if act == "stop":
         return _LAN_ROOM_MGR.stop()
+    if act == "open_browser":
+        import webbrowser
+        target = str(url or "").strip()
+        parsed = urllib.parse.urlparse(target)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not (parsed.path or "").startswith("/r/"):
+            return {"ok": False, "error": "仅允许打开合法的协同房间链接 (/r/<roomId>)"}
+        if not _is_lan_or_loopback_host(parsed.hostname or ""):
+            return {"ok": False, "error": "安全限制：仅允许从本机一键弹出局域网或本机房间链接"}
+        opened = webbrowser.open(target, new=2)
+        return {"ok": True, "opened": bool(opened), "url": target}
     raise ValueError(f"Unsupported lan_room action: {action!r}")
 
 
 _COLLAB_PROXY_PATH_RE = re.compile(
-    r"^/r/[A-Za-z0-9._%-]+/api/(?:relay|draft|room|draft_preview/page/\d+\.svg)$"
+    r"^/r/[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|draft_preview/page/\d+\.svg))$"
 )
 
 

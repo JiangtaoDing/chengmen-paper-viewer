@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.6.2")
+        self.assertEqual(pj["version"], "0.6.3")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -1102,7 +1102,26 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 cid = rel_data["clientId"]
                 self.assertTrue(any(m.get("type") == "welcome" for m in rel_data["messages"]))
 
-                # SSRF guard: arbitrary path outside /r/<id>/api/... must be rejected
+                # Remote room /rpc via app_collab_proxy (lets Sidecar joiners load host paper with zero git clone!)
+                rpc_url = f"http://127.0.0.1:{sc1['port']}/r/{sc1['room_id']}/rpc"
+                r_rem = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 315, "method": "tools/call",
+                    "params": {
+                        "name": "app_collab_proxy",
+                        "arguments": {
+                            "url": rpc_url,
+                            "method": "POST",
+                            "token": sc1["owner_token"],
+                            "payload": {"name": "open_paper", "arguments": {}},
+                        },
+                    },
+                })
+                self.assertFalse(r_rem["result"]["isError"])
+                rem_sc = r_rem["result"]["structuredContent"]["data"]["result"]["structuredContent"]
+                self.assertTrue(rem_sc.get("has_paper"))
+                self.assertEqual(rem_sc.get("file"), "demo.pdf")
+
+                # SSRF guard: arbitrary path outside /r/<id>/api/... or /r/<id>/rpc must be rejected
                 r_ssrf = srv.handle_message({
                     "jsonrpc": "2.0", "id": 32, "method": "tools/call",
                     "params": {

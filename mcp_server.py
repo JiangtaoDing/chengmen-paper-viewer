@@ -37,7 +37,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.6.2"
+SERVER_VERSION = "0.6.3"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -643,9 +643,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "start", "stop"]},
+                "action": {"type": "string", "enum": ["status", "start", "stop", "open_browser"]},
                 "port": {"type": "integer", "minimum": 0, "maximum": 65535},
                 "host": {"type": "string", "enum": ["0.0.0.0", "127.0.0.1"]},
+                "url": {"type": "string"},
                 "pdf_path": {"type": "string"},
                 "file": {"type": "string"},
             },
@@ -1595,8 +1596,9 @@ class ChengmenMcpServer:
         port_raw = args.get("port", 8790)
         port = int(port_raw) if isinstance(port_raw, int) and not isinstance(port_raw, bool) else 8790
         host = str(args.get("host") or "0.0.0.0").strip()
+        url = str(args.get("url") or "").strip() or None
         pdf_path = None
-        if action != "stop":
+        if action not in ("stop", "open_browser"):
             try:
                 pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=(action == "status"))
             except Exception:
@@ -1609,6 +1611,7 @@ class ChengmenMcpServer:
             port=port,
             host=host,
             data_dir=self.store.data_dir / "lan_collab",
+            url=url,
         )
         if not res.get("ok"):
             return self._tool_err(str(res.get("error") or "LAN room operation failed"))
