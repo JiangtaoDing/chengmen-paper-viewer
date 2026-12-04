@@ -18,6 +18,7 @@ import {
   threeWayMerge,
   transformIndex,
   transformOps,
+  updateLineAttributionForOp,
 } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
 import { buildSandboxCommand } from './sandbox_compiler.mjs';
@@ -221,6 +222,33 @@ test('collab_engine: threeWayMerge merges non-overlapping edits cleanly and mark
   assert.match(conflicted.merged, />>>>>>> /);
 });
 
+test('collab_engine: updateLineAttributionForOp tracks per-author lines and shifts line numbers without drift', () => {
+  const doc0 = ['Line 1', 'Line 2', 'Line 3', 'Line 4', 'Line 5'].join('\n');
+  // 1. Bob edits Line 4
+  const doc1 = doc0.replace('Line 4', 'Line 4 (Bob edited)');
+  const opBob = computeMinimalOp(doc0, doc1);
+  const map1 = updateLineAttributionForOp(doc0, {}, opBob, { user: 'Bob', color: '#f59e0b', ts: 100, rev: 1 });
+  assert.equal(map1['4']?.user, 'Bob');
+  assert.equal(map1['4']?.color, '#f59e0b');
+  assert.equal(map1['2'], undefined);
+
+  // 2. Alice inserts 2 whole new lines BEFORE Line 2 (col 0) -> Alice owns lines 2-3, Bob shifts cleanly from 4 -> 6!
+  const doc2 = ['Line 1', 'Alice Added A', 'Alice Added B', 'Line 2', 'Line 3', 'Line 4 (Bob edited)', 'Line 5'].join('\n');
+  const opAlice = computeMinimalOp(doc1, doc2);
+  const map2 = updateLineAttributionForOp(doc1, map1, opAlice, { user: 'Alice', color: '#6aa1ff', ts: 200, rev: 2 });
+  assert.equal(map2['2']?.user, 'Alice');
+  assert.equal(map2['3']?.user, 'Alice');
+  assert.equal(map2['4'], undefined, 'Unchanged shifted Line 2 must not be stolen by Alice');
+  assert.equal(map2['6']?.user, 'Bob', 'Bob edit on old line 4 must shift cleanly to line 6');
+  assert.equal(map2['6']?.color, '#f59e0b');
+
+  // 3. Alice deletes her first added line (Line 2) -> Bob shifts back from 6 -> 5!
+  const doc3 = ['Line 1', 'Alice Added B', 'Line 2', 'Line 3', 'Line 4 (Bob edited)', 'Line 5'].join('\n');
+  const opDel = computeMinimalOp(doc2, doc3);
+  const map3 = updateLineAttributionForOp(doc2, map2, opDel, { user: 'Alice', color: '#6aa1ff', ts: 300, rev: 3 });
+  assert.equal(map3['5']?.user, 'Bob', 'Bob edit on line 6 must shift cleanly back to line 5 after deletion above');
+});
+
 // ============================================================================
 // 4. RBAC & Path Confinement + Hardened Sandbox Commands
 // ============================================================================
@@ -318,7 +346,7 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.6.4');
+    assert.equal(health.version, '0.7.0');
     assert.ok(Array.isArray(health.lanIps));
 
     const corsResp = await fetch(`${base}/r/demo/api/draft`, {
@@ -557,6 +585,47 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     const resolvedJson = await resolvedResp.json();
     assert.equal(resolvedJson.ok, true);
     assert.ok(readFileSync(secPath, 'utf-8').includes('Line 3: Alice + Bob combined edit.'));
+
+    // 8. v0.7.0 Per-Author Edit Attribution Ledger (/r/demo/api/edits + persistence + RBAC clear)
+    const editsResp = await fetch(`${base}/r/demo/api/edits`, {
+      headers: { 'X-Collab-Token': room.tokens.viewer },
+    });
+    assert.equal(editsResp.status, 200);
+    const editsJson = await editsResp.json();
+    assert.equal(editsJson.ok, true);
+    const authorNames = (editsJson.authors || []).map((a) => a.user);
+    assert.ok(authorNames.includes('Alice'), `Expected Alice in authors, got ${JSON.stringify(authorNames)}`);
+    assert.ok(authorNames.includes('Bob'), `Expected Bob in authors, got ${JSON.stringify(authorNames)}`);
+    const aliceMeta = editsJson.authors.find((a) => a.user === 'Alice');
+    const bobMeta = editsJson.authors.find((a) => a.user === 'Bob');
+    assert.notEqual(aliceMeta.color, bobMeta.color, 'Alice and Bob must receive distinct attribution colors');
+    assert.ok(editsJson.files['intro.tex'] && Object.keys(editsJson.files['intro.tex']).length >= 2);
+
+    // Flush and verify .paper_viewer/paper.edits.json persists on disk
+    const flushedEditsP = waitForWsMessage(wsAlice, (m) => m.type === 'flushed');
+    wsAlice.send({ type: 'flush', file: 'intro.tex' });
+    await flushedEditsP;
+    const editsDiskPath = join(paperDir, '.paper_viewer', 'paper.edits.json');
+    assert.ok(existsSync(editsDiskPath), 'Expected .paper_viewer/paper.edits.json to persist on disk');
+
+    // Viewer cannot clear attribution (403); editor can clear and triggers edits_updated broadcast
+    const viewerClearResp = await fetch(`${base}/r/demo/api/edits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.viewer },
+      body: JSON.stringify({ action: 'clear' }),
+    });
+    assert.equal(viewerClearResp.status, 403);
+
+    const clearedBroadcastP = waitForWsMessage(wsBob, (m) => m.type === 'edits_updated' && Array.isArray(m.edits?.authors) && m.edits.authors.length === 0);
+    const editorClearResp = await fetch(`${base}/r/demo/api/edits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'clear' }),
+    });
+    assert.equal(editorClearResp.status, 200);
+    const clearedJson = await editorClearResp.json();
+    assert.equal((clearedJson.authors || []).length, 0);
+    await clearedBroadcastP;
   } finally {
     try { wsAlice?.close(); } catch {}
     try { wsBob?.close(); } catch {}

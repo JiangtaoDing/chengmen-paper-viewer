@@ -10,7 +10,11 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Key Features / 核心特性
 
-1. **One-Click Lab LAN Room, Multi-User Real-Time OT, TeXPage-Style Async Drafts, Review Comments, Git History & Visual Diff PDF (New in v0.6.1)**
+1. **Per-Author Color-Coded Edit Attribution & Multi-Author Diff PDF (New in v0.7.0)**
+   - **Real-Time Per-Author Highlighting Across All 3 Views (`🎨 改动着色`)**: Automatically assigns each collaborator a distinct color across the **left vector PDF** (crisp margin bars + subtle highlight wash + hover details + multi-author gradient stripes), **right Chinese companion cards** (author-colored left border + `● Alice 改了 3 行` pill), and **LaTeX source editor** (3px gutter color bar + soft row tint + hover author tooltip) — with zero `.tex` pollution (`.paper_viewer/<stem>.edits.json`).
+   - **Automatic Line-Shift Drift Prevention & Click-to-Jump Author Legend**: Top author legend bar (`● Alice (12行) · ● Bob (5行)`) lets you click any collaborator pill to cycle smoothly through their edited hunks across PDF, Chinese cards, and `.tex` sub-files; line numbers automatically shift when insertions/deletions happen above attributed lines so colors never drift.
+   - **Offline `⎇ 按Git作者` Mode & Multi-Author Track-Changes Diff PDF (`🎨 多人分色 PDF`)**: Works even in solo or Git-based workflows via `git blame --line-porcelain`; compiles print-readable multi-author Diff PDFs (`\CMaddA`, `\CMaddB`, ...) with an automatic `[Revision Colors]` author legend (including per-line attribution when multiple authors edit the same paragraph), plus one-click `🧹 清空本轮` to reset for a new review round.
+2. **One-Click Lab LAN Room, Multi-User Real-Time OT, TeXPage-Style Async Drafts, Review Comments, Git History & Visual Diff PDF (v0.6.x)**
    - **1-Click Lab LAN Room (`🌐 协同` → `🏠 一键开房`)**: Spin up a local LAN multi-user room directly from the toolbar with zero terminal commands; automatically detects your real lab LAN IPv4 (Ethernet/Wi-Fi) and Tailscale/ZeroTier VPN IP while filtering out virtual/proxy adapters, auto-connects you as `OWNER`, and generates 1-click copyable `Editor` / `Commenter` / `Viewer` invite links (plus 1-click Windows Firewall allow command).
    - **Threaded Review Comments (`💬 批注`)**: Anchor review threads to any paragraph card, selected PDF text, or LaTeX line range (`.paper_viewer/<stem>.comments.json`); supports replies, resolve/reopen, Markdown export, and 1-click **`✨ 交 AI 按批注修改`**.
    - **Git Version History Timeline & Lock-Aware Rollback (`🕒 历史`)**: Browse recent commits, inspect colorized commit or revision-to-revision code diffs, and safely roll back any single `.tex` chapter (automatically refusing overwrite if locked paragraphs exist in that file).
@@ -77,7 +81,7 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
   - `open_paper` — open or jump to a paper/paragraph (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, all optional).
   - `list_paper_locks` — inspect locked sections and lock mode.
   - `sync_paper_companion` — audit PDF region & `.tex` span alignment for `*_zh.json`.
-  - App-only tools (`app_select_paper`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_get_diff_page_svg`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
+  - App-only tools (`app_select_paper`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_edits`, `app_get_diff_page_svg`, `app_lan_room`, `app_collab_proxy`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
 - **Built-in `PreToolUse` Lock Guard** (`hooks.json`), **Workspace Rules** (`rules/AGENTS.md`), and **Agent Skill** (`skills/chengmen-paper-viewer/SKILL.md`).
 
 > **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the MCP server. To rebuild `mcp_app/dist/mcp_bridge.js` after editing `mcp_app/bridge.mjs`, run `cd mcp_app && npm install && npm run build`.
@@ -88,7 +92,7 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
 
 | Path | Description |
 |---|---|
-| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.6.0) |
+| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.7.0) |
 | `mcp_config.json` | MCP server registration (`chengmen_viewer` over stdio) |
 | `hooks.json` | Bundled Antigravity `PreToolUse` paragraph-lock hook |
 | `sidecars/paper_viewer/` | Native Antigravity UI Sidecar (`sidecar.json`, `server.mjs`, `sidecar_bridge.js`) |

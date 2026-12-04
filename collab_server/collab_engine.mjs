@@ -23,7 +23,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 const MAX_OP_HISTORY = 600;
 const FLUSH_DEBOUNCE_MS = 650;
@@ -479,6 +479,93 @@ function safeUserSlug(userKey) {
   return cleaned || 'anon';
 }
 
+/**
+ * Update 1-based line-level author attribution map when `op` transforms `prevText -> nextText`.
+ * Automatically shifts unchanged attributed lines below insertions/deletions by exact newline deltas
+ * so per-author colors never drift off their lines.
+ */
+export function updateLineAttributionForOp(prevText, prevLinesMap, rawOp, authorMeta) {
+  const src = String(prevText ?? '');
+  const ops = normalizeOp(rawOp);
+  const oldMap = prevLinesMap && typeof prevLinesMap === 'object' ? prevLinesMap : {};
+
+  let oldLine = 1;
+  let newLine = 1;
+  let oldIdx = 0;
+  const oldToNewLine = new Map();
+  const touchedNewLines = new Set();
+
+  const countNewlines = (str) => {
+    let c = 0;
+    for (let i = 0; i < str.length; i++) {
+      if (str.charCodeAt(i) === 10) c++;
+    }
+    return c;
+  };
+
+  for (const comp of ops) {
+    if (typeof comp === 'number' && comp > 0) {
+      const slice = src.slice(oldIdx, oldIdx + comp);
+      if (!oldToNewLine.has(oldLine)) {
+        oldToNewLine.set(oldLine, newLine);
+      }
+      for (let i = 0; i < slice.length; i++) {
+        if (slice.charCodeAt(i) === 10) {
+          oldLine += 1;
+          newLine += 1;
+          oldToNewLine.set(oldLine, newLine);
+        }
+      }
+      oldIdx += comp;
+    } else if (typeof comp === 'number' && comp < 0) {
+      const delLen = -comp;
+      const delSlice = src.slice(oldIdx, oldIdx + delLen);
+      const delNL = countNewlines(delSlice);
+      const atCol0 = oldIdx === 0 || src.charCodeAt(oldIdx - 1) === 10;
+      const wholeLinesDeleted = atCol0 && delSlice.endsWith('\n') && delNL > 0;
+      if (!wholeLinesDeleted) {
+        touchedNewLines.add(newLine);
+      }
+      oldLine += delNL;
+      oldIdx += delLen;
+    } else if (typeof comp === 'string' && comp.length > 0) {
+      const insNL = countNewlines(comp);
+      const atCol0 = oldIdx === 0 || src.charCodeAt(oldIdx - 1) === 10;
+      if (atCol0 && comp.endsWith('\n') && insNL > 0) {
+        // Pure whole-line insertion before oldLine: mark inserted lines only, keep oldLine untouched
+        for (let k = 0; k < insNL; k++) {
+          touchedNewLines.add(newLine + k);
+        }
+        newLine += insNL;
+      } else {
+        touchedNewLines.add(newLine);
+        for (let k = 1; k <= insNL; k++) {
+          newLine += 1;
+          touchedNewLines.add(newLine);
+        }
+      }
+    }
+  }
+
+  const nextMap = {};
+  for (const [oLn, nLn] of oldToNewLine.entries()) {
+    const prevEntry = oldMap[String(oLn)] || oldMap[oLn];
+    if (prevEntry && !touchedNewLines.has(nLn)) {
+      nextMap[String(nLn)] = prevEntry;
+    }
+  }
+  const stamp = {
+    user: String(authorMeta?.user || 'Collaborator'),
+    color: String(authorMeta?.color || USER_COLORS[0]),
+    ts: Number(authorMeta?.ts || Date.now()),
+    rev: Number(authorMeta?.rev || 0),
+  };
+  for (const nLn of touchedNewLines) {
+    nextMap[String(nLn)] = stamp;
+  }
+  return nextMap;
+}
+
 export class RoomCollabEngine {
   constructor({ roomId, paperDir, pdfPath }) {
     this.roomId = roomId;
@@ -487,6 +574,133 @@ export class RoomCollabEngine {
     this.docs = new Map(); // relPath -> { relPath, absPath, rev, content, history, dirty, flushTimer, lastDiskMtimeMs }
     this.clients = new Map(); // clientId -> { clientId, user, userKey, role, color, file, line, col, selStart, selEnd, mode, ws }
     this._colorCursor = 0;
+    this._editsPath = this._resolveEditsPath();
+    this._editsDirty = false;
+    this._editsFlushTimer = null;
+    this.edits = this._loadEdits();
+  }
+
+  _resolveEditsPath() {
+    const stem = basename(this.pdfPath, '.pdf') || 'paper';
+    const pvDir = join(this.paperDir, '.paper_viewer');
+    mkdirSync(pvDir, { recursive: true });
+    return join(pvDir, `${stem}.edits.json`);
+  }
+
+  _loadEdits() {
+    if (existsSync(this._editsPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(this._editsPath, 'utf-8'));
+        if (raw && typeof raw === 'object') {
+          return {
+            version: 1,
+            updatedAt: raw.updatedAt || '',
+            authorColors: raw.authorColors && typeof raw.authorColors === 'object' ? { ...raw.authorColors } : {},
+            files: raw.files && typeof raw.files === 'object' ? { ...raw.files } : {},
+          };
+        }
+      } catch {
+        // start fresh on corrupt ledger
+      }
+    }
+    return { version: 1, updatedAt: '', authorColors: {}, files: {} };
+  }
+
+  getColorForUser(user) {
+    const clean = String(user || 'Collaborator').trim().slice(0, 40) || 'Collaborator';
+    if (this.edits.authorColors[clean]) {
+      return this.edits.authorColors[clean];
+    }
+    const used = new Set(Object.values(this.edits.authorColors));
+    let picked = USER_COLORS.find((c) => !used.has(c));
+    if (!picked) {
+      let hash = 0;
+      for (let i = 0; i < clean.length; i++) hash = ((hash * 31) + clean.charCodeAt(i)) >>> 0;
+      picked = USER_COLORS[(this._colorCursor++ + hash) % USER_COLORS.length];
+    }
+    this.edits.authorColors[clean] = picked;
+    this._scheduleEditsFlush();
+    return picked;
+  }
+
+  _recordAttribution(relPath, prevText, op, { user = 'Collaborator', color = '', rev = 0 } = {}) {
+    const cleanUser = String(user || 'Collaborator').trim().slice(0, 40) || 'Collaborator';
+    const userColor = color || this.getColorForUser(cleanUser);
+    const prevLines = this.edits.files[relPath] || {};
+    this.edits.files[relPath] = updateLineAttributionForOp(prevText, prevLines, op, {
+      user: cleanUser,
+      color: userColor,
+      ts: Date.now(),
+      rev,
+    });
+    this.edits.updatedAt = new Date().toISOString();
+    this._scheduleEditsFlush();
+  }
+
+  _scheduleEditsFlush() {
+    this._editsDirty = true;
+    if (this._editsFlushTimer) clearTimeout(this._editsFlushTimer);
+    this._editsFlushTimer = setTimeout(() => {
+      this._editsFlushTimer = null;
+      this.flushEdits();
+    }, FLUSH_DEBOUNCE_MS);
+    if (typeof this._editsFlushTimer.unref === 'function') this._editsFlushTimer.unref();
+  }
+
+  flushEdits() {
+    if (!this._editsDirty) return false;
+    if (this._editsFlushTimer) {
+      clearTimeout(this._editsFlushTimer);
+      this._editsFlushTimer = null;
+    }
+    atomicWriteUtf8(this._editsPath, JSON.stringify(this.edits, null, 2));
+    this._editsDirty = false;
+    return true;
+  }
+
+  getEditsSummary() {
+    const counts = new Map(); // user -> { user, color, lineCount, files: Set }
+    for (const [rel, linesObj] of Object.entries(this.edits.files || {})) {
+      if (!linesObj || typeof linesObj !== 'object') continue;
+      for (const entry of Object.values(linesObj)) {
+        if (!entry || !entry.user) continue;
+        let rec = counts.get(entry.user);
+        if (!rec) {
+          rec = {
+            user: entry.user,
+            color: entry.color || this.getColorForUser(entry.user),
+            lineCount: 0,
+            files: new Set(),
+          };
+          counts.set(entry.user, rec);
+        }
+        rec.lineCount += 1;
+        rec.files.add(rel);
+      }
+    }
+    const authors = Array.from(counts.values())
+      .map((a) => ({ user: a.user, color: a.color, lineCount: a.lineCount, files: Array.from(a.files).sort() }))
+      .sort((a, b) => (b.lineCount - a.lineCount) || a.user.localeCompare(b.user));
+    return {
+      ok: true,
+      source: 'collab',
+      updatedAt: this.edits.updatedAt || '',
+      authors,
+      files: this.edits.files || {},
+    };
+  }
+
+  clearEdits(relPath = '') {
+    if (relPath) {
+      const { relPath: normRel } = this.resolveSafeRelPath(relPath);
+      delete this.edits.files[normRel];
+    } else {
+      this.edits.files = {};
+    }
+    this.edits.updatedAt = new Date().toISOString();
+    this._editsDirty = true;
+    this.flushEdits();
+    return this.getEditsSummary();
   }
 
   resolveSafeRelPath(relPath) {
@@ -538,7 +752,7 @@ export class RoomCollabEngine {
     return doc;
   }
 
-  syncDocFromDisk(relPath) {
+  syncDocFromDisk(relPath, { user = '', color = '' } = {}) {
     const { relPath: normRel, absPath } = this.resolveSafeRelPath(relPath);
     const doc = this.docs.get(normRel);
     if (!doc || !existsSync(absPath)) return null;
@@ -547,16 +761,21 @@ export class RoomCollabEngine {
     doc.lastDiskMtimeMs = st.mtimeMs;
     if (diskText === doc.content) return null;
 
-    const op = computeMinimalOp(doc.content, diskText);
+    const prevText = doc.content;
+    const op = computeMinimalOp(prevText, diskText);
     doc.content = diskText;
     doc.rev += 1;
     doc.dirty = false;
-    doc.history.push({ rev: doc.rev, op, clientId: 'system:disk', user: 'Disk/AI', ts: Date.now() });
+    const actor = String(user || 'Disk/AI').trim() || 'Disk/AI';
+    doc.history.push({ rev: doc.rev, op, clientId: 'system:disk', user: actor, ts: Date.now() });
     if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+    if (!isNoopOp(op)) {
+      this._recordAttribution(doc.relPath, prevText, op, { user: actor, color, rev: doc.rev });
+    }
     return { rev: doc.rev, op, content: doc.content };
   }
 
-  applyClientOp(relPath, baseRev, rawOp, { clientId = 'anon', user = 'Collaborator' } = {}) {
+  applyClientOp(relPath, baseRev, rawOp, { clientId = 'anon', user = 'Collaborator', color = '' } = {}) {
     const doc = this.openDoc(relPath);
     let op = normalizeOp(rawOp);
 
@@ -605,11 +824,13 @@ export class RoomCollabEngine {
       return { ok: true, noop: true, rev: doc.rev, op, relPath: doc.relPath };
     }
 
-    doc.content = applyOp(doc.content, op);
+    const prevText = doc.content;
+    doc.content = applyOp(prevText, op);
     doc.rev += 1;
     doc.dirty = true;
     doc.history.push({ rev: doc.rev, op, clientId, user, ts: Date.now() });
     if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+    this._recordAttribution(doc.relPath, prevText, op, { user, color, rev: doc.rev });
     this._scheduleFlush(doc);
 
     return {
@@ -657,13 +878,18 @@ export class RoomCollabEngine {
         // ignore
       }
     }
+    try {
+      this.flushEdits();
+    } catch {
+      // ignore
+    }
   }
 
   // ---- Presence ----
 
   addClient({ clientId, user, role, ws }) {
-    const color = USER_COLORS[this._colorCursor++ % USER_COLORS.length];
     const cleanUser = String(user || 'Collaborator').trim().slice(0, 40) || 'Collaborator';
+    const color = this.getColorForUser(cleanUser);
     const info = {
       clientId,
       user: cleanUser,
@@ -906,15 +1132,19 @@ export class RoomCollabEngine {
       };
     }
 
-    const op = computeMinimalOp(doc.content, finalText);
+    const prevText = doc.content;
+    const op = computeMinimalOp(prevText, finalText);
     const changed = !isNoopOp(op);
     if (changed) {
       doc.content = finalText;
       doc.rev += 1;
       doc.dirty = true;
-      doc.history.push({ rev: doc.rev, op, clientId, user: user || userKey, ts: Date.now() });
+      const actor = user || userKey;
+      doc.history.push({ rev: doc.rev, op, clientId, user: actor, ts: Date.now() });
       if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+      this._recordAttribution(doc.relPath, prevText, op, { user: actor, rev: doc.rev });
       this.flushDoc(doc.relPath);
+      this.flushEdits();
     }
 
     // Remove draft files after successful commit

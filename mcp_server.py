@@ -38,7 +38,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.6.4"
+SERVER_VERSION = "0.7.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -604,17 +604,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "app_build_diff_pdf",
         "title": "Build Visual Track-Changes Diff PDF (App)",
-        "description": "Compare two Git revisions (or a revision vs WORKTREE) and compile a Track-Changes Diff PDF into .paper_viewer/<stem>_diff.pdf.",
+        "description": "Compare two Git revisions (or a revision vs WORKTREE) and compile a Track-Changes Diff PDF (optionally multi-author color-coded) into .paper_viewer/<stem>_diff.pdf.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "rev_a": {"type": "string"},
                 "rev_b": {"type": "string"},
                 "engine": {"type": "string"},
+                "multi_author": {"type": "boolean"},
                 "pdf_path": {"type": "string"},
                 "file": {"type": "string"},
                 "zh_path": {"type": "string"},
             },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_edits",
+        "title": "Manage Per-Author Color-Coded Edit Attribution (App)",
+        "description": "Query live multi-author edit ledger (.paper_viewer/<stem>.edits.json), run offline git blame per-author attribution, or clear attribution for a new review round.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "clear", "git_blame"]},
+                "rel_path": {"type": "string"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
         "_meta": _APP_ONLY_META,
@@ -1377,11 +1396,26 @@ class ChengmenMcpServer:
             rev_a=str(args.get("rev_a") or "HEAD~1"),
             rev_b=str(args.get("rev_b") or "WORKTREE"),
             engine=str(args.get("engine") or "auto"),
+            multi_author=bool(args.get("multi_author")),
             explicit_zh=explicit_zh,
             default_file=zh_default,
         )
         status = f"OK ({out.get('page_count', 0)} pages)" if out.get("ok") else f"FAILED ({out.get('error', '')})"
         return self._tool_ok(f"Build Diff PDF {pdf_path.name}: {status}", out)
+
+    def _tool_app_edits(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        action = str(args.get("action") or "get").strip().lower()
+        out = paper_viewer.manage_edits_for(
+            pdf_path,
+            action=action,
+            rel_path=args.get("rel_path"),
+            explicit_zh=explicit_zh,
+            default_file=zh_default,
+        )
+        return self._tool_ok(f"Author edits ({action}) for {pdf_path.name}", out)
 
     def _tool_app_get_diff_page_svg(self, args: dict[str, Any]) -> dict[str, Any]:
         page_idx = args.get("page_idx")
@@ -1837,6 +1871,7 @@ class ChengmenMcpServer:
                     "app_comments": self._tool_app_comments,
                     "app_git_history": self._tool_app_git_history,
                     "app_build_diff_pdf": self._tool_app_build_diff_pdf,
+                    "app_edits": self._tool_app_edits,
                     "app_get_diff_page_svg": self._tool_app_get_diff_page_svg,
                     "app_lan_room": self._tool_app_lan_room,
                     "app_collab_proxy": self._tool_app_collab_proxy,

@@ -3390,6 +3390,7 @@ def build_diff_pdf_for(
     rev_a: str = "HEAD~1",
     rev_b: str = "WORKTREE",
     engine: str = "auto",
+    multi_author: bool = False,
     explicit_zh: Path | None = None,
     default_file: str | None = None,
 ) -> dict[str, Any]:
@@ -3399,13 +3400,33 @@ def build_diff_pdf_for(
     zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
     root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
     res = _require_collab().build_diff_pdf_for(
-        path, root_tex=root_tex, rev_a=rev_a, rev_b=rev_b, engine=engine
+        path, root_tex=root_tex, rev_a=rev_a, rev_b=rev_b, engine=engine, multi_author=bool(multi_author)
     )
     if res.get("ok"):
         dp = Path(res["diff_pdf_path"])
         res["pages"] = get_diff_pdf_meta_for(path).get("pages", [])
         res["mtime"] = dp.stat().st_mtime if dp.is_file() else 0.0
     return res
+
+
+def manage_edits_for(
+    pdf_path: Path,
+    *,
+    action: str = "get",
+    rel_path: str | None = None,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    root_tex = None
+    try:
+        zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+        root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    except Exception:
+        root_tex = None
+    return _require_collab().manage_edits(path, root_tex=root_tex, action=action, rel_path=rel_path)
 
 
 def get_diff_pdf_meta_for(pdf_path: Path) -> dict[str, Any]:
@@ -4132,6 +4153,124 @@ HTML_PAGE = r"""<!DOCTYPE html>
       position: absolute;
       border-left: 2.5px solid rgba(56, 189, 248, 0.72);
       pointer-events: none;
+    }
+    .pdf-author-bar {
+      position: absolute;
+      width: 3.5px;
+      border-radius: 2px;
+      pointer-events: auto;
+      cursor: pointer;
+      opacity: 0.92;
+      transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+    .pdf-author-bar:hover {
+      transform: scaleX(1.65);
+      opacity: 1;
+    }
+    .pdf-author-wash {
+      position: absolute;
+      border-radius: 2px;
+      pointer-events: none;
+    }
+    .zh-card.has-author {
+      border-left-width: 3.5px;
+      border-left-style: solid;
+      border-left-color: var(--card-author-col, var(--accent));
+    }
+    .zh-card-author-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 99px;
+      border: 1px solid var(--card-author-border, rgba(106, 161, 255, 0.45));
+      background: var(--card-author-bg, rgba(106, 161, 255, 0.12));
+      color: var(--text);
+      cursor: pointer;
+      line-height: 1.35;
+    }
+    .zh-card-author-pill:hover {
+      filter: brightness(1.12);
+    }
+    .author-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .author-legend-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 4px 10px;
+      background: var(--toolbar);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 11px;
+      color: var(--text);
+      flex-shrink: 0;
+    }
+    .author-legend-bar.open {
+      display: flex;
+    }
+    .author-legend-left {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      min-width: 0;
+      flex: 1;
+    }
+    .author-legend-title {
+      font-weight: 600;
+      color: var(--muted);
+      font-size: 10.5px;
+      white-space: nowrap;
+    }
+    .author-legend-chips {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .author-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 99px;
+      border: 1px solid var(--border);
+      background: var(--btn-bg);
+      color: var(--text);
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .author-chip:hover {
+      border-color: var(--accent);
+    }
+    .author-legend-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .author-legend-actions button {
+      height: 22px;
+      font-size: 10.5px;
+      padding: 0 7px;
+      white-space: nowrap;
+    }
+    .author-legend-actions button.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
     }
     .zh-card.flash-ring {
       animation: cardFlash 0.75s ease-out;
@@ -5205,8 +5344,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .tex-gutter-ln {
       height: 20px;
       padding-right: 2px;
+      padding-left: 2px;
+      border-left: 3px solid transparent;
       border-right: 2px solid transparent;
       cursor: pointer;
+    }
+    .tex-gutter-ln.has-author {
+      border-left-color: var(--author-col, var(--accent));
+      background: var(--author-bg, transparent);
     }
     .tex-gutter-ln.is-span-line {
       color: var(--accent);
@@ -5263,6 +5408,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .tex-hl-line.is-err-line {
       background: rgba(239, 68, 68, 0.13);
+    }
+    .tex-hl-line.has-author {
+      background: var(--author-bg, transparent);
     }
     .hl-comment { color: #6e7b8b; font-style: italic; }
     .hl-sec { color: #f59e0b; font-weight: 600; }
@@ -5971,6 +6119,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button id="triColBtn" title="三栏并列同时查看：LaTeX 源码 | 中文对照 | 论文 PDF (Alt+3)">三栏并列</button>
         <button id="splitDirBtn" title="切换左右分栏 / 上下分栏">左右分栏</button>
         <button id="pdfLockMarkBtn" title="默认关闭以防干扰 PDF 排版判断；开启后仅在锁定段左侧显示细竖条">PDF锁标</button>
+        <button id="authorColorBtn" class="active" title="按不同协作者 / Git 作者颜色在左侧 PDF、中文对照卡片与 LaTeX 源码中实时高亮改动区域">🎨 改动着色</button>
       </div>
       <div class="sep"></div>
       <div class="group">
@@ -6074,6 +6223,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="updatedAt">--:--:--</span>
         </span>
         <button id="reloadBtn" title="手动刷新">↻</button>
+      </div>
+    </div>
+
+    <div id="authorLegendBar" class="author-legend-bar" aria-label="多人改动分色图例">
+      <div class="author-legend-left">
+        <span id="authorLegendTitle" class="author-legend-title">🎨 改动分色</span>
+        <div id="authorLegendChips" class="author-legend-chips"></div>
+      </div>
+      <div class="author-legend-actions">
+        <button id="authorModeCollabBtn" type="button" class="active" title="显示实时协同 / 合并草稿记录的多人改动分色">⚡ 协同实时</button>
+        <button id="authorModeGitBtn" type="button" title="调用 git blame 按 Git 提交作者对整篇论文分色（单人/Git 团队也可用）">⎇ 按Git作者</button>
+        <button id="authorDiffPdfBtn" type="button" title="生成按不同作者颜色标注的 Track-Changes 修订对比 PDF">🎨 分色PDF</button>
+        <button id="authorClearBtn" type="button" title="清空当前协同分色记录，开启新一轮审阅">🧹 清空本轮</button>
+        <button id="authorLegendHideBtn" type="button" title="暂时关闭改动分色显示">✕</button>
       </div>
     </div>
 
@@ -6328,6 +6491,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <div class="hist-compare-row">
                   <button id="histCompareBtn" type="button" style="height:24px;padding:0 9px;">🔍 代码红绿 Diff</button>
                   <button id="histDiffPdfBtn" type="button" class="tex-compile-btn" style="height:24px;padding:0 9px;">📑 生成审阅 Diff PDF</button>
+                  <button id="histMultiAuthorDiffBtn" type="button" style="height:24px;padding:0 9px;border-color:rgba(167,139,250,0.55);color:#c4b5fd;" title="按不同协作者 / Git 作者分配不同颜色并附带颜色图例生成修订对比 PDF">🎨 多人分色 PDF</button>
                 </div>
                 <div id="histDiffSummary" class="muted" style="font-size:10.5px;"></div>
                 <div id="histCompareFiles" style="display:flex;flex-direction:column;gap:3px;"></div>
@@ -6445,6 +6609,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     let zhFilterMode = safeStorageGet('paper_zh_filter') || 'all';
     let autoFollow = safeStorageGet('paper_zh_follow') !== '0';
     let showPdfLockMarks = safeStorageGet('paper_pdf_lock_marks') === '1';
+    const authorEditsState = {
+      enabled: safeStorageGet('paper_author_colors') !== '0',
+      pinned: false,
+      source: 'collab',
+      updatedAt: '',
+      authors: [],
+      files: {},
+      jumpCursors: {},
+      loading: false,
+    };
     let suppressNextAutoFollow = false;
     let suppressAutoFollowTimer = null;
     let lastRenderedFilterPage = null;
@@ -6649,6 +6823,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const gitCommitsList = document.getElementById('gitCommitsList');
     const splitDirBtn = document.getElementById('splitDirBtn');
     const pdfLockMarkBtn = document.getElementById('pdfLockMarkBtn');
+    const authorColorBtn = document.getElementById('authorColorBtn');
+    const authorLegendBar = document.getElementById('authorLegendBar');
+    const authorLegendTitle = document.getElementById('authorLegendTitle');
+    const authorLegendChips = document.getElementById('authorLegendChips');
+    const authorModeCollabBtn = document.getElementById('authorModeCollabBtn');
+    const authorModeGitBtn = document.getElementById('authorModeGitBtn');
+    const authorDiffPdfBtn = document.getElementById('authorDiffPdfBtn');
+    const authorClearBtn = document.getElementById('authorClearBtn');
+    const authorLegendHideBtn = document.getElementById('authorLegendHideBtn');
     const zhList = document.getElementById('zhList');
     const zhCountPill = document.getElementById('zhCountPill');
     const zhUpdatedAt = document.getElementById('zhUpdatedAt');
@@ -6689,6 +6872,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const histRevBSelect = document.getElementById('histRevBSelect');
     const histCompareBtn = document.getElementById('histCompareBtn');
     const histDiffPdfBtn = document.getElementById('histDiffPdfBtn');
+    const histMultiAuthorDiffBtn = document.getElementById('histMultiAuthorDiffBtn');
     const histDiffSummary = document.getElementById('histDiffSummary');
     const histCompareFiles = document.getElementById('histCompareFiles');
     const histDiffBox = document.getElementById('histDiffBox');
@@ -7744,9 +7928,294 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       });
     }
 
+    function hexToRgba(hex, alpha = 0.14) {
+      const s = String(hex || '').trim().replace(/^#/, '');
+      let r = 106, g = 161, b = 255;
+      if (/^[0-9a-fA-F]{6}$/.test(s)) {
+        r = parseInt(s.slice(0, 2), 16);
+        g = parseInt(s.slice(2, 4), 16);
+        b = parseInt(s.slice(4, 6), 16);
+      } else if (/^[0-9a-fA-F]{3}$/.test(s)) {
+        r = parseInt(s[0] + s[0], 16);
+        g = parseInt(s[1] + s[1], 16);
+        b = parseInt(s[2] + s[2], 16);
+      }
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    function parseItemLineRange(linesVal) {
+      if (Array.isArray(linesVal) && linesVal.length >= 2) {
+        const s = Number(linesVal[0]) || 0;
+        const e = Number(linesVal[1]) || s;
+        return s > 0 ? { file: null, start: Math.min(s, e), end: Math.max(s, e) } : null;
+      }
+      const raw = String(linesVal || '').trim();
+      if (!raw) return null;
+      let file = null;
+      let rest = raw;
+      const colonIdx = raw.indexOf(':');
+      if (colonIdx > 0 && /\.tex$/i.test(raw.slice(0, colonIdx).trim())) {
+        file = raw.slice(0, colonIdx).trim().replace(/\\/g, '/');
+        rest = raw.slice(colonIdx + 1).trim();
+      }
+      const m = rest.match(/L?(\d+)(?:\s*[-–—~]\s*L?(\d+))?/i);
+      if (!m) return null;
+      const s = Number(m[1]) || 0;
+      const e = Number(m[2] || m[1]) || s;
+      return s > 0 ? { file, start: Math.min(s, e), end: Math.max(s, e) } : null;
+    }
+
+    function getAuthorLineMapForFile(fileHint) {
+      const files = authorEditsState.files || {};
+      const keys = Object.keys(files);
+      if (!keys.length) return { rel: '', map: null };
+      const norm = String(fileHint || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      if (norm && files[norm]) return { rel: norm, map: files[norm] };
+      const base = norm ? norm.split('/').pop() : '';
+      if (base) {
+        if (files[base]) return { rel: base, map: files[base] };
+        const matched = keys.find(k => k.split('/').pop() === base);
+        if (matched) return { rel: matched, map: files[matched] };
+      }
+      if (!norm && keys.length === 1) return { rel: keys[0], map: files[keys[0]] };
+      return { rel: norm, map: null };
+    }
+
+    function getAuthorAttributionForItem(item) {
+      if (!authorEditsState.enabled || !item) return [];
+      const parsed = parseItemLineRange(item.lines);
+      const activeRel = (currentTex && (currentTex.tex_rel || currentTex.tex)) || '';
+      const fileHint = item.tex_rel || item.tex_file || (parsed && parsed.file) || (currentZh && currentZh.tex) || activeRel || '';
+      let s = 0, e = 0;
+      const sp = currentTex && currentTex.spans && currentTex.spans[item.id];
+      const sameAsActive = !item.tex_rel || !activeRel || item.tex_rel === activeRel || item.tex_rel.split('/').pop() === activeRel.split('/').pop();
+      if (sameAsActive && Array.isArray(sp) && sp.length >= 2) {
+        s = Number(sp[0]) || 0;
+        e = Number(sp[1]) || s;
+      } else if (parsed) {
+        s = parsed.start;
+        e = parsed.end;
+      }
+      if (s <= 0 || e < s) return [];
+      const { rel, map } = getAuthorLineMapForFile(fileHint);
+      if (!map) return [];
+      const byUser = new Map();
+      for (let ln = s; ln <= e; ln++) {
+        const ent = map[String(ln)];
+        if (!ent || !ent.user) continue;
+        const u = String(ent.user);
+        let rec = byUser.get(u);
+        if (!rec) {
+          rec = { user: u, color: ent.color || '#6aa1ff', count: 0, firstLine: ln, file: rel || fileHint };
+          byUser.set(u, rec);
+        }
+        rec.count += 1;
+      }
+      return Array.from(byUser.values()).sort((a, b) => (b.count - a.count) || a.user.localeCompare(b.user));
+    }
+
+    function applyAuthorEditsPayload(data) {
+      if (!data || typeof data !== 'object') return;
+      if (data.source) authorEditsState.source = String(data.source);
+      if (typeof data.updatedAt === 'string') authorEditsState.updatedAt = data.updatedAt;
+      authorEditsState.authors = Array.isArray(data.authors) ? data.authors : [];
+      authorEditsState.files = (data.files && typeof data.files === 'object') ? data.files : {};
+      refreshAuthorAttributionViews();
+    }
+
+    function refreshAuthorAttributionViews() {
+      if (authorColorBtn) authorColorBtn.classList.toggle('active', Boolean(authorEditsState.enabled));
+      renderAuthorLegendBar();
+      renderPdfAuthorOverlays();
+      renderZhPane(true);
+      scheduleRenderTexGutter(30);
+      scheduleRenderTexHighlight(25);
+    }
+
+    async function loadAuthorEdits(action = 'get', silent = false) {
+      if (authorEditsState.loading && silent) return null;
+      const act = String(action || 'get').trim().toLowerCase();
+      authorEditsState.loading = true;
+      try {
+        let data = null;
+        if (typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase && (act === 'get' || act === 'clear')) {
+          if (act === 'get') {
+            data = await collabProxyRequest(collabState.apiBase + '/edits', { method: 'GET', timeout: 8 });
+          } else {
+            data = await collabProxyRequest(collabState.apiBase + '/edits', { method: 'POST', payload: { action: 'clear' }, timeout: 8 });
+          }
+        } else if (IS_MCP_APP) {
+          if (!MCP_BRIDGE || (!currentPdfPath && !currentFile)) return null;
+          data = await MCP_BRIDGE.callTool(
+            'app_edits',
+            {
+              action: act,
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            act === 'git_blame' ? 9 : 4,
+          );
+        } else {
+          if (act === 'clear') {
+            const resp = await fetch('/api/edits', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+              body: JSON.stringify({ file: currentFile, action: 'clear' }),
+            });
+            data = await resp.json();
+          } else {
+            const qs = `?action=${encodeURIComponent(act)}${currentFile ? '&file=' + encodeURIComponent(currentFile) : ''}`;
+            const resp = await fetch('/api/edits' + qs, { cache: 'no-store' });
+            if (resp.ok) data = await resp.json();
+          }
+        }
+        if (data && data.ok !== false) {
+          applyAuthorEditsPayload(data);
+          if (!silent) {
+            if (act === 'git_blame') {
+              const cnt = (data.authors || []).length;
+              showToast(cnt > 0 ? `🎨 已按 Git 作者分色（共 ${cnt} 位作者）` : '未检测到已提交的 .tex 作者记录');
+            } else if (act === 'clear') {
+              showToast('🧹 已清空本轮多人改动分色记录');
+            }
+          }
+        } else if (!silent && data && data.error) {
+          showToast('改动着色提示: ' + data.error);
+        }
+        return data;
+      } catch (e) {
+        if (!silent) showToast('加载多人改动分色失败: ' + (e?.message || e));
+        return null;
+      } finally {
+        authorEditsState.loading = false;
+      }
+    }
+
+    function collectAuthorEditHunks(userName) {
+      const hunks = [];
+      const files = authorEditsState.files || {};
+      const fileKeys = Object.keys(files).sort();
+      for (const rel of fileKeys) {
+        const lmap = files[rel] || {};
+        const lines = [];
+        for (const [k, ent] of Object.entries(lmap)) {
+          if (ent && ent.user === userName) {
+            const ln = Number(k);
+            if (ln > 0) lines.push(ln);
+          }
+        }
+        lines.sort((a, b) => a - b);
+        for (const ln of lines) {
+          const prev = hunks[hunks.length - 1];
+          if (prev && prev.file === rel && ln <= prev.end + 1) {
+            prev.end = ln;
+          } else {
+            hunks.push({ file: rel, start: ln, end: ln });
+          }
+        }
+      }
+      return hunks;
+    }
+
+    async function jumpToAuthorLocation(userName, file, startLine, endLine = startLine, openTexIfHidden = false) {
+      let hitItem = null;
+      if (currentZh && Array.isArray(currentZh.items)) {
+        const fileBase = String(file || '').split('/').pop();
+        for (const it of currentZh.items) {
+          const itFile = String(it.tex_rel || it.tex_file || currentZh.tex || '').split('/').pop();
+          if (fileBase && itFile && itFile !== fileBase) continue;
+          const rng = parseItemLineRange(it.lines);
+          const sp = currentTex && currentTex.spans && currentTex.spans[it.id];
+          const s = (Array.isArray(sp) && sp.length >= 2) ? Number(sp[0]) : (rng ? rng.start : 0);
+          const e = (Array.isArray(sp) && sp.length >= 2) ? Number(sp[1]) : (rng ? rng.end : 0);
+          if (s > 0 && e >= startLine && s <= endLine) {
+            hitItem = it;
+            break;
+          }
+        }
+      }
+      if (hitItem) {
+        selectedZhId = hitItem.id;
+        highlightZhCards(true);
+        jumpToPdfItem(hitItem.id, hitItem.page);
+      }
+      const needTex = openTexIfHidden || isTexPaneVisible() || !hitItem;
+      if (needTex) {
+        if (!isTexPaneVisible()) {
+          await setRightPaneMode('tex', hitItem ? hitItem.id : null, false);
+        }
+        const curRel = (currentTex && (currentTex.tex_rel || currentTex.tex)) || '';
+        if (file && curRel !== file && curRel.split('/').pop() !== file.split('/').pop()) {
+          await loadTex(false, false, file);
+        }
+        jumpToTexLine(startLine, endLine, hitItem ? hitItem.id : null, false);
+      }
+    }
+
+    async function jumpToNextAuthorEdit(userName) {
+      const hunks = collectAuthorEditHunks(userName);
+      if (!hunks.length) {
+        showToast(`未找到 ${userName} 的改动行`);
+        return;
+      }
+      const cur = Number(authorEditsState.jumpCursors[userName] ?? -1);
+      const nextIdx = (cur + 1) % hunks.length;
+      authorEditsState.jumpCursors[userName] = nextIdx;
+      const target = hunks[nextIdx];
+      await jumpToAuthorLocation(userName, target.file, target.start, target.end, false);
+      const lnTxt = target.end > target.start ? `L${target.start}-L${target.end}` : `L${target.start}`;
+      showToast(`🎨 ${userName} · ${target.file}:${lnTxt}（第 ${nextIdx + 1}/${hunks.length} 处改动）`);
+    }
+
+    function renderAuthorLegendBar() {
+      if (!authorLegendBar || !authorLegendChips) return;
+      const authors = authorEditsState.authors || [];
+      const shouldShow = Boolean(authorEditsState.enabled && (authors.length > 0 || authorEditsState.pinned));
+      authorLegendBar.classList.toggle('open', shouldShow);
+      if (authorModeCollabBtn) authorModeCollabBtn.classList.toggle('active', authorEditsState.source !== 'git_blame');
+      if (authorModeGitBtn) authorModeGitBtn.classList.toggle('active', authorEditsState.source === 'git_blame');
+      if (authorClearBtn) authorClearBtn.style.display = authorEditsState.source === 'git_blame' ? 'none' : '';
+      if (authorLegendTitle) {
+        authorLegendTitle.textContent = authorEditsState.source === 'git_blame'
+          ? '🎨 Git 作者分色'
+          : '🎨 多人改动分色';
+      }
+      authorLegendChips.textContent = '';
+      if (!authors.length) {
+        const empty = document.createElement('span');
+        empty.className = 'muted';
+        empty.style.fontSize = '10.5px';
+        empty.textContent = authorEditsState.source === 'git_blame'
+          ? '未检测到 Git 提交记录'
+          : '暂无协同改动记录（协同编辑/合并草稿将自动按人着色，或点击右侧「⎇ 按Git作者」）';
+        authorLegendChips.appendChild(empty);
+        return;
+      }
+      for (const a of authors) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'author-chip';
+        btn.style.borderColor = hexToRgba(a.color, 0.55);
+        btn.style.background = hexToRgba(a.color, 0.13);
+        btn.title = `点击循环跳转到 ${a.user} 修改过的 ${a.lineCount} 行位置`;
+        const dot = document.createElement('span');
+        dot.className = 'author-dot';
+        dot.style.background = a.color || '#6aa1ff';
+        const lbl = document.createElement('span');
+        lbl.textContent = `${a.user} (${a.lineCount}行)`;
+        btn.appendChild(dot);
+        btn.appendChild(lbl);
+        btn.addEventListener('click', () => jumpToNextAuthorEdit(a.user));
+        authorLegendChips.appendChild(btn);
+      }
+    }
+
     function ensureOverlayLayers(ov) {
       let flashLayer = ov.querySelector('.ov-flash');
       if (!flashLayer) {
+        const authorLayer = document.createElement('div');
+        authorLayer.className = 'ov-author';
         const lockLayer = document.createElement('div');
         lockLayer.className = 'ov-lock';
         flashLayer = document.createElement('div');
@@ -7757,6 +8226,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         activeLayer.className = 'ov-active';
         const linkLayer = document.createElement('div');
         linkLayer.className = 'ov-link';
+        ov.appendChild(authorLayer);
         ov.appendChild(lockLayer);
         ov.appendChild(flashLayer);
         ov.appendChild(hoverLayer);
@@ -7764,12 +8234,65 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         ov.appendChild(linkLayer);
       }
       return {
+        authorLayer: ov.querySelector('.ov-author'),
         lockLayer: ov.querySelector('.ov-lock'),
         flashLayer: ov.querySelector('.ov-flash'),
         hoverLayer: ov.querySelector('.ov-hover'),
         activeLayer: ov.querySelector('.ov-active'),
         linkLayer: ov.querySelector('.ov-link'),
       };
+    }
+
+    function renderPdfAuthorOverlays() {
+      const hasAny = Boolean(authorEditsState.enabled && (authorEditsState.authors || []).length > 0);
+      viewer.querySelectorAll('.page-card').forEach(card => {
+        const pg = Number(card.dataset.page);
+        const ov = card.querySelector('.page-overlay');
+        if (!ov) return;
+        const { authorLayer } = ensureOverlayLayers(ov);
+        if (!authorLayer) return;
+        authorLayer.textContent = '';
+        if (!hasAny) return;
+        const regs = regionsByPage[pg] || [];
+        regs.forEach(r => {
+          const item = itemById[r.id];
+          if (!item) return;
+          const attrs = getAuthorAttributionForItem(item);
+          if (!attrs.length) return;
+          const primary = attrs[0];
+          const wash = document.createElement('div');
+          wash.className = 'pdf-author-wash';
+          wash.style.left = (r.rect[0] * 100) + '%';
+          wash.style.top = (r.rect[1] * 100) + '%';
+          wash.style.width = ((r.rect[2] - r.rect[0]) * 100) + '%';
+          wash.style.height = ((r.rect[3] - r.rect[1]) * 100) + '%';
+          wash.style.background = hexToRgba(primary.color, 0.11);
+          authorLayer.appendChild(wash);
+
+          const bar = document.createElement('div');
+          bar.className = 'pdf-author-bar';
+          bar.style.left = Math.max(0.15, (r.rect[0] * 100 - 1.15)) + '%';
+          bar.style.top = (r.rect[1] * 100) + '%';
+          bar.style.height = ((r.rect[3] - r.rect[1]) * 100) + '%';
+          if (attrs.length === 1) {
+            bar.style.background = primary.color;
+          } else {
+            const stops = attrs.slice(0, 4).map((a, idx, arr) => {
+              const p0 = Math.round((idx / arr.length) * 100);
+              const p1 = Math.round(((idx + 1) / arr.length) * 100);
+              return `${a.color} ${p0}% ${p1}%`;
+            });
+            bar.style.background = `linear-gradient(to bottom, ${stops.join(', ')})`;
+          }
+          const summary = attrs.map(a => `● ${a.user} (${a.count}行)`).join(' · ');
+          bar.title = `${summary} · 点击跳源码定位`;
+          bar.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            jumpToAuthorLocation(primary.user, primary.file, primary.firstLine, primary.firstLine, true);
+          });
+          authorLayer.appendChild(bar);
+        });
+      });
     }
 
     function renderPdfLockOverlays() {
@@ -7866,6 +8389,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function renderPdfOverlays() {
       renderPdfLockOverlays();
+      renderPdfAuthorOverlays();
       renderPdfHoverOverlays();
       renderPdfActiveOverlays();
     }
@@ -8673,6 +9197,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       const relLower = String(currentTex.tex_rel || currentTex.tex || '').toLowerCase();
       const isBib = relLower.endsWith('.bib');
+      const authorLineMap = authorEditsState.enabled ? getAuthorLineMapForFile(currentTex.tex_rel || currentTex.tex || '').map : null;
       const lines = val.split('\n');
       const frag = document.createDocumentFragment();
       for (let idx = 0; idx < lines.length; idx++) {
@@ -8681,6 +9206,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         let cls = 'tex-hl-line';
         if (lnNo === activeTexCursorLine) cls += ' is-active-line';
         if (currentTexErrorLines.has(lnNo)) cls += ' is-err-line';
+        const aEnt = authorLineMap && authorLineMap[String(lnNo)];
+        if (aEnt && aEnt.color) {
+          cls += ' has-author';
+          row.style.setProperty('--author-bg', hexToRgba(aEnt.color, 0.12));
+        }
         row.className = cls;
         tokenizeTexLineInto(row, lines[idx], isBib);
         frag.appendChild(row);
@@ -8740,6 +9270,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
       }
 
+      const authorLineMap = authorEditsState.enabled ? getAuthorLineMapForFile((currentTex && (currentTex.tex_rel || currentTex.tex)) || '').map : null;
       const gFrag = document.createDocumentFragment();
       for (let i = 1; i <= nLines; i++) {
         const div = document.createElement('div');
@@ -8747,9 +9278,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (currentTexErrorLines.has(i)) cls += ' is-err-line';
         else if (i >= spanS && i <= spanE) cls += ' is-span-line';
         else if (lockedLines.has(i)) cls += ' is-locked-line';
+        const aEnt = authorLineMap && authorLineMap[String(i)];
+        if (aEnt && aEnt.color) {
+          cls += ' has-author';
+          div.style.setProperty('--author-col', aEnt.color);
+          div.style.setProperty('--author-bg', hexToRgba(aEnt.color, 0.14));
+        }
         div.className = cls;
         div.dataset.line = String(i);
-        div.title = `双击第 ${i} 行 SyncTeX 正向跳转 PDF`;
+        div.title = aEnt && aEnt.user
+          ? `● ${aEnt.user} 修改了第 ${i} 行（双击 SyncTeX 正向跳转 PDF）`
+          : `双击第 ${i} 行 SyncTeX 正向跳转 PDF`;
         if (heights) {
           div.style.height = `${heights[i - 1]}px`;
         }
@@ -10775,7 +11314,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       diffPdfState = { ...info, active: true, prevPage: prevPg };
       if (diffPdfBanner && diffPdfBannerText) {
         const wordsTag = `+${info.added_words || 0} / -${info.deleted_words || 0} 词`;
-        diffPdfBannerText.textContent = `📑 修订对比 PDF (${info.rev_a} → ${info.rev_b} · ${wordsTag} · ${info.page_count} 页 · ${info.diff_engine || 'diff'})`;
+        const authorList = (info.multi_author && Array.isArray(info.authors) && info.authors.length)
+          ? ` · 作者: ${info.authors.map(a => a.user).join(', ')}`
+          : '';
+        const iconLabel = info.multi_author ? '🎨 多人分色修订 PDF' : '📑 修订对比 PDF';
+        diffPdfBannerText.textContent = `${iconLabel} (${info.rev_a} → ${info.rev_b}${authorList} · ${wordsTag} · ${info.page_count} 页 · ${info.diff_engine || 'diff'})`;
         diffPdfBanner.classList.add('open');
       }
       const w = computePageWidth();
@@ -10842,30 +11385,32 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       showToast('已返回原论文 PDF 视图');
     }
 
-    async function runBuildDiffPdf() {
-      const ra = histRevASelect?.value;
-      const rb = histRevBSelect?.value || 'WORKTREE';
-      if (!ra) { showToast('请先选择旧版本 (Base)'); return; }
-      if (histDiffPdfBtn) {
-        histDiffPdfBtn.disabled = true;
-        histDiffPdfBtn.textContent = '⏳ 生成 Diff PDF 中...';
-      }
+    async function runBuildDiffPdf(multiAuthor = false) {
+      const ra = (histRevASelect && histRevASelect.value) ? histRevASelect.value : 'HEAD~1';
+      const rb = (histRevBSelect && histRevBSelect.value) ? histRevBSelect.value : 'WORKTREE';
+      const isMulti = Boolean(multiAuthor);
+      const activeBtn = isMulti ? (histMultiAuthorDiffBtn || authorDiffPdfBtn) : histDiffPdfBtn;
+      const origLabel = activeBtn ? activeBtn.textContent : '';
+      if (histDiffPdfBtn) histDiffPdfBtn.disabled = true;
+      if (histMultiAuthorDiffBtn) histMultiAuthorDiffBtn.disabled = true;
+      if (authorDiffPdfBtn) authorDiffPdfBtn.disabled = true;
+      if (activeBtn) activeBtn.textContent = isMulti ? '⏳ 生成分色 PDF...' : '⏳ 生成 Diff PDF 中...';
       liveDot.classList.add('updating');
-      showToast(`正在对比 ${ra} → ${rb} 并编译审阅 Diff PDF（约 10–30 秒）...`);
+      showToast(`正在对比 ${ra} → ${rb} 并编译${isMulti ? '多人分色' : '审阅'} Diff PDF（约 10–30 秒）...`);
       try {
         const chosenEngine = (texEngineSelect && texEngineSelect.value) ? texEngineSelect.value : (texEngine || 'auto');
         let res;
         if (IS_MCP_APP) {
           res = await MCP_BRIDGE.callTool(
             'app_build_diff_pdf',
-            { rev_a: ra, rev_b: rb, engine: chosenEngine, pdf_path: currentPdfPath || undefined, file: currentFile || undefined, zh_path: currentZhPath || undefined },
+            { rev_a: ra, rev_b: rb, engine: chosenEngine, multi_author: isMulti, pdf_path: currentPdfPath || undefined, file: currentFile || undefined, zh_path: currentZhPath || undefined },
             10,
           );
         } else {
           const httpRes = await fetch('/api/diff_pdf', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
-            body: JSON.stringify({ file: currentFile, rev_a: ra, rev_b: rb, engine: chosenEngine }),
+            body: JSON.stringify({ file: currentFile, rev_a: ra, rev_b: rb, engine: chosenEngine, multi_author: isMulti }),
           });
           res = await httpRes.json();
         }
@@ -10874,17 +11419,31 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (histDiffSummary) histDiffSummary.textContent = `❌ ${res?.error || '生成失败'}`;
           return;
         }
+        const aTag = (isMulti && Array.isArray(res.authors) && res.authors.length)
+          ? `，作者：${res.authors.map(a => a.user).join(' / ')}`
+          : '';
         if (histDiffSummary) {
-          histDiffSummary.textContent = `✅ Diff PDF 已生成（+${res.added_words || 0} / -${res.deleted_words || 0} 词，${res.page_count} 页，耗时 ${res.elapsed_sec}s，引擎 ${res.diff_engine}）`;
+          histDiffSummary.textContent = `✅ ${isMulti ? '多人分色' : ''}Diff PDF 已生成（+${res.added_words || 0} / -${res.deleted_words || 0} 词${aTag}，${res.page_count} 页，耗时 ${res.elapsed_sec}s，引擎 ${res.diff_engine}）`;
         }
         enterDiffPdfMode(res);
-        showToast(`✅ Diff PDF 已就绪（${res.page_count} 页，+${res.added_words}/-${res.deleted_words} 词）`);
+        showToast(`✅ ${isMulti ? '多人分色' : ''}Diff PDF 已就绪（${res.page_count} 页${aTag}，+${res.added_words}/-${res.deleted_words} 词）`);
       } catch (e) {
         showToast('生成 Diff PDF 异常: ' + (e?.message || e));
       } finally {
         if (histDiffPdfBtn) {
           histDiffPdfBtn.disabled = false;
           histDiffPdfBtn.textContent = '📑 生成审阅 Diff PDF';
+        }
+        if (histMultiAuthorDiffBtn) {
+          histMultiAuthorDiffBtn.disabled = false;
+          histMultiAuthorDiffBtn.textContent = '🎨 多人分色 PDF';
+        }
+        if (authorDiffPdfBtn) {
+          authorDiffPdfBtn.disabled = false;
+          authorDiffPdfBtn.textContent = '🎨 分色PDF';
+        }
+        if (activeBtn && origLabel && activeBtn !== histDiffPdfBtn && activeBtn !== histMultiAuthorDiffBtn && activeBtn !== authorDiffPdfBtn) {
+          activeBtn.textContent = origLabel;
         }
         setTimeout(() => liveDot.classList.remove('updating'), 350);
       }
@@ -12306,6 +12865,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (item.is_todo) card.classList.add('is-todo');
         if (isLocked) card.classList.add('is-locked');
         if (isPicked) card.classList.add('is-picked');
+        const itemAuthors = getAuthorAttributionForItem(item);
+        if (itemAuthors.length > 0) {
+          card.classList.add('has-author');
+          card.style.setProperty('--card-author-col', itemAuthors[0].color);
+        }
 
         const metaRow = document.createElement('div');
         metaRow.className = 'zh-card-meta';
@@ -12345,6 +12909,31 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           todoBadge.className = 'badge badge-todo';
           todoBadge.textContent = 'TODO';
           metaRow.appendChild(todoBadge);
+        }
+
+        if (itemAuthors.length > 0) {
+          const primaryA = itemAuthors[0];
+          const aPill = document.createElement('span');
+          aPill.className = 'zh-card-author-pill';
+          aPill.style.setProperty('--card-author-border', hexToRgba(primaryA.color, 0.55));
+          aPill.style.setProperty('--card-author-bg', hexToRgba(primaryA.color, 0.14));
+          itemAuthors.slice(0, 3).forEach(a => {
+            const dot = document.createElement('span');
+            dot.className = 'author-dot';
+            dot.style.background = a.color;
+            aPill.appendChild(dot);
+          });
+          const aTxt = document.createElement('span');
+          aTxt.textContent = itemAuthors.length === 1
+            ? `${primaryA.user} 改了 ${primaryA.count} 行`
+            : itemAuthors.slice(0, 2).map(a => `${a.user}(${a.count})`).join(' · ') + (itemAuthors.length > 2 ? '…' : '');
+          aPill.appendChild(aTxt);
+          aPill.title = itemAuthors.map(a => `● ${a.user} 修改了 ${a.count} 行`).join('\n') + '\n点击跳源码定位';
+          aPill.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            jumpToAuthorLocation(primaryA.user, primaryA.file, primaryA.firstLine, primaryA.firstLine, true);
+          });
+          metaRow.appendChild(aPill);
         }
 
         const copyBtn = document.createElement('button');
@@ -12721,6 +13310,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         rebuildTexJumpDropdown();
         scheduleRenderTexGutter(60);
         renderPdfOverlays();
+        if (!isAuto) loadAuthorEdits('get', true);
         if (isAuto && textUpdated && zh.available) showToast(`已同步更新中文对照 (${zh.mtime_str})`);
       }
     }
@@ -13658,7 +14248,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
     if (histRefreshBtn) histRefreshBtn.onclick = () => loadHistoryTimeline(false);
     if (histCompareBtn) histCompareBtn.onclick = () => runHistoryCompare();
-    if (histDiffPdfBtn) histDiffPdfBtn.onclick = () => runBuildDiffPdf();
+    if (histDiffPdfBtn) histDiffPdfBtn.onclick = () => runBuildDiffPdf(false);
+    if (histMultiAuthorDiffBtn) histMultiAuthorDiffBtn.onclick = () => runBuildDiffPdf(true);
     if (texTreeToggleBtn) {
       texTreeToggleBtn.onclick = () => {
         texTreeVisible = !texTreeVisible;
@@ -14042,6 +14633,54 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         pdfLockMarkBtn.classList.toggle('active', showPdfLockMarks);
         renderPdfLockOverlays();
         showToast(showPdfLockMarks ? '已开启左侧 PDF 细锁边条' : '已隐藏左侧 PDF 锁标（保持纯净 PDF 排版视图）');
+      };
+    }
+    if (authorColorBtn) {
+      authorColorBtn.classList.toggle('active', authorEditsState.enabled);
+      authorColorBtn.onclick = () => {
+        const hasAuthors = (authorEditsState.authors || []).length > 0;
+        if (authorEditsState.enabled && !hasAuthors && !authorEditsState.pinned) {
+          authorEditsState.pinned = true;
+          renderAuthorLegendBar();
+          loadAuthorEdits('get', true);
+          showToast('🎨 已展开多人改动着色栏：协同编辑自动分色，或点击「⎇ 按Git作者」查看 Git 作者分色');
+          return;
+        }
+        authorEditsState.enabled = !authorEditsState.enabled;
+        authorEditsState.pinned = authorEditsState.enabled;
+        safeStorageSet('paper_author_colors', authorEditsState.enabled ? '1' : '0');
+        refreshAuthorAttributionViews();
+        if (authorEditsState.enabled && !hasAuthors) loadAuthorEdits('get', true);
+        showToast(authorEditsState.enabled ? '🎨 已开启多人改动分色视图' : '已暂时隐藏多人改动分色（保持纯净排版视图）');
+      };
+    }
+    if (authorModeCollabBtn) {
+      authorModeCollabBtn.onclick = () => {
+        authorEditsState.enabled = true;
+        authorEditsState.pinned = true;
+        loadAuthorEdits('get', false);
+      };
+    }
+    if (authorModeGitBtn) {
+      authorModeGitBtn.onclick = () => {
+        authorEditsState.enabled = true;
+        authorEditsState.pinned = true;
+        loadAuthorEdits('git_blame', false);
+      };
+    }
+    if (authorDiffPdfBtn) {
+      authorDiffPdfBtn.onclick = () => runBuildDiffPdf(true);
+    }
+    if (authorClearBtn) {
+      authorClearBtn.onclick = () => loadAuthorEdits('clear', false);
+    }
+    if (authorLegendHideBtn) {
+      authorLegendHideBtn.onclick = () => {
+        authorEditsState.enabled = false;
+        authorEditsState.pinned = false;
+        safeStorageSet('paper_author_colors', '0');
+        refreshAuthorAttributionViews();
+        showToast('已隐藏多人改动分色（可再次点工具栏「🎨 改动着色」开启）');
       };
     }
     if (lockMenuBtn && lockPopover) {
@@ -15070,6 +15709,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (msg.inviteLinks && !(typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running && lanRoomState.links_by_ip)) {
           collabState.inviteLinks = msg.inviteLinks;
         }
+        if (msg.edits) applyAuthorEditsPayload(msg.edits);
         collabUpdateUi();
         if (currentTex && currentTex.available) collabJoinActiveFile();
       } else if (type === 'presence') {
@@ -15138,6 +15778,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabUpdateUi();
       } else if (type === 'comments_updated') {
         if (typeof loadComments === 'function') loadComments(true);
+      } else if (type === 'edits_updated') {
+        if (msg.edits && authorEditsState.source !== 'git_blame') {
+          applyAuthorEditsPayload(msg.edits);
+        }
       } else if (type === 'pdf_updated') {
         if (!diffPdfState || !diffPdfState.active) {
           loadMeta(true, true);
@@ -15921,6 +16565,19 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 pdf_path = resolve_pdf(file_param)
                 data = get_diff_pdf_meta_for(pdf_path)
                 self._send_json(200, data)
+            elif parsed.path == "/api/edits":
+                pdf_path = resolve_pdf(file_param)
+                act = qs.get("action", ["get"])[0]
+                if act not in ("get", "git_blame"):
+                    act = "get"
+                data = manage_edits_for(
+                    pdf_path,
+                    action=act,
+                    rel_path=qs.get("rel", [None])[0],
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, data)
             elif parsed.path == "/api/lan_room":
                 try:
                     pdf_path = resolve_pdf(file_param)
@@ -15983,7 +16640,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/lan_room"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/lan_room"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -16129,6 +16786,19 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     rev_a=str(payload.get("rev_a") or "HEAD~1"),
                     rev_b=str(payload.get("rev_b") or "WORKTREE"),
                     engine=str(payload.get("engine") or "auto"),
+                    multi_author=bool(payload.get("multi_author")),
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/edits":
+                pdf_path = resolve_pdf(file_param)
+                out = manage_edits_for(
+                    pdf_path,
+                    action=str(payload.get("action") or "get"),
+                    rel_path=payload.get("rel_path"),
                     explicit_zh=EXPLICIT_ZH_PATH,
                     default_file=DEFAULT_FILE or None,
                 )

@@ -373,6 +373,7 @@ export async function startCollabServer({
         const resObj = engine.applyClientOp(rel, Number(msg.baseRev), msg.op, {
           clientId,
           user: client.user,
+          color: client.color,
         });
         if (!resObj.ok) {
           ws.send({
@@ -394,9 +395,15 @@ export async function startCollabServer({
               op: resObj.op,
               clientId,
               user: client.user,
+              color: client.color,
             },
             clientId,
           );
+          engine.broadcast({
+            type: 'edits_updated',
+            file: resObj.relPath,
+            edits: engine.getEditsSummary(),
+          });
         }
       } catch (err) {
         ws.send({ type: 'error', message: String(err?.message || err) });
@@ -524,7 +531,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.6.4',
+        version: '0.7.0',
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',
@@ -694,6 +701,7 @@ export async function startCollabServer({
               color: client.color,
               sandboxMode,
               members: engine.listPresence(),
+              edits: engine.getEditsSummary(),
               inviteLinks: registry.buildInviteLinks(room, origin, role),
             });
             engine.broadcast({ type: 'presence', members: engine.listPresence() }, clientId);
@@ -734,6 +742,37 @@ export async function startCollabServer({
             return;
           }
           sendJson(res, 400, { ok: false, error: `Unknown relay action: ${action}` });
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+
+      // 2c. Per-Author Edit Attribution Ledger (/r/<roomId>/api/edits)
+      if (subPath === '/api/edits' && (req.method === 'GET' || req.method === 'POST')) {
+        try {
+          if (req.method === 'GET') {
+            sendJson(res, 200, engine.getEditsSummary());
+            return;
+          }
+          const raw = await readBody(req, 1024 * 1024);
+          const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+          const action = String(data.action || 'get').trim().toLowerCase();
+          if (action === 'get') {
+            sendJson(res, 200, engine.getEditsSummary());
+            return;
+          }
+          if (action === 'clear') {
+            if (!roleAtLeast(role, 'editor')) {
+              sendJson(res, 403, { ok: false, error: `权限不足：当前角色 '${role}' 无法清空改动着色记录（需要 editor）` });
+              return;
+            }
+            const summary = engine.clearEdits(String(data.rel_path || '').trim());
+            engine.broadcast({ type: 'edits_updated', file: String(data.rel_path || ''), edits: summary });
+            sendJson(res, 200, summary);
+            return;
+          }
+          sendJson(res, 400, { ok: false, error: `Unknown edits action: ${action}` });
         } catch (err) {
           sendJson(res, 500, { ok: false, error: String(err?.message || err) });
         }
@@ -787,6 +826,11 @@ export async function startCollabServer({
                 rev: commitRes.rev,
                 content: commitRes.content,
                 reason: `${user} 合并提交了个人草稿`,
+              });
+              engine.broadcast({
+                type: 'edits_updated',
+                file: commitRes.relPath,
+                edits: engine.getEditsSummary(),
               });
             }
             sendJson(res, commitRes.ok ? 200 : 409, commitRes);
@@ -901,7 +945,7 @@ export async function startCollabServer({
           }
 
           // Flush OT edits before reading/compiling/diffing/git-syncing
-          if (['app_compile_tex', 'app_git_sync', 'app_git_history', 'app_build_diff_pdf', 'app_get_tex'].includes(toolName)) {
+          if (['app_compile_tex', 'app_git_sync', 'app_git_history', 'app_build_diff_pdf', 'app_get_tex', 'app_edits'].includes(toolName)) {
             engine.flushAll();
           }
 
@@ -946,19 +990,28 @@ export async function startCollabServer({
           if (toolName === 'app_save_tex' && sc && sc.ok) {
             const rel = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
             try {
-              const synced = engine.syncDocFromDisk(rel);
+              const actor = String(body.author || role || 'Editor').trim();
+              const synced = engine.syncDocFromDisk(rel, { user: actor });
               if (synced) {
                 engine.broadcast({
                   type: 'doc_sync',
                   file: rel,
                   rev: synced.rev,
                   content: synced.content,
-                  reason: '远端保存了源文件',
+                  reason: `${actor} 保存了源文件`,
+                });
+                engine.broadcast({
+                  type: 'edits_updated',
+                  file: rel,
+                  edits: engine.getEditsSummary(),
                 });
               }
             } catch {
               // ignore if file wasn't open in OT map yet
             }
+          } else if (toolName === 'app_edits' && sc && sc.ok && String(check.scopedArgs.action || '') === 'clear') {
+            engine.edits = engine._loadEdits();
+            engine.broadcast({ type: 'edits_updated', file: '', edits: engine.getEditsSummary() });
           } else if (toolName === 'app_compile_tex' && sc && sc.ok) {
             engine.broadcast({ type: 'pdf_updated', by: role, ts: Date.now() });
           } else if (toolName === 'app_comments' && sc && sc.ok) {
@@ -1031,6 +1084,7 @@ export async function startCollabServer({
         color: client.color,
         sandboxMode,
         members: engine.listPresence(),
+        edits: engine.getEditsSummary(),
         inviteLinks: registry.buildInviteLinks(room, origin, role),
       });
       engine.broadcast({ type: 'presence', members: engine.listPresence() }, clientId);

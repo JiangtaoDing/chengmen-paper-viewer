@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.6.4")
+        self.assertEqual(pj["version"], "0.7.0")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -190,7 +190,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "app_select_paper", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
-                "app_comments", "app_git_history", "app_build_diff_pdf", "app_get_diff_page_svg", "app_lan_room", "app_collab_proxy",
+                "app_comments", "app_git_history", "app_build_diff_pdf", "app_edits", "app_get_diff_page_svg", "app_lan_room", "app_collab_proxy",
                 "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
                 "app_update_locks", "app_get_state", "app_save_state",
             }
@@ -1245,6 +1245,95 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 except OSError:
                     pass
                 proc.wait(timeout=8)
+
+    def test_v070_app_edits_and_multi_author_diff_pdf_tools(self) -> None:
+        """Verify v0.7.0 app_edits (get / git_blame / clear) and multi_author app_build_diff_pdf."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir()
+            pdf = pdir / "main.pdf"
+            tex = pdir / "main.tex"
+            _make_sample_pdf(pdf)
+            tex.write_text(
+                "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nBaseline alpha sentence.\n\\end{document}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "config", "user.name", "Alice"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "config", "user.email", "alice@example.com"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "add", "main.tex"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "Alice baseline"], cwd=str(pdir), check=True)
+
+            # Second commit by Bob adding a new line
+            tex.write_text(
+                "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nBaseline alpha sentence.\nBob added empirical verification.\n\\end{document}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "config", "user.name", "Bob"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "config", "user.email", "bob@example.com"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "add", "main.tex"], cwd=str(pdir), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "Bob empirical line"], cwd=str(pdir), check=True)
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            # 1. git_blame via app_edits discovers BOTH Alice and Bob with distinct colors
+            r_blame = srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "app_edits", "arguments": {"action": "git_blame", "pdf_path": str(pdf)}},
+            })
+            assert r_blame is not None and not r_blame["result"]["isError"]
+            sc = r_blame["result"]["structuredContent"]
+            self.assertTrue(sc["ok"])
+            self.assertEqual(sc["source"], "git_blame")
+            names = {a["user"] for a in sc["authors"]}
+            self.assertEqual(names, {"Alice", "Bob"})
+            colors = {a["color"] for a in sc["authors"]}
+            self.assertEqual(len(colors), 2)
+
+            # 2. Collab ledger persistence read & clear via app_edits
+            ep = pdir / ".paper_viewer" / "main.edits.json"
+            ep.parent.mkdir(parents=True, exist_ok=True)
+            ep.write_text(json.dumps({
+                "version": 1,
+                "authorColors": {"Alice": "#6aa1ff"},
+                "files": {"main.tex": {"4": {"user": "Alice", "color": "#6aa1ff", "ts": 1, "rev": 1}}},
+            }), encoding="utf-8")
+            r_get = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "app_edits", "arguments": {"action": "get", "pdf_path": str(pdf)}},
+            })
+            assert r_get is not None
+            self.assertEqual(r_get["result"]["structuredContent"]["authors"][0]["user"], "Alice")
+
+            r_clr = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "app_edits", "arguments": {"action": "clear", "pdf_path": str(pdf)}},
+            })
+            assert r_clr is not None
+            self.assertEqual(r_clr["result"]["structuredContent"]["authors"], [])
+
+            # 3. Multi-author Diff PDF compilation (when pdflatex is present)
+            import shutil as _shutil
+            if _shutil.which("pdflatex"):
+                r_diff = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "app_build_diff_pdf",
+                        "arguments": {
+                            "pdf_path": str(pdf),
+                            "rev_a": "HEAD~1",
+                            "rev_b": "WORKTREE",
+                            "multi_author": True,
+                        },
+                    },
+                })
+                assert r_diff is not None and not r_diff["result"]["isError"]
+                dsc = r_diff["result"]["structuredContent"]
+                self.assertTrue(dsc["ok"], f"multi_author diff PDF failed: {dsc}")
+                self.assertTrue(dsc["multi_author"])
+                self.assertEqual(dsc["diff_engine"], "python-multi-author-diff")
+                self.assertTrue(any(a["user"] == "Bob" for a in dsc["authors"]))
+                self.assertGreaterEqual(dsc["page_count"], 1)
 
 
 if __name__ == "__main__":

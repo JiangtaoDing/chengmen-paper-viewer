@@ -31,12 +31,17 @@ _PROTECTED_ENV_NAMES = frozenset({
     "equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*",
     "eqnarray", "eqnarray*", "split", "verbatim", "lstlisting", "minted", "tikzpicture",
     "algorithm", "algorithmic", "tabular", "tabular*", "tabularx", "array", "matrix",
-    "bmatrix", "pmatrix", "cases",
+    "bmatrix", "pmatrix", "cases", "table", "table*", "figure", "figure*",
+    "sidewaystable", "sidewaystable*", "wrapfigure", "wraptable", "tcolorbox",
 })
 
 
 def _now_str() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _safe_git_rev(rev: str, *, allow_worktree: bool = False) -> str:
@@ -538,6 +543,63 @@ def _read_tex_at_rev(work_dir: Path, repo_root: Path | None, rel_path: str, rev:
     return None
 
 
+def flatten_tex_with_origins(
+    work_dir: Path,
+    repo_root: Path | None,
+    root_rel: str,
+    rev: str,
+    *,
+    _seen: set[str] | None = None,
+) -> tuple[str, list[tuple[str, int]]]:
+    """Recursively expand \\input / \\include while tracking (rel_path, 1-based line_no) for every output line."""
+    seen = set(_seen or set())
+    norm = root_rel.strip().replace("\\", "/")
+    if norm in seen or len(seen) > 80:
+        return "", []
+    seen.add(norm)
+    resolved_rel = norm
+    if not resolved_rel.lower().endswith(".tex"):
+        if _read_tex_at_rev(work_dir, repo_root, resolved_rel + ".tex", rev) is not None:
+            resolved_rel = resolved_rel + ".tex"
+    text = _read_tex_at_rev(work_dir, repo_root, resolved_rel, rev)
+    if text is None:
+        return "", []
+    out_lines: list[str] = []
+    origins: list[tuple[str, int]] = []
+    for line_no, ln in enumerate(text.splitlines(), start=1):
+        stripped = ln.lstrip()
+        if stripped.startswith("%"):
+            out_lines.append(ln)
+            origins.append((resolved_rel, line_no))
+            continue
+        m = _INPUT_CMD_RE.match(ln)
+        if m:
+            child_target = m.group(3).strip()
+            trailing = m.group(4) or ""
+            if not trailing.strip() or trailing.strip().startswith("%"):
+                child_txt, child_orig = flatten_tex_with_origins(
+                    work_dir, repo_root, child_target, rev, _seen=seen,
+                )
+                if child_txt:
+                    child_lines = child_txt.splitlines()
+                    if m.group(2) == "include":
+                        out_lines.append("\\clearpage")
+                        origins.append((resolved_rel, line_no))
+                    out_lines.append(f"% >>> BEGIN {child_target}")
+                    origins.append((resolved_rel, line_no))
+                    out_lines.extend(child_lines)
+                    origins.extend(child_orig[: len(child_lines)])
+                    out_lines.append(f"% <<< END {child_target}")
+                    origins.append((resolved_rel, line_no))
+                    if m.group(2) == "include":
+                        out_lines.append("\\clearpage")
+                        origins.append((resolved_rel, line_no))
+                    continue
+        out_lines.append(ln)
+        origins.append((resolved_rel, line_no))
+    return "\n".join(out_lines) + "\n", origins
+
+
 def flatten_tex_at_rev(
     work_dir: Path,
     repo_root: Path | None,
@@ -547,38 +609,8 @@ def flatten_tex_at_rev(
     _seen: set[str] | None = None,
 ) -> str:
     """Recursively expand top-level \\input / \\include files at a given Git rev or WORKTREE."""
-    seen = set(_seen or set())
-    norm = root_rel.strip().replace("\\", "/")
-    if norm in seen or len(seen) > 80:
-        return ""
-    seen.add(norm)
-    text = _read_tex_at_rev(work_dir, repo_root, norm, rev)
-    if text is None:
-        return ""
-    out_lines: list[str] = []
-    for ln in text.splitlines():
-        stripped = ln.lstrip()
-        if stripped.startswith("%"):
-            out_lines.append(ln)
-            continue
-        m = _INPUT_CMD_RE.match(ln)
-        if m:
-            child_target = m.group(3).strip()
-            trailing = m.group(4) or ""
-            # Avoid expanding if trailing is not just whitespace/comment
-            if not trailing.strip() or trailing.strip().startswith("%"):
-                child_txt = flatten_tex_at_rev(work_dir, repo_root, child_target, rev, _seen=seen)
-                if child_txt:
-                    if m.group(2) == "include":
-                        out_lines.append("\\clearpage")
-                    out_lines.append(f"% >>> BEGIN {child_target}")
-                    out_lines.append(child_txt)
-                    out_lines.append(f"% <<< END {child_target}")
-                    if m.group(2) == "include":
-                        out_lines.append("\\clearpage")
-                    continue
-        out_lines.append(ln)
-    return "\n".join(out_lines) + "\n"
+    txt, _orig = flatten_tex_with_origins(work_dir, repo_root, root_rel, rev, _seen=_seen)
+    return txt
 
 
 _DIFF_PREAMBLE_SNIPPET = r"""
@@ -615,10 +647,21 @@ _UNSAFE_WRAP_CMD_RE = re.compile(
 )
 
 
+def _ends_with_odd_backslashes(s: str) -> bool:
+    n = 0
+    i = len(s) - 1
+    while i >= 0 and s[i] == "\\":
+        n += 1
+        i -= 1
+    return (n % 2) == 1
+
+
 def _is_safe_prose_chunk(chunk: str) -> bool:
     if not chunk or not chunk.strip():
         return False
     if "%" in chunk or "&" in chunk or "\\\\" in chunk or "\n\n" in chunk:
+        return False
+    if _ends_with_odd_backslashes(chunk):
         return False
     if _UNSAFE_WRAP_CMD_RE.search(chunk):
         return False
@@ -643,7 +686,7 @@ def _is_safe_prose_chunk(chunk: str) -> bool:
     return depth == 0 and (dollars % 2 == 0)
 
 
-def _diff_prose_text(old_text: str, new_text: str) -> tuple[str, int, int]:
+def _diff_prose_text(old_text: str, new_text: str, *, add_macro: str = "CMadd") -> tuple[str, int, int]:
     """Word-level LaTeX-safe diff between two prose blocks, returning (marked_tex, add_words, del_words)."""
     if old_text == new_text:
         return new_text, 0, 0
@@ -662,6 +705,10 @@ def _diff_prose_text(old_text: str, new_text: str) -> tuple[str, int, int]:
         lead = raw[: len(raw) - len(raw.lstrip())]
         trail = raw[len(raw.rstrip()):]
         core = raw.strip()
+        # Preserve LaTeX control-space (`\ `) such as `vs.\ ` so `\` never escapes the closing `}`!
+        if _ends_with_odd_backslashes(core) and trail.startswith(" "):
+            core = core + " "
+            trail = trail[1:]
         if _is_safe_prose_chunk(core):
             out.append(f"{lead}\\{macro}{{{core}}}{trail}")
         else:
@@ -669,7 +716,7 @@ def _diff_prose_text(old_text: str, new_text: str) -> tuple[str, int, int]:
             for tk in _LATEX_WORD_TOKEN_RE.findall(raw):
                 if tk.strip() and _is_safe_prose_chunk(tk) and not tk.startswith("\\"):
                     out.append(f"\\{macro}{{{tk}}}")
-                elif macro == "CMadd":
+                elif macro.startswith("CMadd"):
                     out.append(tk)
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -678,7 +725,7 @@ def _diff_prose_text(old_text: str, new_text: str) -> tuple[str, int, int]:
         elif tag == "insert":
             seg = "".join(new_toks[j1:j2])
             add_w += len(re.findall(r"[A-Za-z0-9]+", seg))
-            _emit_wrapped("CMadd", seg)
+            _emit_wrapped(add_macro, seg)
         elif tag == "delete":
             seg = "".join(old_toks[i1:i2])
             del_w += len(re.findall(r"[A-Za-z0-9]+", seg))
@@ -689,7 +736,7 @@ def _diff_prose_text(old_text: str, new_text: str) -> tuple[str, int, int]:
             del_w += len(re.findall(r"[A-Za-z0-9]+", dseg))
             add_w += len(re.findall(r"[A-Za-z0-9]+", aseg))
             _emit_wrapped("CMdel", dseg)
-            _emit_wrapped("CMadd", aseg)
+            _emit_wrapped(add_macro, aseg)
 
     return "".join(out), add_w, del_w
 
@@ -749,7 +796,7 @@ def _split_latex_body_blocks(body: str) -> list[tuple[str, str]]:
     return blocks
 
 
-def _diff_heading_line(old_ln: str, new_ln: str) -> tuple[str, int, int]:
+def _diff_heading_line(old_ln: str, new_ln: str, *, add_macro: str = "CMadd") -> tuple[str, int, int]:
     """Diff inside the balanced `{...}` of a heading command safely."""
     if old_ln == new_ln:
         return new_ln, 0, 0
@@ -757,20 +804,102 @@ def _diff_heading_line(old_ln: str, new_ln: str) -> tuple[str, int, int]:
     m_new = re.match(r"^(\s*\\(?:chapter|section|subsection|subsubsection|paragraph|icmltitle|title)\*?(?:\[[^\]]*\])?\{)(.*)(\}\s*(?:%.*)?\r?\n?)$", new_ln)
     if not m_old or not m_new:
         return new_ln, 0, 0
-    marked, aw, dw = _diff_prose_text(m_old.group(2), m_new.group(2))
+    marked, aw, dw = _diff_prose_text(m_old.group(2), m_new.group(2), add_macro=add_macro)
     return m_new.group(1) + marked + m_new.group(3), aw, dw
 
 
-def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, int]]:
-    """Pure-Python LaTeX-aware word-level Track-Changes diff (zero Perl/ulem dependency)."""
+_AUTHOR_PALETTE_HEX = [
+    "#6aa1ff", "#f59e0b", "#10b981", "#ec4899",
+    "#a78bfa", "#38bdf8", "#fb7185", "#34d399",
+]
+
+
+def _hex_to_print_rgb(hex_color: str) -> str:
+    """Convert UI hex color to a darkened, print-readable LaTeX `r,g,b` triple on white paper."""
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) != 6 or not re.fullmatch(r"[0-9a-fA-F]{6}", h):
+        return "0.00,0.36,0.84"
+    r = int(h[0:2], 16) / 255.0
+    g = int(h[2:4], 16) / 255.0
+    b = int(h[4:6], 16) / 255.0
+    # Darken slightly so pastel UI colors remain crisp and legible on white PDF paper
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    if lum > 0.52:
+        scale = 0.52 / max(lum, 0.01)
+        r *= scale
+        g *= scale
+        b *= scale
+    return f"{r:.2f},{g:.2f},{b:.2f}"
+
+
+def _escape_latex_plain(text: str) -> str:
+    """Escape plain ASCII/UTF-8 text safely for a LaTeX legend label."""
+    s = str(text or "").strip()
+    # Keep printable ASCII / safe characters for pdfLaTeX compatibility
+    ascii_safe = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in s).strip() or "Author"
+    for ch, rep in (
+        ("\\", r"\textbackslash{}"),
+        ("{", r"\{"),
+        ("}", r"\}"),
+        ("_", r"\_"),
+        ("%", r"\%"),
+        ("&", r"\&"),
+        ("#", r"\#"),
+        ("$", r"\$"),
+        ("~", r"\textasciitilde{}"),
+        ("^", r"\textasciicircum{}"),
+    ):
+        ascii_safe = ascii_safe.replace(ch, rep)
+    return ascii_safe[:28]
+
+
+def _build_multi_author_macros(author_macro_specs: list[tuple[str, str, str]]) -> str:
+    """Generate LaTeX macros `\\CMaddA..` for each author `(macro_name, user_name, hex_color)`."""
+    if not author_macro_specs:
+        return _DIFF_PREAMBLE_SNIPPET
+    ulem_defs = [
+        r"  \long\def\CMadd#1{{\color[rgb]{0,0.36,0.84}\uline{#1}}}%",
+        r"  \long\def\CMdel#1{{\color[rgb]{0.78,0.12,0.12}\sout{#1}}}%",
+    ]
+    plain_defs = [
+        r"  \long\def\CMadd#1{{\color[rgb]{0,0.36,0.84}#1}}%",
+        r"  \long\def\CMdel#1{{\color[rgb]{0.78,0.12,0.12}\emph{[\,--\,#1\,]}}}%",
+    ]
+    for macro, _uname, hex_c in author_macro_specs:
+        rgb = _hex_to_print_rgb(hex_c)
+        ulem_defs.append(f"  \\long\\def\\{macro}#1{{{{\\color[rgb]{{{rgb}}}\\uline{{#1}}}}}}%")
+        plain_defs.append(f"  \\long\\def\\{macro}#1{{{{\\color[rgb]{{{rgb}}}#1}}}}%")
+    return (
+        "\n% === Chengmen Multi-Author Track-Changes Macros ===\n"
+        "\\makeatletter\n"
+        "\\@ifpackageloaded{xcolor}{}{\\IfFileExists{xcolor.sty}{\\usepackage{xcolor}}{}}\n"
+        "\\IfFileExists{ulem.sty}{%\n"
+        "  \\usepackage[normalem]{ulem}%\n"
+        + "\n".join(ulem_defs)
+        + "\n}{%\n"
+        + "\n".join(plain_defs)
+        + "\n}\n"
+        "\\makeatother\n"
+    )
+
+
+def build_python_latex_diff(
+    old_tex: str,
+    new_tex: str,
+    *,
+    multi_author: bool = False,
+    line_authors: dict[int, tuple[str, str]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Pure-Python LaTeX-aware word-level Track-Changes diff with optional per-author coloring."""
     doc_re = re.compile(r"\\begin\{document\}")
     end_re = re.compile(r"\\end\{document\}")
     m_new_b = doc_re.search(new_tex)
     m_old_b = doc_re.search(old_tex)
     if not m_new_b or not m_old_b:
-        return new_tex, {"added_words": 0, "deleted_words": 0, "changed_blocks": 0}
+        return new_tex, {"added_words": 0, "deleted_words": 0, "changed_blocks": 0, "authors": []}
 
     preamble = new_tex[: m_new_b.start()]
+    body_start_line_1b = preamble.count("\n") + 1
     new_tail = new_tex[m_new_b.end():]
     old_tail = old_tex[m_old_b.end():]
     m_new_e = end_re.search(new_tail)
@@ -781,6 +910,106 @@ def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, 
 
     old_blocks = _split_latex_body_blocks(old_body)
     new_blocks = _split_latex_body_blocks(new_body)
+
+    # Track exact 1-based line ranges of every block in `new_tex` so we can look up per-author colors
+    new_block_lines: list[tuple[int, int]] = []
+    cur_ln = body_start_line_1b
+    for _kind, btxt in new_blocks:
+        nl = btxt.count("\n")
+        new_block_lines.append((cur_ln, cur_ln + max(0, nl - 1)))
+        cur_ln += nl
+
+    author_macro_map: dict[str, tuple[str, str]] = {}  # user -> (macro, hex_color)
+    author_macro_specs: list[tuple[str, str, str]] = []
+    used_authors: dict[str, dict[str, Any]] = {}
+
+    def _register_author_macro(user: str, color_hint: str) -> str:
+        if user not in author_macro_map:
+            slot = len(author_macro_specs)
+            letter = chr(ord("A") + (slot % 26))
+            macro = f"CMadd{letter}" if slot < 26 else f"CMaddX{letter}"
+            color_hex = color_hint or _AUTHOR_PALETTE_HEX[slot % len(_AUTHOR_PALETTE_HEX)]
+            author_macro_map[user] = (macro, color_hex)
+            author_macro_specs.append((macro, user, color_hex))
+        macro, color_hex = author_macro_map[user]
+        rec = used_authors.setdefault(user, {"user": user, "color": color_hex, "macro": macro, "blocks": 0})
+        rec["blocks"] += 1
+        return macro
+
+    def _macro_for_line(ln_no: int, fallback: str = "CMadd") -> str:
+        if not multi_author or not line_authors:
+            return "CMadd"
+        hit = line_authors.get(ln_no)
+        if not hit:
+            return fallback
+        return _register_author_macro(hit[0], hit[1])
+
+    def _macro_for_new_block(block_idx: int) -> str:
+        if not multi_author or not line_authors:
+            return "CMadd"
+        l_start, l_end = new_block_lines[block_idx]
+        votes: dict[str, tuple[int, str]] = {}
+        for ln_no in range(l_start, l_end + 1):
+            hit = line_authors.get(ln_no)
+            if hit:
+                uname, ucol = hit
+                prev_cnt, prev_col = votes.get(uname, (0, ucol))
+                votes[uname] = (prev_cnt + 1, prev_col or ucol)
+        if not votes:
+            return "CMadd"
+        best_user, (_cnt, best_col) = max(votes.items(), key=lambda kv: kv[1][0])
+        return _register_author_macro(best_user, best_col)
+
+    def _diff_prose_block(otxt: str, ntxt: str, block_idx: int) -> tuple[str, int, int]:
+        if not multi_author or not line_authors:
+            return _diff_prose_text(otxt, ntxt, add_macro="CMadd")
+        l_start, l_end = new_block_lines[block_idx]
+        distinct_users = {
+            line_authors[ln_no][0]
+            for ln_no in range(l_start, l_end + 1)
+            if ln_no in line_authors
+        }
+        if len(distinct_users) <= 1:
+            return _diff_prose_text(otxt, ntxt, add_macro=_macro_for_new_block(block_idx))
+        # Multiple authors edited different lines within the same prose paragraph: diff line-by-line
+        old_lns = otxt.splitlines(keepends=True)
+        new_lns = ntxt.splitlines(keepends=True)
+        lsm = difflib.SequenceMatcher(None, old_lns, new_lns, autojunk=False)
+        pieces: list[str] = []
+        aw_sum = 0
+        dw_sum = 0
+        for ltag, li1, li2, lj1, lj2 in lsm.get_opcodes():
+            if ltag == "equal":
+                pieces.extend(new_lns[lj1:lj2])
+            elif ltag == "insert":
+                for lk in range(lj1, lj2):
+                    mk, aw, _ = _diff_prose_text("", new_lns[lk], add_macro=_macro_for_line(l_start + lk))
+                    pieces.append(mk)
+                    aw_sum += aw
+            elif ltag == "delete":
+                for lk in range(li1, li2):
+                    mk, _, dw = _diff_prose_text(old_lns[lk], "")
+                    pieces.append(mk)
+                    dw_sum += dw
+            elif ltag == "replace":
+                o_sl = old_lns[li1:li2]
+                n_sl = new_lns[lj1:lj2]
+                np_ln = min(len(o_sl), len(n_sl))
+                for k_i in range(np_ln):
+                    mk, aw, dw = _diff_prose_text(o_sl[k_i], n_sl[k_i], add_macro=_macro_for_line(l_start + lj1 + k_i))
+                    pieces.append(mk)
+                    aw_sum += aw
+                    dw_sum += dw
+                for k_i in range(np_ln, len(n_sl)):
+                    mk, aw, _ = _diff_prose_text("", n_sl[k_i], add_macro=_macro_for_line(l_start + lj1 + k_i))
+                    pieces.append(mk)
+                    aw_sum += aw
+                for k_i in range(np_ln, len(o_sl)):
+                    mk, _, dw = _diff_prose_text(o_sl[k_i], "")
+                    pieces.append(mk)
+                    dw_sum += dw
+        return "".join(pieces), aw_sum, dw_sum
+
     old_keys = [b[1].strip() for b in old_blocks]
     new_keys = [b[1].strip() for b in new_blocks]
 
@@ -799,11 +1028,12 @@ def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, 
             for k in range(j1, j2):
                 kind, txt = new_blocks[k]
                 if kind == "prose":
-                    marked, aw, _ = _diff_prose_text("", txt)
+                    marked, aw, _ = _diff_prose_block("", txt, k)
                     total_add += aw
                     out_parts.append(marked)
                 elif kind == "heading":
-                    marked, aw, _ = _diff_heading_line(txt.split("{", 1)[0] + "{}\n", txt)
+                    macro = _macro_for_new_block(k)
+                    marked, aw, _ = _diff_heading_line(txt.split("{", 1)[0] + "{}\n", txt, add_macro=macro)
                     total_add += aw
                     out_parts.append(marked)
                 else:
@@ -828,12 +1058,13 @@ def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, 
                 okind, otxt = old_slice[idx]
                 nkind, ntxt = new_slice[idx]
                 if okind == "prose" and nkind == "prose":
-                    marked, aw, dw = _diff_prose_text(otxt, ntxt)
+                    marked, aw, dw = _diff_prose_block(otxt, ntxt, j1 + idx)
                     total_add += aw
                     total_del += dw
                     out_parts.append(marked)
                 elif okind == "heading" and nkind == "heading":
-                    marked, aw, dw = _diff_heading_line(otxt, ntxt)
+                    macro = _macro_for_new_block(j1 + idx)
+                    marked, aw, dw = _diff_heading_line(otxt, ntxt, add_macro=macro)
                     total_add += aw
                     total_del += dw
                     out_parts.append(marked)
@@ -842,7 +1073,7 @@ def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, 
             for idx in range(n_pair, len(new_slice)):
                 nkind, ntxt = new_slice[idx]
                 if nkind == "prose":
-                    marked, aw, _ = _diff_prose_text("", ntxt)
+                    marked, aw, _ = _diff_prose_block("", ntxt, j1 + idx)
                     total_add += aw
                     out_parts.append(marked)
                 else:
@@ -854,8 +1085,34 @@ def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, 
                     total_del += dw
                     out_parts.append(marked)
 
-    diff_tex = preamble + _DIFF_PREAMBLE_SNIPPET + "\\begin{document}" + "".join(out_parts) + new_epilogue
-    return diff_tex, {"added_words": total_add, "deleted_words": total_del, "changed_blocks": changed_blocks}
+    rendered_body = "".join(out_parts)
+    preamble_snippet = _build_multi_author_macros(author_macro_specs) if (multi_author and author_macro_specs) else _DIFF_PREAMBLE_SNIPPET
+
+    # Inject a compact author color legend cleanly without breaking \twocolumn[...] title blocks
+    if multi_author and author_macro_specs:
+        chips = " \\quad ".join(
+            f"\\{m}{{\\textbf{{{_escape_latex_plain(u)}}}}}"
+            for m, u, _c in author_macro_specs
+        )
+        legend_tex = (
+            "\n{\\noindent\\footnotesize\\textbf{[Revision Colors]} "
+            + chips
+            + " \\quad \\CMdel{Deleted}\\par\\medskip}\n"
+        )
+        if "\\maketitle" in rendered_body:
+            rendered_body = rendered_body.replace("\\maketitle", "\\maketitle" + legend_tex, 1)
+        elif "\\begin{abstract}" in rendered_body:
+            rendered_body = rendered_body.replace("\\begin{abstract}", legend_tex + "\\begin{abstract}", 1)
+        elif not rendered_body.lstrip().startswith("\\twocolumn"):
+            rendered_body = legend_tex + rendered_body
+
+    diff_tex = preamble + preamble_snippet + "\\begin{document}" + rendered_body + new_epilogue
+    return diff_tex, {
+        "added_words": total_add,
+        "deleted_words": total_del,
+        "changed_blocks": changed_blocks,
+        "authors": list(used_authors.values()),
+    }
 
 
 def _latexdiff_is_healthy() -> str | None:
@@ -892,8 +1149,9 @@ def build_diff_pdf_for(
     rev_a: str = "HEAD~1",
     rev_b: str = "WORKTREE",
     engine: str = "auto",
+    multi_author: bool = False,
 ) -> dict[str, Any]:
-    """Build a visual Track-Changes Diff PDF between two Git revisions (or vs WORKTREE)."""
+    """Build a visual Track-Changes Diff PDF (optionally color-coded per collaborator/Git author)."""
     p = Path(pdf_path).resolve()
     root_p = Path(root_tex).resolve()
     work_dir = root_p.parent
@@ -907,9 +1165,23 @@ def build_diff_pdf_for(
     old_flat = flatten_tex_at_rev(work_dir, repo_root, root_p.name, ra)
     if not old_flat.strip():
         return {"ok": False, "error": f"未能从版本 `{ra}` 读取主文件 `{root_p.name}`。"}
-    new_flat = flatten_tex_at_rev(work_dir, repo_root, root_p.name, rb)
+    new_flat, new_origins = flatten_tex_with_origins(work_dir, repo_root, root_p.name, rb)
     if not new_flat.strip():
         return {"ok": False, "error": f"未能从版本 `{rb}` 读取主文件 `{root_p.name}`。"}
+
+    # Build flat-line -> (user, hex_color) attribution map when multi_author is requested
+    flat_line_authors: dict[int, tuple[str, str]] | None = None
+    if multi_author:
+        collab_edits = load_edits(p)
+        blame_edits = git_blame_edits(p, root_p) if repo_root is not None else {"files": {}}
+        c_files = collab_edits.get("files") or {}
+        b_files = blame_edits.get("files") or {}
+        flat_line_authors = {}
+        for flat_idx, (orig_rel, orig_ln) in enumerate(new_origins, start=1):
+            k = str(orig_ln)
+            hit = (c_files.get(orig_rel) or {}).get(k) or (b_files.get(orig_rel) or {}).get(k)
+            if isinstance(hit, dict) and hit.get("user"):
+                flat_line_authors[flat_idx] = (str(hit["user"]), str(hit.get("color") or ""))
 
     chosen = (engine or "auto").strip().lower()
     if chosen not in ("auto", "pdflatex", "xelatex", "lualatex"):
@@ -923,8 +1195,8 @@ def build_diff_pdf_for(
         return {"ok": False, "error": f"未在系统 PATH 中找到编译器 `{chosen}`。"}
 
     t0 = time.monotonic()
-    diff_engine = "python-latex-diff"
-    stats = {"added_words": 0, "deleted_words": 0, "changed_blocks": 0}
+    diff_engine = "python-multi-author-diff" if multi_author else "python-latex-diff"
+    stats: dict[str, Any] = {"added_words": 0, "deleted_words": 0, "changed_blocks": 0, "authors": []}
 
     with tempfile.TemporaryDirectory(prefix="chengmen_diff_") as td:
         tmp_dir = Path(td)
@@ -934,7 +1206,7 @@ def build_diff_pdf_for(
         old_file.write_text(old_flat, encoding="utf-8")
         new_file.write_text(new_flat, encoding="utf-8")
 
-        ld_bin = _latexdiff_is_healthy()
+        ld_bin = None if multi_author else _latexdiff_is_healthy()
         used_ld = False
         if ld_bin:
             try:
@@ -957,7 +1229,12 @@ def build_diff_pdf_for(
                 used_ld = False
 
         if not used_ld:
-            diff_tex, stats = build_python_latex_diff(old_flat, new_flat)
+            diff_tex, stats = build_python_latex_diff(
+                old_flat,
+                new_flat,
+                multi_author=multi_author,
+                line_authors=flat_line_authors,
+            )
             diff_file.write_text(diff_tex, encoding="utf-8")
 
         # Copy prebuilt .bbl if present so citations resolve immediately without extra bibtex delay
@@ -1051,8 +1328,229 @@ def build_diff_pdf_for(
         "added_words": stats["added_words"],
         "deleted_words": stats["deleted_words"],
         "changed_blocks": stats["changed_blocks"],
+        "multi_author": bool(multi_author),
+        "authors": stats.get("authors") or [],
         "returncode": proc_rc,
     }
+
+
+# =============================================================================
+# 3b. Per-Author Edit Attribution Ledger & Offline `git blame` Fallback
+# =============================================================================
+
+def edits_path_for(pdf_path: Path | str) -> Path:
+    p = Path(pdf_path).resolve()
+    pv = p.parent / ".paper_viewer"
+    if pv.is_dir():
+        return pv / f"{p.stem}.edits.json"
+    return p.parent / ".paper_viewer" / f"{p.stem}.edits.json"
+
+
+def _summarize_edits_payload(raw_files: dict[str, Any], author_colors: dict[str, str], *, source: str = "collab", updated_at: str = "") -> dict[str, Any]:
+    counts: dict[str, dict[str, Any]] = {}
+    used_colors = set(author_colors.values())
+    color_idx = 0
+
+    def _color_for(user: str, hint: str = "") -> str:
+        nonlocal color_idx
+        if hint:
+            author_colors.setdefault(user, hint)
+            return hint
+        if user in author_colors:
+            return author_colors[user]
+        for c in _AUTHOR_PALETTE_HEX:
+            if c not in used_colors:
+                used_colors.add(c)
+                author_colors[user] = c
+                return c
+        c = _AUTHOR_PALETTE_HEX[color_idx % len(_AUTHOR_PALETTE_HEX)]
+        color_idx += 1
+        author_colors[user] = c
+        return c
+
+    clean_files: dict[str, dict[str, dict[str, Any]]] = {}
+    for rel, lmap in (raw_files or {}).items():
+        if not isinstance(lmap, dict):
+            continue
+        out_lmap: dict[str, dict[str, Any]] = {}
+        for ln_key, entry in lmap.items():
+            if not isinstance(entry, dict) or not entry.get("user"):
+                continue
+            u = str(entry["user"]).strip()[:40]
+            if not u:
+                continue
+            col = _color_for(u, str(entry.get("color") or "").strip())
+            out_lmap[str(ln_key)] = {
+                "user": u,
+                "color": col,
+                "ts": entry.get("ts") or 0,
+                "rev": entry.get("rev") or 0,
+            }
+            rec = counts.setdefault(u, {"user": u, "color": col, "lineCount": 0, "files": set()})
+            rec["lineCount"] += 1
+            rec["files"].add(rel)
+        if out_lmap:
+            clean_files[rel] = out_lmap
+
+    authors = sorted(
+        (
+            {"user": r["user"], "color": r["color"], "lineCount": r["lineCount"], "files": sorted(r["files"])}
+            for r in counts.values()
+        ),
+        key=lambda x: (-x["lineCount"], x["user"]),
+    )
+    return {
+        "ok": True,
+        "source": source,
+        "updatedAt": updated_at,
+        "authors": authors,
+        "files": clean_files,
+    }
+
+
+def load_edits(pdf_path: Path | str) -> dict[str, Any]:
+    ep = edits_path_for(pdf_path)
+    if not ep.is_file():
+        return {"ok": True, "source": "collab", "updatedAt": "", "authors": [], "files": {}}
+    try:
+        raw = json.loads(ep.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"ok": True, "source": "collab", "updatedAt": "", "authors": [], "files": {}}
+        return _summarize_edits_payload(
+            raw.get("files") or {},
+            dict(raw.get("authorColors") or {}),
+            source="collab",
+            updated_at=str(raw.get("updatedAt") or ""),
+        )
+    except Exception:
+        return {"ok": True, "source": "collab", "updatedAt": "", "authors": [], "files": {}}
+
+
+def clear_edits(pdf_path: Path | str, *, rel_path: str | None = None) -> dict[str, Any]:
+    ep = edits_path_for(pdf_path)
+    if not ep.is_file():
+        return {"ok": True, "source": "collab", "updatedAt": "", "authors": [], "files": {}}
+    try:
+        raw = json.loads(ep.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raw = {"version": 1, "authorColors": {}, "files": {}}
+    except Exception:
+        raw = {"version": 1, "authorColors": {}, "files": {}}
+    files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
+    if rel_path:
+        clean_rel = str(rel_path).strip().replace("\\", "/")
+        files.pop(clean_rel, None)
+    else:
+        files = {}
+    raw["files"] = files
+    raw["updatedAt"] = _now_iso()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ep.with_suffix(f".edits.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, ep)
+    return _summarize_edits_payload(files, dict(raw.get("authorColors") or {}), source="collab", updated_at=raw["updatedAt"])
+
+
+def git_blame_edits(pdf_path: Path | str, root_tex: Path | str) -> dict[str, Any]:
+    """Compute per-line author attribution across project .tex files using `git blame --line-porcelain`."""
+    root_p = Path(root_tex).resolve()
+    work_dir = root_p.parent
+    repo_root = _find_confined_git_root(work_dir)
+    if repo_root is None:
+        return {"ok": False, "source": "git_blame", "error": "当前论文目录未初始化 Git 仓库", "authors": [], "files": {}}
+
+    tex_files: list[Path] = []
+    for p in sorted(work_dir.rglob("*.tex")):
+        rel_parts = p.relative_to(work_dir).parts
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        tex_files.append(p)
+        if len(tex_files) >= 40:
+            break
+
+    raw_files: dict[str, dict[str, dict[str, Any]]] = {}
+    author_colors: dict[str, str] = {}
+    # Seed colors from existing collab edits if available for visual consistency
+    ep = edits_path_for(pdf_path)
+    if ep.is_file():
+        try:
+            existing = json.loads(ep.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and isinstance(existing.get("authorColors"), dict):
+                author_colors.update({str(k): str(v) for k, v in existing["authorColors"].items()})
+        except Exception:
+            pass
+
+    local_git_user = ""
+    try:
+        un_p = _run_git(repo_root, ["config", "user.name"], timeout=4)
+        if un_p.returncode == 0 and (un_p.stdout or "").strip():
+            local_git_user = un_p.stdout.strip()[:40]
+    except Exception:
+        local_git_user = ""
+
+    for tf in tex_files:
+        rel_w = tf.relative_to(work_dir).as_posix()
+        try:
+            repo_rel = _repo_rel_for(work_dir, repo_root, rel_w)
+        except ValueError:
+            continue
+        bp = _run_git(repo_root, ["blame", "--line-porcelain", "--", repo_rel], timeout=8)
+        if bp.returncode != 0 or not bp.stdout:
+            continue
+        lmap: dict[str, dict[str, Any]] = {}
+        cur_ln: int | None = None
+        cur_author = ""
+        cur_ts = 0
+        commit_authors: dict[str, tuple[str, int]] = {}
+        cur_sha = ""
+        for bln in bp.stdout.splitlines():
+            if bln.startswith("\t"):
+                if cur_ln is not None and cur_author:
+                    resolved_user = (local_git_user or "Local") if cur_author == "Not Committed Yet" else cur_author
+                    lmap[str(cur_ln)] = {"user": resolved_user, "ts": cur_ts * 1000, "rev": 0}
+                cur_ln = None
+                continue
+            m_hdr = re.match(r"^([0-9a-f]{40})\s+\d+\s+(\d+)", bln)
+            if m_hdr:
+                cur_sha = m_hdr.group(1)
+                cur_ln = int(m_hdr.group(2))
+                if cur_sha in commit_authors:
+                    cur_author, cur_ts = commit_authors[cur_sha]
+                else:
+                    cur_author = ""
+                    cur_ts = 0
+            elif bln.startswith("author "):
+                cur_author = bln[7:].strip()[:40]
+            elif bln.startswith("author-time "):
+                try:
+                    cur_ts = int(bln[12:].strip())
+                except ValueError:
+                    cur_ts = 0
+                if cur_sha and cur_author:
+                    commit_authors[cur_sha] = (cur_author, cur_ts)
+        if lmap:
+            raw_files[rel_w] = lmap
+
+    return _summarize_edits_payload(raw_files, author_colors, source="git_blame", updated_at=_now_iso())
+
+
+def manage_edits(
+    pdf_path: Path | str,
+    *,
+    root_tex: Path | str | None = None,
+    action: str = "get",
+    rel_path: str | None = None,
+) -> dict[str, Any]:
+    act = (action or "get").strip().lower()
+    if act == "get":
+        return load_edits(pdf_path)
+    if act == "clear":
+        return clear_edits(pdf_path, rel_path=rel_path)
+    if act == "git_blame":
+        if not root_tex:
+            return {"ok": False, "error": "未找到对应的 .tex 主文件"}
+        return git_blame_edits(pdf_path, root_tex)
+    raise ValueError(f"Unsupported edits action: {action!r}")
 
 
 # =============================================================================
@@ -1415,7 +1913,7 @@ def manage_lan_room(
 
 
 _COLLAB_PROXY_PATH_RE = re.compile(
-    r"^/r/[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|draft_preview/page/\d+\.svg))$"
+    r"^/r/[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|edits|draft_preview/page/\d+\.svg))$"
 )
 
 

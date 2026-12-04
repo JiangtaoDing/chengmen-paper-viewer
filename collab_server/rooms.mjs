@@ -206,6 +206,10 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     if (!action || ['timeline', 'show_commit', 'file_at_rev', 'compare_revs'].includes(action)) requiredRole = 'viewer';
     else if (action === 'restore_file') requiredRole = 'owner';
     else requiredRole = 'owner';
+  } else if (toolName === 'app_edits') {
+    if (!action || action === 'get' || action === 'git_blame') requiredRole = 'viewer';
+    else if (action === 'clear') requiredRole = 'editor';
+    else requiredRole = 'owner';
   }
 
   if (!requiredRole) {

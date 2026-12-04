@@ -2836,6 +2836,135 @@ globalThis.WebSocket = FakeWebSocket;
                 self.assertEqual(chk.returncode, 0, f"Collab regression failed:\n{chk.stdout}\n{chk.stderr}")
                 self.assertIn("COLLAB_REGRESSION_OK", chk.stdout)
 
+    def test_v070_multi_author_diff_latex_http_edits_and_frontend_markers(self):
+        import paper_collab
+
+        # 1. Pure-Python multi-author LaTeX diff emits per-author RGB color macros & Revision Colors legend
+        old_tex = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\maketitle\n"
+            "\\section{Introduction}\n"
+            "Original first sentence.\n"
+            "Original second sentence.\n"
+            "\\end{document}\n"
+        )
+        new_tex = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\maketitle\n"
+            "\\section{Introduction}\n"
+            "Original first sentence vs.\\ Alice refinement.\n"
+            "Original second sentence with Bob benchmark.\n"
+            "\\end{document}\n"
+        )
+        diff_tex, stats = paper_collab.build_python_latex_diff(
+            old_tex,
+            new_tex,
+            multi_author=True,
+            line_authors={
+                5: ("Alice", "#6aa1ff"),
+                6: ("Bob", "#f59e0b"),
+            },
+        )
+        self.assertIn("\\CMaddA{", diff_tex)
+        self.assertIn("\\CMaddB{", diff_tex)
+        self.assertNotIn("vs.\\}", diff_tex)
+        self.assertIn("Revision Colors", diff_tex)
+        self.assertIn("Alice", diff_tex)
+        self.assertIn("Bob", diff_tex)
+        self.assertEqual({a["user"] for a in stats["authors"]}, {"Alice", "Bob"})
+
+        # 2. HTTP GET/POST /api/edits + CSRF protection
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            pdf = tdir / "paper.pdf"
+            tex = tdir / "paper.tex"
+            make_test_pdf(pdf)
+            tex.write_text(new_tex, encoding="utf-8")
+            ep = tdir / ".paper_viewer" / "paper.edits.json"
+            ep.parent.mkdir(parents=True, exist_ok=True)
+            ep.write_text(json.dumps({
+                "version": 1,
+                "authorColors": {"Alice": "#6aa1ff", "Bob": "#f59e0b"},
+                "files": {
+                    "paper.tex": {
+                        "5": {"user": "Alice", "color": "#6aa1ff", "ts": 10, "rev": 1},
+                        "6": {"user": "Bob", "color": "#f59e0b", "ts": 20, "rev": 2},
+                    }
+                },
+            }), encoding="utf-8")
+
+            orig_dir = paper_viewer.PAPER_DIR
+            orig_def = paper_viewer.DEFAULT_FILE
+            orig_zh = paper_viewer.EXPLICIT_ZH_PATH
+            paper_viewer.PAPER_DIR = tdir
+            paper_viewer.DEFAULT_FILE = pdf.name
+            paper_viewer.EXPLICIT_ZH_PATH = None
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), paper_viewer.ViewerHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            def _req(method, path, body=None, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+                hdrs = dict(headers or {})
+                if body is not None and "Content-Type" not in hdrs:
+                    hdrs["Content-Type"] = "application/json"
+                conn.request(method, path, body=body, headers=hdrs)
+                r = conn.getresponse()
+                raw = r.read()
+                conn.close()
+                return r.status, raw
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+                st, raw = _req("GET", f"/api/edits?file={pdf.name}")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertEqual({a["user"] for a in data["authors"]}, {"Alice", "Bob"})
+
+                # POST without token must return 403
+                st_no_tok, _ = _req(
+                    "POST",
+                    "/api/edits",
+                    json.dumps({"file": pdf.name, "action": "clear"}),
+                    headers={"Origin": base},
+                )
+                self.assertEqual(st_no_tok, 403)
+
+                # POST with valid token clears edits
+                st_ok, raw_clr = _req(
+                    "POST",
+                    "/api/edits",
+                    json.dumps({"file": pdf.name, "action": "clear"}),
+                    headers={"Origin": base, "X-Viewer-Token": paper_viewer.SESSION_TOKEN},
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(json.loads(raw_clr.decode("utf-8"))["authors"], [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                paper_viewer.PAPER_DIR = orig_dir
+                paper_viewer.DEFAULT_FILE = orig_def
+                paper_viewer.EXPLICIT_ZH_PATH = orig_zh
+
+        # 3. Frontend v0.7.0 markers
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            'id="authorColorBtn"',
+            'id="authorLegendBar"',
+            'id="authorLegendChips"',
+            'id="authorModeGitBtn"',
+            'id="authorDiffPdfBtn"',
+            'id="histMultiAuthorDiffBtn"',
+            "function renderPdfAuthorOverlays(",
+            "function getAuthorAttributionForItem(",
+            "async function jumpToNextAuthorEdit(",
+            "async function loadAuthorEdits(",
+        ):
+            self.assertIn(marker, html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
