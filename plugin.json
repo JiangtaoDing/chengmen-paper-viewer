@@ -1,8 +1,8 @@
 {
   "name": "chengmen-paper-viewer",
   "displayName": "Chengmen Paper Viewer",
-  "version": "0.4.1",
-  "description": "Live bilingual vector-SVG LaTeX paper viewer, in-place .tex source editor, and paragraph-lock guard for Antigravity — inspect English PDFs alongside synchronized Chinese companions and edit/compile LaTeX directly in the side pane.",
+  "version": "0.5.0",
+  "description": "TeXPage-grade local LaTeX IDE & live bilingual vector-SVG paper viewer for Antigravity — syntax highlighting, autocomplete, modular file tree, bidirectional SyncTeX, rich compile diagnostics, Git sync, and paragraph-lock guard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open my LaTeX paper PDF in Chengmen Paper Viewer and sync its Chinese companion",

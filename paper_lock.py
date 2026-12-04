@@ -114,9 +114,14 @@ def lock_path_for(
 
     pv_dir = p.parent / ".paper_viewer"
     pv_lock = pv_dir / f"{stem}{_LOCKS_SUFFIX}"
-    if pv_lock.exists() or pv_dir.is_dir():
+    root_lock = p.with_suffix(_LOCKS_SUFFIX)
+    if pv_lock.exists():
         return pv_lock
-    return p.with_suffix(_LOCKS_SUFFIX)
+    if root_lock.exists():
+        return root_lock
+    if pv_dir.is_dir():
+        return pv_lock
+    return root_lock
 
 
 def _sha256(text: str) -> str:
@@ -1788,7 +1793,35 @@ def _split_shell_segments(cmd: str) -> list[str]:
     return segs
 
 
-_LOCK_FILE_REF_RE = re.compile(r"\.locks(?:\.json|\.\*|\*)|\*\s*\.locks|\.paper_viewer", re.I)
+_LOCK_FILE_REF_RE = re.compile(r"\.locks(?:\.json|\.\*|\*)|\*\s*\.locks", re.I)
+_PAPER_VIEWER_REF_RE = re.compile(r"\.paper_viewer\b", re.I)
+
+_PV_FORBIDDEN_OPS_RE = re.compile(
+    r"(?i)"
+    r"\b(?:remove-item|move-item|rename-item|clear-content|"
+    r"ri|mi|rni|clc|del|erase|rd|rmdir|ren|move|"
+    r"rm|mv|truncate|shred|unlink)\b"
+    r"|\bgit\s+(?:checkout|restore|reset|clean|rm|mv)\b"
+    r"|\b(?:unlink|rmdir|rename|replace|remove|rmtree|unlinkSync|rmSync|renameSync)\s*\("
+    r"|\b(?:os\.(?:remove|unlink|rename|replace)|shutil\.(?:move|rmtree))\b"
+)
+_PV_WILDCARD_RE = re.compile(r"\.paper_viewer[/\\][^\s'\"]*\*|\*[^\s'\"]*\.paper_viewer", re.I)
+_PV_MKDIR_ONLY_RE = re.compile(
+    r"(?i)(?:\bmkdir\b|\bnew-item\b[^\n]*-itemtype\s+['\"]?directory['\"]?|\bos\.makedirs\s*\(|\.\s*mkdir\s*\()"
+)
+_PV_FILE_WRITE_RE = re.compile(
+    r"(?i)"
+    r"\b(?:set-content|add-content|out-file|copy-item|sc|ac|ci|copy|cp|tee|dd|touch)\b"
+    r"|\bsed\b[^\n]*\s-i|\bperl\b[^\n]*\s-[a-z]*i|\bruby\b[^\n]*\s-[a-z]*i"
+    r"|\b(?:write_text|write_bytes|copy2?|copyfile|writeFileSync)\s*\("
+    r"|\bshutil\.(?:copy|copy2|copyfile)\b"
+    r"|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]"
+    r"|\.write\s*\("
+    r"|>"
+)
+_ZH_COMPANION_RE = re.compile(r"[^\s'\"/\\]+_zh\.json\b", re.I)
+_PV_SUBFILE_RE = re.compile(r"\.paper_viewer[/\\]([^\s'\";|&>)]+)", re.I)
+_ANY_JSON_LITERAL_RE = re.compile(r"[^\s'\"/\\]+\.json\b", re.I)
 
 _DESTRUCTIVE_CMD_RE = re.compile(
     r"(?i)"
@@ -1848,6 +1881,50 @@ def _segment_mutates_target(seg: str, target_pattern: str | re.Pattern) -> bool:
         return True
 
     return False
+
+
+def _segment_mutates_paper_viewer_dangerously(seg: str) -> bool:
+    """Return True if `seg` mutates `.paper_viewer/` in a way that could harm locks.
+
+    Allowed non-destructive companion operations inside `.paper_viewer/`:
+    - Creating the `.paper_viewer/` directory itself (`mkdir`, `New-Item -ItemType Directory`, `.mkdir()`).
+    - Copying or writing `*_zh.json` companion files inside `.paper_viewer/` without any delete/move/rename
+      verb, wildcard, `.locks` reference, or non-`*_zh.json` target file.
+    Everything else targeting `.paper_viewer/` fails closed (returns True).
+    """
+    if not _segment_mutates_target(seg, _PAPER_VIEWER_REF_RE):
+        return False
+
+    if _PV_FORBIDDEN_OPS_RE.search(seg) or _PV_WILDCARD_RE.search(seg):
+        return True
+
+    # Reject any explicit non-*_zh.json subpath directly under `.paper_viewer/`
+    for m in _PV_SUBFILE_RE.finditer(seg):
+        sub = m.group(1).strip("/\\")
+        if sub and not sub.lower().endswith("_zh.json"):
+            return True
+
+    seg_low = seg.lower()
+    redirects_pv = _segment_redirects_to(seg_low, _PAPER_VIEWER_REF_RE)
+
+    # Case A: Pure directory creation (`mkdir .paper_viewer`, `New-Item -ItemType Directory ...`)
+    if _PV_MKDIR_ONLY_RE.search(seg) and not _PV_FILE_WRITE_RE.search(seg) and not redirects_pv:
+        return False
+
+    # Case B: Non-destructive copy/write strictly targeting `*_zh.json` companion files
+    if _ZH_COMPANION_RE.search(seg):
+        # Every explicit `.json` filename referenced in the segment must be a `*_zh.json` companion
+        json_names = _ANY_JSON_LITERAL_RE.findall(seg)
+        if not json_names or any(not fn.lower().endswith("_zh.json") for fn in json_names):
+            return True
+        if redirects_pv:
+            for m in _REDIRECT_TARGET_RE.finditer(seg_low):
+                rhs = m.group(1) or m.group(2) or m.group(3) or ""
+                if _PAPER_VIEWER_REF_RE.search(rhs) and not rhs.lower().endswith("_zh.json"):
+                    return True
+        return False
+
+    return True
 
 
 def _extract_protocol_and_call(data: dict) -> tuple[str, str, str, dict]:
@@ -2096,12 +2173,21 @@ def inspect_pre_tool_use(data: dict) -> dict:
 
         segments = _split_shell_segments(cmd)
 
-        # Protect any `.locks.json` / `.locks.*` / `.paper_viewer` from shell mutation
+        # Protect any `.locks.json` / `.locks.*` strictly from all shell mutation,
+        # and protect `.paper_viewer/` from deletion, move, rename, or non-*_zh.json writes.
         for seg in segments:
             if _segment_mutates_target(seg, _LOCK_FILE_REF_RE):
                 return {
                     "decision": "deny",
                     "reason": "[PAPER-LOCK 保护] 禁止通过命令行篡改或删除 .locks.json 锁文件，请由用户在论文预览器 UI 中操作。",
+                }
+            if _segment_mutates_paper_viewer_dangerously(seg):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "[PAPER-LOCK 保护] 禁止通过命令行删除、移动或向 .paper_viewer/ 写入非 *_zh.json 文件；"
+                        "仅允许创建 .paper_viewer/ 目录与读写 *_zh.json 伴随文件，锁文件请由用户在论文预览器 UI 中操作。"
+                    ),
                 }
 
         # Discover all workspace `.locks.json` files (including `.paper_viewer/` & subdirs)

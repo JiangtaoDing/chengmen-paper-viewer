@@ -55,8 +55,16 @@ class TestPathAndContractHelpers(unittest.TestCase):
             pv = root / ".paper_viewer"
             pv.mkdir()
             self.assertEqual(paper_lock.tex_path_for(pv / "main.locks.json"), (root / "main.tex").resolve())
-            # When .paper_viewer/ exists, lock_path_for prefers it
+            # When .paper_viewer/ exists and no root lock exists, lock_path_for prefers .paper_viewer/
             self.assertEqual(paper_lock.lock_path_for(root / "main.pdf"), (pv / "main.locks.json").resolve())
+            # Creating .paper_viewer/ MUST NOT shadow an already-existing root <stem>.locks.json!
+            legacy_lock = root / "legacy.locks.json"
+            legacy_lock.write_text('{"locks": {"1-P1": {}}, "mode": "deny"}\n', encoding="utf-8")
+            self.assertEqual(paper_lock.lock_path_for(root / "legacy.pdf"), legacy_lock.resolve())
+            # Once migrated into .paper_viewer/, the .paper_viewer/ copy takes precedence
+            pv_legacy = pv / "legacy.locks.json"
+            pv_legacy.write_text('{"locks": {"1-P1": {}}, "mode": "deny"}\n', encoding="utf-8")
+            self.assertEqual(paper_lock.lock_path_for(root / "legacy.pdf"), pv_legacy.resolve())
             # Explicit lock_dir overrides default
             custom = root / "custom_locks"
             self.assertEqual(
@@ -899,6 +907,58 @@ class TestCliAndPowerShellLauncher(unittest.TestCase):
                 "cwd": str(root),
             })
             self.assertEqual(out5["decision"], "deny")
+
+    def test_paper_viewer_dir_allows_safe_companion_ops_and_blocks_destructive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            must_deny = [
+                "rm -rf paper/.paper_viewer",
+                "Remove-Item -Recurse -Force paper/.paper_viewer",
+                "rmdir paper/.paper_viewer",
+                "mv paper/.paper_viewer paper/.pv_bak",
+                "Move-Item paper/.paper_viewer paper/.pv_bak",
+                "Rename-Item paper/.paper_viewer pv2",
+                "python -c \"import shutil; shutil.rmtree('paper/.paper_viewer')\"",
+                "Remove-Item paper/.paper_viewer/*",
+                "Copy-Item evil.json paper/.paper_viewer/main.locks.json",
+                "Move-Item paper/main.locks.json paper/.paper_viewer/",
+                "Copy-Item evil.json paper/.paper_viewer/other.json",
+                "Copy-Item evil.json paper/.paper_viewer/",
+                "echo {} > paper/.paper_viewer/foo.json",
+                "New-Item -ItemType File paper/.paper_viewer/hack.json",
+                "python -c \"import pathlib; pv=pathlib.Path('paper/.paper_viewer'); pv.mkdir(exist_ok=True); (pv/'bad.json').write_text('{}')\"",
+                "rm -rf paper/.paper_viewer && cp a_zh.json paper/.paper_viewer/a_zh.json",
+                "python -c \"import pathlib, shutil; pv=pathlib.Path('paper/.paper_viewer'); pv.mkdir(exist_ok=True); shutil.copy2('a_zh.json', pv/'a_zh.json'); (pv/'other.json').write_text('{}')\"",
+            ]
+            for cmd in must_deny:
+                _, out, _ = _run_hook({
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    "cwd": str(root),
+                    "workspacePaths": [str(root)],
+                })
+                self.assertEqual(out["decision"], "deny", f"Expected DENY for: {cmd}")
+
+            must_allow = [
+                "mkdir -p paper/.paper_viewer",
+                "New-Item -ItemType Directory -Force paper/.paper_viewer | Out-Null",
+                "python -c \"import pathlib; pathlib.Path('paper/.paper_viewer').mkdir(exist_ok=True)\"",
+                "Copy-Item scratch/main_icml2027_zh.json paper/.paper_viewer/main_icml2027_zh.json",
+                "Copy-Item scratch/main_icml2027_zh.json paper/.paper_viewer/",
+                "cp scratch/main_zh.json paper/.paper_viewer/main_zh.json",
+                "python -c \"import shutil; shutil.copy2('scratch/main_zh.json', 'paper/.paper_viewer/main_zh.json')\"",
+                "echo {} > paper/.paper_viewer/main_zh.json",
+                "python -c \"import pathlib, shutil; pv = pathlib.Path('paper/.paper_viewer'); pv.mkdir(exist_ok=True); shutil.copy2('scratch/main_zh.json', pv / 'main_zh.json')\"",
+                "ls paper/.paper_viewer",
+            ]
+            for cmd in must_allow:
+                _, out, _ = _run_hook({
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    "cwd": str(root),
+                    "workspacePaths": [str(root)],
+                })
+                self.assertEqual(out["decision"], "allow", f"Expected ALLOW for: {cmd}")
 
 
 if __name__ == "__main__":

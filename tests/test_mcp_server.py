@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.4.1")
+        self.assertEqual(pj["version"], "0.5.0")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -189,6 +189,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "open_paper", "list_paper_locks", "sync_paper_companion",
                 "app_select_paper", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
+                "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
                 "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
                 "app_update_locks", "app_get_state", "app_save_state",
             }
@@ -778,6 +779,148 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
         self.assertIn('id="texAttachBtn"', html)
         self.assertIn('id="texReviewBtn"', html)
         self.assertIn('id="texFileSelect"', html)
+        self.assertIn('id="texHighlight"', html)
+        self.assertIn('id="texFileTree"', html)
+        self.assertIn('id="texFindBar"', html)
+        self.assertIn('id="texAcPopup"', html)
+        self.assertIn('id="gitMenuBtn"', html)
+
+    def test_phase1_mcp_tools_files_synctex_and_git(self) -> None:
+        import gzip as _gzip
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir()
+            (pdir / "sections").mkdir()
+            (pdir / "figures").mkdir()
+            pdf = pdir / "main.pdf"
+            _make_sample_pdf(pdf)
+            (pdir / "main.tex").write_text(
+                "\\documentclass{article}\n"
+                "\\newcommand{\\myMethod}{KV2R}\n"
+                "\\begin{document}\n"
+                "\\input{sections/intro}\n"
+                "\\bibliography{refs}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            (pdir / "sections" / "intro.tex").write_text(
+                "\\section{Introduction}\\label{sec:intro}\n"
+                "We cite \\cite{vaswani2017attention}.\n",
+                encoding="utf-8",
+            )
+            (pdir / "refs.bib").write_text(
+                "@inproceedings{vaswani2017attention,\n"
+                "  title={Attention Is All You Need},\n"
+                "  author={Vaswani, Ashish},\n"
+                "  year={2017}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            fig_pdf = pdir / "figures" / "fig1.pdf"
+            _make_sample_pdf(fig_pdf)
+
+            # Synthetic synctex.gz for deterministic forward/inverse check
+            stx_text = (
+                "SyncTeX Version:1\n"
+                f"Input:1:{(pdir / 'main.tex').resolve()}\n"
+                f"Input:2:{(pdir / 'sections' / 'intro.tex').resolve()}\n"
+                "Output:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\n"
+                "{1\n"
+                "h2,2:4736286,9472572:13107200,786432,0\n"
+                "}\n"
+            )
+            (pdir / "main.synctex.gz").write_bytes(_gzip.compress(stx_text.encode("utf-8")))
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            r_open = srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
+            })
+            self.assertFalse(r_open["result"]["isError"])
+
+            # 1. app_list_files
+            r_ls = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "app_list_files", "arguments": {}},
+            })
+            self.assertFalse(r_ls["result"]["isError"])
+            sc_ls = r_ls["result"]["structuredContent"]
+            rels = {f["rel"] for f in sc_ls["files"]}
+            self.assertIn("main.tex", rels)
+            self.assertIn("sections/intro.tex", rels)
+            self.assertIn("refs.bib", rels)
+            self.assertIn("figures/fig1.pdf", rels)
+            self.assertNotIn("main.pdf", rels)
+            self.assertEqual([c["key"] for c in sc_ls["symbols"]["citations"]], ["vaswani2017attention"])
+            self.assertEqual([l["label"] for l in sc_ls["symbols"]["labels"]], ["sec:intro"])
+            self.assertIn("\\myMethod", sc_ls["symbols"]["macros"])
+            self.assertIn("figures/fig1.pdf", sc_ls["symbols"]["figures"])
+
+            # 2. app_manage_file: create_file + preview_asset + traversal guard
+            r_cr = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "app_manage_file",
+                    "arguments": {"action": "create_file", "rel_path": "sections/method.tex"},
+                },
+            })
+            self.assertFalse(r_cr["result"]["isError"])
+            self.assertTrue((pdir / "sections" / "method.tex").is_file())
+            self.assertIn("% !TeX root = ../main.tex", (pdir / "sections" / "method.tex").read_text(encoding="utf-8"))
+
+            r_prev = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "app_manage_file",
+                    "arguments": {"action": "preview_asset", "rel_path": "figures/fig1.pdf"},
+                },
+            })
+            self.assertFalse(r_prev["result"]["isError"])
+            self.assertTrue(r_prev["result"]["structuredContent"]["data_uri"].startswith("data:image/png;base64,"))
+
+            r_bad = srv.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "app_manage_file",
+                    "arguments": {"action": "create_file", "rel_path": "../evil.tex"},
+                },
+            })
+            self.assertTrue(r_bad["result"]["isError"])
+
+            # 3. app_synctex forward & inverse
+            r_fwd = srv.handle_message({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "app_synctex",
+                    "arguments": {"direction": "forward", "tex_rel": "sections/intro.tex", "line": 2},
+                },
+            })
+            sc_fwd = r_fwd["result"]["structuredContent"]
+            self.assertTrue(sc_fwd["ok"])
+            self.assertEqual(sc_fwd["page"], 1)
+            self.assertEqual(len(sc_fwd["rect"]), 4)
+
+            r_inv = srv.handle_message({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "app_synctex",
+                    "arguments": {"direction": "inverse", "page": 1, "x": 72.0, "y": 144.0},
+                },
+            })
+            sc_inv = r_inv["result"]["structuredContent"]
+            self.assertTrue(sc_inv["ok"])
+            self.assertEqual(sc_inv["tex_rel"], "sections/intro.tex")
+            self.assertEqual(sc_inv["line"], 2)
+
+            # 4. app_git_sync status on non-git folder returns is_repo=False cleanly
+            r_git = srv.handle_message({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "app_git_sync", "arguments": {"action": "status"}},
+            })
+            self.assertFalse(r_git["result"]["isError"])
+            self.assertFalse(r_git["result"]["structuredContent"]["is_repo"])
 
 
 if __name__ == "__main__":

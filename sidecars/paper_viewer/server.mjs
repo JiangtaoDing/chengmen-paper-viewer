@@ -99,6 +99,9 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
   <script>window.__CHENGMEN_RPC_TOKEN__ = ${JSON.stringify(RPC_TOKEN)};</script>
   <style>
     /* Shield viewer variables on <body> so preload.js theme-change on <html> never darkens contrast */
+    :root, body {
+      color-scheme: dark;
+    }
     body {
       --bg: #1a1c20;
       --toolbar: #25282e;
@@ -119,6 +122,18 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --btn-bg: #32363f;
       --btn-hover: #404550;
     }
+    select {
+      color-scheme: dark;
+      background-color: var(--btn-bg);
+      color: var(--text);
+    }
+    select option, select optgroup {
+      background-color: #25282e;
+      color: #eaecef;
+    }
+    [data-theme="light"], [data-theme="light"] body {
+      color-scheme: light;
+    }
     [data-theme="light"] body {
       --bg: #f4f6f9;
       --toolbar: #ffffff;
@@ -136,6 +151,13 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --accent-soft: rgba(37, 99, 235, 0.12);
       --btn-bg: #eef2f7;
       --btn-hover: #dde4ee;
+    }
+    [data-theme="light"] select {
+      color-scheme: light;
+    }
+    [data-theme="light"] select option, [data-theme="light"] select optgroup {
+      background-color: #ffffff;
+      color: #1b2230;
     }
   </style>`;
 
@@ -362,10 +384,11 @@ const server = createServer(async (req, res) => {
         sendJson(res, 400, { error: { code: 400, message: 'Missing tool name' } });
         return;
       }
+      const rpcTimeout = (body.name === 'app_compile_tex' || body.name === 'app_git_sync') ? 130000 : 65000;
       const rpcResp = await callMcpRpc('tools/call', {
         name: body.name,
         arguments: body.arguments && typeof body.arguments === 'object' ? body.arguments : {},
-      });
+      }, rpcTimeout);
       sendJson(res, 200, rpcResp);
     } catch (err) {
       sendJson(res, 500, { error: { code: 500, message: String(err?.message || err) } });

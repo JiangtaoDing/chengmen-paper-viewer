@@ -1911,5 +1911,556 @@ class TestTexEditorApiAndLockReanchoring(unittest.TestCase, _ServerTestMixin):
         self.assertTrue(json.loads(raw_force.decode("utf-8"))["ok"])
 
 
+class TestFootnoteFiltering(unittest.TestCase):
+    """Ensure column-bottom LaTeX footnotes never corrupt cross-column sentence alignment."""
+
+    def test_two_column_cross_column_hyphen_skips_icml_footnote_even_with_appendix_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "icml_footnote.pdf"
+            doc = pymupdf.open()
+            p1 = doc.new_page(width=612, height=792)
+
+            # Title & Abstract (10pt body)
+            p1.insert_text((180, 70), "Cache-to-Embedding Paper", fontsize=14)
+            p1.insert_text((55, 160), "Abstract", fontsize=12)
+            p1.insert_text((55, 180), "Short abstract sentence summarizing the method clearly.", fontsize=10)
+
+            # Section 1 starting near bottom of left column, ending in hyphenated cross-column word
+            p1.insert_text((55, 560), "1. Introduction", fontsize=12)
+            p1.insert_text(
+                (55, 585),
+                "Modern deployments pair a strong sharer with a fast receiver.",
+                fontsize=10,
+            )
+            p1.insert_text(
+                (55, 610),
+                "Ideally the sharer prefills private context once without updates.",
+                fontsize=10,
+            )
+            p1.insert_text((55, 642), "Cross-model handoff is nontriv-", fontsize=10)
+
+            # Standard LaTeX \footnoterule + 9pt ICML footnotes in left column
+            p1.draw_line(pymupdf.Point(55.4, 654.6), pymupdf.Point(113.0, 654.6), width=0.5)
+            p1.insert_text(
+                (55.4, 668),
+                "1Anonymous Institution, Anonymous City, Anonymous Country.",
+                fontsize=9,
+            )
+            p1.insert_text(
+                (55.4, 682),
+                "Correspondence to: Anonymous Author <anon@domain.com>.",
+                fontsize=9,
+            )
+            p1.insert_text(
+                (55.4, 706),
+                "Preliminary work. Under review by ICML. Do not distribute.",
+                fontsize=9,
+            )
+
+            # Continuation at top of right column + second paragraph
+            p1.insert_text(
+                (307.4, 210),
+                "ial because models maintain incompatible spaces and tokenizers.",
+                fontsize=10,
+            )
+            p1.insert_text(
+                (307.4, 230),
+                "Existing bridges rely on text hints or cache fusion.",
+                fontsize=10,
+            )
+            p1.insert_text(
+                (307.4, 280),
+                "However, existing approaches face three fundamental limitations.",
+                fontsize=10,
+            )
+
+            # Extra pages full of 8pt appendix table prose so global median body_fs drops to ~8pt
+            for _ in range(4):
+                ap = doc.new_page(width=612, height=792)
+                for row_y in range(120, 680, 48):
+                    ap.insert_text(
+                        (55, row_y),
+                        "Appendix compact table caption and dense numeric readout " * 3,
+                        fontsize=8,
+                    )
+
+            doc.save(pdf)
+            doc.close()
+
+            items = [
+                {
+                    "id": "Abstract",
+                    "anchor": "Abstract",
+                    "zh": "简短摘要句。",
+                },
+                {
+                    "id": "1-P1",
+                    "anchor": "Modern deployments pair a strong sharer",
+                    "zh": "第一句介绍部署。第二句介绍单次预填充。第三句说明跨模型交接绝非易事。第四句总结现有桥梁。",
+                    "sent_align": [[0], [1], [2], [3]],
+                },
+                {
+                    "id": "1-P2",
+                    "anchor": "However, existing approaches face three",
+                    "zh": "然而现有路线面临三大局限。",
+                },
+            ]
+
+            paper_viewer._region_cache.clear()
+            regs, smap = paper_viewer.build_regions(pdf, pdf.stat().st_mtime, 1.0, items)
+            self.assertIn("1-P1", {r["id"] for r in regs})
+            en_sents = smap["1-P1"]["en_sents"]
+            self.assertEqual(len(en_sents), 4)
+            self.assertEqual(smap["1-P1"]["zh_to_en"], [[0], [1], [2], [3]])
+            self.assertIn("nontrivial because models maintain incompatible spaces", en_sents[2]["text"])
+            self.assertNotIn("Anonymous Institution", " ".join(e["text"] for e in en_sents))
+            self.assertNotIn("Preliminary work", " ".join(e["text"] for e in en_sents))
+
+    def test_ruleless_notice_footnote_and_non_footnote_preservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "ruleless_notice.pdf"
+            doc = pymupdf.open()
+            p1 = doc.new_page(width=612, height=792)
+
+            p1.insert_text((55, 140), "1. Introduction", fontsize=12)
+            p1.insert_text(
+                (55, 170),
+                "First sentence of body prose in a single-column conference paper.",
+                fontsize=10,
+            )
+            # Centered math fraction bar with body text below must NOT be treated as footnote rule
+            p1.draw_line(pymupdf.Point(220, 500), pymupdf.Point(290, 500), width=0.5)
+            p1.insert_text(
+                (55, 530),
+                "Second sentence continues normally below the centered equation rule.",
+                fontsize=10,
+            )
+            # Rule-less conference notice at bottom of page
+            p1.insert_text(
+                (55, 700),
+                "Preprint. Under review. Do not distribute.",
+                fontsize=8.5,
+            )
+            doc.save(pdf)
+            doc.close()
+
+            items = [
+                {
+                    "id": "1-P1",
+                    "anchor": "First sentence of body prose",
+                    "zh": "正文第一句。正文第二句。",
+                    "sent_align": [[0], [1]],
+                }
+            ]
+            paper_viewer._region_cache.clear()
+            _regs, smap = paper_viewer.build_regions(pdf, pdf.stat().st_mtime, 1.0, items)
+            en_sents = smap["1-P1"]["en_sents"]
+            self.assertEqual(len(en_sents), 2)
+            self.assertIn("Second sentence continues normally", en_sents[1]["text"])
+            self.assertNotIn("Preprint", " ".join(e["text"] for e in en_sents))
+
+
+class TestPhase1TexPageIdeFeatures(unittest.TestCase, _ServerTestMixin):
+    """End-to-end tests for Phase 1 TeXPage-grade IDE backend & HTTP routes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pv_phase1_"))
+        (self.tmp / "sections").mkdir()
+        (self.tmp / "figures").mkdir()
+        (self.tmp / ".paper_viewer").mkdir()
+        self.pdf = self.tmp / "paper.pdf"
+        make_test_pdf(self.pdf)
+        (self.tmp / "paper.tex").write_text(
+            "\\documentclass{article}\n"
+            "\\newcommand{\\KVTwoR}{KV2R}\n"
+            "\\begin{document}\n"
+            "\\input{sections/intro}\n"
+            "\\bibliography{refs}\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        (self.tmp / "sections" / "intro.tex").write_text(
+            "\\section{Introduction}\\label{sec:intro}\n"
+            "Intro paragraph sentence one citing \\cite{smith2026demo}.\n",
+            encoding="utf-8",
+        )
+        (self.tmp / "refs.bib").write_text(
+            "@article{smith2026demo,\n"
+            "  title={Demo Paper Title},\n"
+            "  author={Smith, Alice and Doe, Bob},\n"
+            "  year={2026}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (self.tmp / "custom.sty").write_text("% custom style\n", encoding="utf-8")
+        (self.tmp / "paper.aux").write_text("% build artifact\n", encoding="utf-8")
+        make_test_pdf(self.tmp / "figures" / "plot.pdf")
+        (self.tmp / ".paper_viewer" / "paper_zh.json").write_text(
+            json.dumps(
+                {
+                    "file": "paper.pdf",
+                    "items": [
+                        {
+                            "id": "1-P1",
+                            "page": 1,
+                            "lines": "L1-2",
+                            "section": "§1",
+                            "title": "Intro",
+                            "anchor": "Intro paragraph",
+                            "en_preview": "Intro paragraph sentence one",
+                            "zh": "引言第一句。",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.start_test_server(self.tmp, "paper.pdf")
+
+    def tearDown(self):
+        self.stop_test_server()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_files_symbols_bib_edit_lock_rename_upload_and_asset_preview(self):
+        # 1. GET /api/files excludes build artifacts, root PDF, and .paper_viewer
+        st, _, raw = self.request("GET", "/api/files?file=paper.pdf")
+        self.assertEqual(st, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        rels = {f["rel"] for f in data["files"]}
+        self.assertIn("paper.tex", rels)
+        self.assertIn("sections/intro.tex", rels)
+        self.assertIn("refs.bib", rels)
+        self.assertIn("custom.sty", rels)
+        self.assertIn("figures/plot.pdf", rels)
+        self.assertNotIn("paper.pdf", rels)
+        self.assertNotIn("paper.aux", rels)
+        self.assertFalse(any(".paper_viewer" in r for r in rels))
+
+        syms = data["symbols"]
+        self.assertEqual([c["key"] for c in syms["citations"]], ["smith2026demo"])
+        self.assertEqual([l["label"] for l in syms["labels"]], ["sec:intro"])
+        self.assertIn("\\KVTwoR", syms["macros"])
+        self.assertIn("figures/plot.pdf", syms["figures"])
+
+        # 2. Read & save refs.bib via /api/tex
+        st_bib, _, raw_bib = self.request("GET", "/api/tex?file=paper.pdf&tex_rel=refs.bib")
+        self.assertEqual(st_bib, 200)
+        bib_doc = json.loads(raw_bib.decode("utf-8"))
+        self.assertTrue(bib_doc["available"])
+        self.assertEqual(bib_doc["tex_rel"], "refs.bib")
+        new_bib = bib_doc["content"] + "\n@misc{extra2026, title={Extra}, year={2026}}\n"
+        st_bs, _, raw_bs = self.request(
+            "POST",
+            "/api/tex",
+            body=json.dumps({"file": "paper.pdf", "tex_rel": "refs.bib", "content": new_bib}).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_bs, 200)
+        self.assertTrue(json.loads(raw_bs.decode("utf-8"))["ok"])
+        self.assertIn("extra2026", (self.tmp / "refs.bib").read_text(encoding="utf-8"))
+
+        # 3. Missing X-Viewer-Token rejected with 403 on POST /api/files
+        st_no_tok, _, _ = self.request(
+            "POST",
+            "/api/files",
+            body=json.dumps({"file": "paper.pdf", "action": "create_file", "rel_path": "sections/x.tex"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_no_tok, 403)
+
+        # 4. Create & rename unlocked file; refuse renaming locked subfile
+        st_cr, _, _ = self.request(
+            "POST",
+            "/api/files",
+            body=json.dumps({"file": "paper.pdf", "action": "create_file", "rel_path": "sections/draft.tex"}).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_cr, 200)
+        self.assertTrue((self.tmp / "sections" / "draft.tex").is_file())
+
+        st_rn, _, _ = self.request(
+            "POST",
+            "/api/files",
+            body=json.dumps({
+                "file": "paper.pdf",
+                "action": "rename_file",
+                "rel_path": "sections/draft.tex",
+                "new_rel_path": "sections/method.tex",
+            }).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_rn, 200)
+        self.assertTrue((self.tmp / "sections" / "method.tex").is_file())
+
+        # Lock 1-P1 (inside sections/intro.tex) and verify rename is blocked
+        st_lk, _, _ = self.request(
+            "POST",
+            "/api/locks",
+            body=json.dumps({"file": "paper.pdf", "action": "lock", "ids": ["1-P1"]}).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_lk, 200)
+        st_rn_blk, _, _ = self.request(
+            "POST",
+            "/api/files",
+            body=json.dumps({
+                "file": "paper.pdf",
+                "action": "rename_file",
+                "rel_path": "sections/intro.tex",
+                "new_rel_path": "sections/intro2.tex",
+            }).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_rn_blk, 400)
+        self.assertTrue((self.tmp / "sections" / "intro.tex").is_file())
+
+        # 5. Upload PNG asset & preview PDF figure asset
+        tiny_png = base64.b64encode(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00"
+            b"\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+        ).decode("ascii")
+        st_up, _, raw_up = self.request(
+            "POST",
+            "/api/files",
+            body=json.dumps({
+                "file": "paper.pdf",
+                "action": "upload_asset",
+                "rel_path": "figures/uploaded.png",
+                "content_b64": f"data:image/png;base64,{tiny_png}",
+            }).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_up, 200)
+        self.assertTrue((self.tmp / "figures" / "uploaded.png").is_file())
+        self.assertIn("\\includegraphics", json.loads(raw_up.decode("utf-8"))["include_snippet"])
+
+        st_pv, _, raw_pv = self.request("GET", "/api/asset?file=paper.pdf&rel=figures/plot.pdf")
+        self.assertEqual(st_pv, 200)
+        pv = json.loads(raw_pv.decode("utf-8"))
+        self.assertTrue(pv["ok"])
+        self.assertTrue(pv["data_uri"].startswith("data:image/png;base64,"))
+
+        # 6. Reject protected .locks.json & traversal paths
+        for bad_rel in ("../outside.tex", "paper.locks.json", ".paper_viewer/x.tex"):
+            st_bad, _, _ = self.request(
+                "POST",
+                "/api/files",
+                body=json.dumps({"file": "paper.pdf", "action": "create_file", "rel_path": bad_rel}).encode("utf-8"),
+                headers=self.authed_headers(),
+            )
+            self.assertEqual(st_bad, 400, f"Expected 400 for {bad_rel}")
+
+    def test_rich_diagnostics_parser_and_synctex_fallback(self):
+        import gzip as _gzip
+        from unittest import mock
+
+        log_sample = (
+            "(./paper.tex\n"
+            "(./sections/intro.tex\n"
+            "! Undefined control sequence.\n"
+            "l.14 \\badcmd\n"
+            "Overfull \\hbox (8.2pt too wide) in paragraph at lines 18--19\n"
+            "LaTeX Warning: Citation `missing2026' on page 1 undefined on input line 21.\n"
+            ")\n"
+            ")\n"
+        )
+        blg_sample = "Warning--empty journal in smith2026demo\n"
+        errs, warns, diags = paper_viewer._parse_latex_diagnostics_rich(
+            log_sample, blg_text=blg_sample, root_tex_name="paper.tex"
+        )
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(errs[0]["line"], 14)
+        self.assertEqual(errs[0]["file"], "sections/intro.tex")
+        self.assertTrue(any(d["category"] == "box" and d["line"] == 18 and d["file"] == "sections/intro.tex" for d in diags))
+        self.assertTrue(any(d["category"] == "ref" and d["line"] == 21 for d in diags))
+        self.assertTrue(any(d["category"] == "bibtex" for d in diags))
+
+        # Backward-compatible 2-tuple helper
+        leg_e, leg_w = paper_viewer._parse_latex_log_diagnostics(log_sample)
+        self.assertEqual(len(leg_e), 1)
+        self.assertGreaterEqual(len(leg_w), 2)
+
+        # Synthetic .synctex.gz tested through HTTP with synctex CLI mocked absent (forces pure-Python fallback)
+        stx_text = (
+            "SyncTeX Version:1\n"
+            f"Input:1:{(self.tmp / 'paper.tex').resolve()}\n"
+            f"Input:2:{(self.tmp / 'sections' / 'intro.tex').resolve()}\n"
+            "Output:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\n"
+            "{1\n"
+            "h2,2:4736286,9472572:13107200,786432,0\n"
+            "}\n"
+        )
+        (self.tmp / "paper.synctex.gz").write_bytes(_gzip.compress(stx_text.encode("utf-8")))
+        real_which = shutil.which
+        with mock.patch("shutil.which", side_effect=lambda cmd: None if cmd == "synctex" else real_which(cmd)):
+            st_f, _, raw_f = self.request("GET", "/api/synctex?file=paper.pdf&dir=forward&tex_rel=sections/intro.tex&line=2")
+            self.assertEqual(st_f, 200)
+            fwd = json.loads(raw_f.decode("utf-8"))
+            self.assertTrue(fwd["ok"])
+            self.assertEqual(fwd["page"], 1)
+
+            st_i, _, raw_i = self.request("GET", "/api/synctex?file=paper.pdf&dir=inverse&page=1&x=72&y=144")
+            self.assertEqual(st_i, 200)
+            inv = json.loads(raw_i.decode("utf-8"))
+            self.assertTrue(inv["ok"])
+            self.assertEqual(inv["tex_rel"], "sections/intro.tex")
+            self.assertEqual(inv["line"], 2)
+
+    def test_git_sync_status_diff_push_pull_and_anti_lock_guard(self):
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git not installed")
+
+        def run_g(cwd: Path, *args: str):
+            res = subprocess.run([git_bin, *args], cwd=str(cwd), capture_output=True, text=True, check=True)
+            return res.stdout
+
+        with tempfile.TemporaryDirectory(prefix="pv_git_remote_") as rtmp:
+            remote_dir = Path(rtmp) / "remote.git"
+            remote_dir.mkdir()
+            run_g(remote_dir, "init", "--bare", "-b", "main")
+
+            (self.tmp / ".gitignore").write_text(".paper_viewer/\n*.pdf\n*.aux\n", encoding="utf-8")
+            run_g(self.tmp, "init", "-b", "main")
+            run_g(self.tmp, "config", "user.name", "Test Author")
+            run_g(self.tmp, "config", "user.email", "author@example.com")
+            run_g(self.tmp, "remote", "add", "origin", str(remote_dir))
+            run_g(self.tmp, "add", ".gitignore", "paper.tex", "sections/intro.tex", "refs.bib", "custom.sty")
+            run_g(self.tmp, "commit", "-m", "Initial commit")
+            run_g(self.tmp, "push", "-u", "origin", "main")
+
+            # 1. GET /api/git?action=status
+            st, _, raw = self.request("GET", "/api/git?file=paper.pdf&action=status")
+            self.assertEqual(st, 200)
+            gs = json.loads(raw.decode("utf-8"))
+            self.assertTrue(gs["is_repo"])
+            self.assertEqual(gs["branch"], "main")
+            self.assertEqual(gs["changes"], [])
+
+            # 2. Modify intro.tex -> diff -> push
+            (self.tmp / "sections" / "intro.tex").write_text(
+                "\\section{Introduction}\\label{sec:intro}\nUpdated intro paragraph.\n",
+                encoding="utf-8",
+            )
+            st_d, _, raw_d = self.request("GET", "/api/git?file=paper.pdf&action=diff")
+            self.assertEqual(st_d, 200)
+            self.assertIn("Updated intro paragraph.", json.loads(raw_d.decode("utf-8"))["diff"])
+
+            st_p, _, raw_p = self.request(
+                "POST",
+                "/api/git",
+                body=json.dumps({"file": "paper.pdf", "action": "push", "message": "Edit intro"}).encode("utf-8"),
+                headers=self.authed_headers(),
+            )
+            self.assertEqual(st_p, 200)
+            pr = json.loads(raw_p.decode("utf-8"))
+            self.assertTrue(pr["ok"])
+            self.assertTrue(pr["committed"])
+
+            # 3. Collaborator pushes upstream -> local pull brings it cleanly
+            collab_dir = Path(rtmp) / "collab"
+            run_g(Path(rtmp), "clone", "-b", "main", str(remote_dir), str(collab_dir))
+            run_g(collab_dir, "config", "user.name", "Collab")
+            run_g(collab_dir, "config", "user.email", "collab@example.com")
+            (collab_dir / "sections" / "intro.tex").write_text(
+                "\\section{Introduction}\\label{sec:intro}\nCollaborator edit.\n",
+                encoding="utf-8",
+            )
+            run_g(collab_dir, "add", "sections/intro.tex")
+            run_g(collab_dir, "commit", "-m", "Collab edit")
+            run_g(collab_dir, "push", "origin", "main")
+
+            st_pl, _, raw_pl = self.request(
+                "POST",
+                "/api/git",
+                body=json.dumps({"file": "paper.pdf", "action": "pull"}).encode("utf-8"),
+                headers=self.authed_headers(),
+            )
+            self.assertEqual(st_pl, 200)
+            self.assertTrue(json.loads(raw_pl.decode("utf-8"))["ok"])
+            self.assertIn("Collaborator edit.", (self.tmp / "sections" / "intro.tex").read_text(encoding="utf-8"))
+
+            # 4. Anti-lock staging guard: unignored .locks.json MUST NOT be committed/pushed
+            (self.tmp / "paper.locks.json").write_text('{"version":1,"locks":{}}', encoding="utf-8")
+            st_blk, _, raw_blk = self.request(
+                "POST",
+                "/api/git",
+                body=json.dumps({"file": "paper.pdf", "action": "push", "message": "Try lock leak"}).encode("utf-8"),
+                headers=self.authed_headers(),
+            )
+            self.assertEqual(st_blk, 200)
+            blk = json.loads(raw_blk.decode("utf-8"))
+            self.assertFalse(blk["ok"])
+            self.assertIn("gitignore", blk["error"].lower())
+
+
+class TestMultiParagraphComposerAndShortcuts(unittest.TestCase):
+    """Verify multi-paragraph review basket, custom prompt modal, and keyboard shortcuts."""
+
+    def test_multi_paragraph_composer_and_shortcuts_rendered_and_valid_js(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            'id="batchReviewBar"',
+            'id="batchPickSecBtn"',
+            'id="batchPickPageBtn"',
+            'id="batchChatBtn"',
+            'id="batchReviewBtn"',
+            'id="reviewModalBackdrop"',
+            'id="reviewTargetsList"',
+            'id="reviewPresetsRow"',
+            'id="reviewPromptInput"',
+            'id="reviewSendBtn"',
+            'id="reviewCopyBtn"',
+            "formatMultiItemContextMarkdown",
+            "openReviewComposer",
+            "submitReviewComposer",
+            "togglePickItem",
+            "pickCurrentSection",
+            "pickCurrentPage",
+            "stepZhCard",
+            "REVIEW_PRESETS",
+            "card-pick-btn",
+        ):
+            self.assertIn(marker, html)
+
+        # Ensure extracted JS passes node --check cleanly
+        node_bin = shutil.which("node")
+        if node_bin:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+            self.assertGreaterEqual(len(scripts), 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                for idx, js_src in enumerate(scripts):
+                    js_file = Path(tmp) / f"composer_check_{idx}.js"
+                    js_file.write_text(js_src, encoding="utf-8")
+                    chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(chk.returncode, 0, f"JS syntax error:\n{chk.stderr}")
+
+
+    def test_dropdown_contrast_and_three_column_layout_contracts(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            "color-scheme: dark;",
+            "select option, select optgroup",
+            'id="triColBtn"',
+            'id="paneTabBothBtn"',
+            'id="texPaneHost"',
+            'id="splitterTex"',
+            'id="exitTriColBtn"',
+            ".split-container.tri-col > #texPaneHost { order: 1; }",
+            ".split-container.tri-col > #zhPane { order: 3;",
+            ".split-container.tri-col > #viewer { order: 5;",
+            "function isTexPaneVisible()",
+            "function isZhPaneVisible()",
+            "paper_tri_widths",
+        ):
+            self.assertIn(marker, html)
+        srv = (ROOT_DIR / "sidecars" / "paper_viewer" / "server.mjs").read_text(encoding="utf-8")
+        self.assertIn("color-scheme: dark;", srv)
+        self.assertIn("select option, select optgroup", srv)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

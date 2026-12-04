@@ -37,7 +37,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.4.1"
+SERVER_VERSION = "0.5.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -455,7 +455,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "app_compile_tex",
         "title": "Save and Compile LaTeX Source (App)",
-        "description": "Optionally save LaTeX (.tex) content (root or \\input subfile) and run pdflatex/xelatex on the root manuscript to refresh the PDF.",
+        "description": "Optionally save LaTeX (.tex) content (root or \\input subfile) and run pdflatex/xelatex/lualatex (with SyncTeX and optional BibTeX) on the root manuscript to refresh the PDF.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -464,10 +464,89 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "expected_mtime": {"type": ["number", "null"]},
                 "force": {"type": "boolean"},
                 "engine": {"type": "string"},
+                "run_bibtex": {"type": ["boolean", "string"]},
                 "pdf_path": {"type": "string"},
                 "file": {"type": "string"},
                 "zh_path": {"type": "string"},
             },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_list_files",
+        "title": "List Project Files & Symbols (App)",
+        "description": "List editable project files (.tex, .bib, .sty, .cls), figure assets, and extracted BibTeX/label/macro symbols for autocomplete.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_manage_file",
+        "title": "Manage Project File or Asset (App)",
+        "description": "Create or rename unlocked project files, upload figure assets, or render inline previews strictly inside the manuscript directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create_file", "rename_file", "upload_asset", "preview_asset"]},
+                "rel_path": {"type": "string"},
+                "new_rel_path": {"type": "string"},
+                "content_b64": {"type": "string"},
+                "text_content": {"type": "string"},
+                "overwrite": {"type": "boolean"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["action", "rel_path"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_synctex",
+        "title": "SyncTeX Forward/Inverse Jump (App)",
+        "description": "Run bidirectional SyncTeX mapping between LaTeX (tex_rel, line) and PDF (page, x, y).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["forward", "inverse"]},
+                "tex_rel": {"type": "string"},
+                "line": {"type": "integer", "minimum": 1},
+                "col": {"type": "integer", "minimum": 1},
+                "page": {"type": "integer", "minimum": 1},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["direction"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_git_sync",
+        "title": "Git Sync Status/Diff/Pull/Push (App)",
+        "description": "Inspect Git status/diff or execute safe pull/commit-and-push (blocking lock/companion staging) inside the manuscript repo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "diff", "pull", "push"]},
+                "message": {"type": "string"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
         "_meta": _APP_ONLY_META,
@@ -1022,11 +1101,13 @@ class ChengmenMcpServer:
             if not save_res.get("ok"):
                 return self._tool_ok(f"Save conflict before compile: {save_res.get('error', '')}", save_res)
         engine = str(args.get("engine") or "auto")
+        run_bibtex = args.get("run_bibtex", "auto")
         comp = paper_viewer.compile_tex_for(
             pdf_path,
             explicit_zh=explicit_zh,
             default_file=zh_default,
             engine=engine,
+            run_bibtex=run_bibtex,
         )
         if save_res is not None:
             comp["saved"] = True
@@ -1037,6 +1118,90 @@ class ChengmenMcpServer:
             comp["tex_files"] = save_res.get("tex_files", [])
         status_txt = "OK" if comp.get("ok") else f"FAILED ({comp.get('error', '')})"
         return self._tool_ok(f"Compile {pdf_path.name}: {status_txt}", comp)
+
+    def _tool_app_list_files(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        out = paper_viewer.list_project_files_for(pdf_path, explicit_zh=explicit_zh, default_file=zh_default)
+        n_files = len(out.get("files") or [])
+        sym = out.get("symbols") or {}
+        summary = (
+            f"Project files for {pdf_path.name}: {n_files} files "
+            f"({len(sym.get('citations') or [])} cites, {len(sym.get('labels') or [])} labels)"
+        )
+        return self._tool_ok(summary, out)
+
+    def _tool_app_manage_file(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        action = str(args.get("action") or "").strip()
+        rel_path = str(args.get("rel_path") or "").strip()
+        if not action or not rel_path:
+            raise ValueError("'action' and 'rel_path' are required.")
+        out = paper_viewer.manage_project_file_for(
+            pdf_path,
+            action=action,
+            rel_path=rel_path,
+            new_rel_path=args.get("new_rel_path"),
+            content_b64=args.get("content_b64"),
+            text_content=args.get("text_content"),
+            overwrite=bool(args.get("overwrite")),
+            explicit_zh=explicit_zh,
+            default_file=zh_default,
+        )
+        return self._tool_ok(f"Project file {action}: {out.get('rel', rel_path)}", out)
+
+    def _tool_app_synctex(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        direction = str(args.get("direction") or "forward").strip().lower()
+        if direction == "inverse":
+            page = int(args.get("page") or 1)
+            x_pt = float(args.get("x") if args.get("x") is not None else 72.0)
+            y_pt = float(args.get("y") if args.get("y") is not None else 100.0)
+            out = paper_viewer.synctex_inverse_for(
+                pdf_path,
+                page,
+                x_pt,
+                y_pt,
+                explicit_zh=explicit_zh,
+                default_file=zh_default,
+            )
+            msg = f"SyncTeX inverse p.{page} -> {out.get('tex_rel', '')}:{out.get('line', '')}"
+            return self._tool_ok(msg, out)
+        if direction == "forward":
+            tex_rel = str(args.get("tex_rel") or "").strip() or None
+            line = int(args.get("line") or 1)
+            col = int(args.get("col") or 1)
+            out = paper_viewer.synctex_forward_for(
+                pdf_path,
+                tex_rel,
+                line,
+                col,
+                explicit_zh=explicit_zh,
+                default_file=zh_default,
+            )
+            msg = f"SyncTeX forward {out.get('tex_rel', '')}:{line} -> p.{out.get('page', '')}"
+            return self._tool_ok(msg, out)
+        raise ValueError(f"Unsupported synctex direction: {direction!r}")
+
+    def _tool_app_git_sync(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        action = str(args.get("action") or "status").strip().lower()
+        out = paper_viewer.git_sync_for(
+            pdf_path,
+            action=action,
+            message=args.get("message"),
+            explicit_zh=explicit_zh,
+            default_file=zh_default,
+        )
+        msg = f"Git {action}: {'OK' if out.get('ok') else out.get('error', 'failed')}"
+        return self._tool_ok(msg, out)
 
     def _render_capped_png_payload(self, pdf_path: Path, page_idx: int, zoom: float = 2.0) -> tuple[str, float]:
         """Render PNG base64 staying strictly within MAX_PAGE_RESULT_BYTES."""
@@ -1380,6 +1545,10 @@ class ChengmenMcpServer:
                     "app_get_tex": self._tool_app_get_tex,
                     "app_save_tex": self._tool_app_save_tex,
                     "app_compile_tex": self._tool_app_compile_tex,
+                    "app_list_files": self._tool_app_list_files,
+                    "app_manage_file": self._tool_app_manage_file,
+                    "app_synctex": self._tool_app_synctex,
+                    "app_git_sync": self._tool_app_git_sync,
                     "app_get_page_svg": self._tool_app_get_page_svg,
                     "app_get_page_png": self._tool_app_get_page_png,
                     "app_get_text_layer": self._tool_app_get_text_layer,

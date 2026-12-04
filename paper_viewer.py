@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import OrderedDict
+import gzip
 import http.server
 import inspect
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -467,6 +469,96 @@ def _read_pdf_snapshot(path: Path) -> tuple[bytes, float, int, int, bool]:
     return data, st2.st_mtime, st2.st_mtime_ns, len(data), False
 
 
+_FOOTNOTE_NOTICE_RE = re.compile(
+    r"^(?:"
+    r"preliminary\s+work\b|"
+    r"under\s+review\b|"
+    r"preprint\b|"
+    r"proceedings\s+of\b|"
+    r"published\s+as\s+a\s+conference\b|"
+    r"correspondence\s+to\b|"
+    r"copyright\b|"
+    r"\*?\s*equal\s+contribution\b|"
+    r"\d+\s*(?:anonymous\s+institution|department\s+of|university\s+of|institute\s+of)"
+    r")"
+)
+
+
+def _filter_column_footnotes(
+    col_blks: list[tuple[float, float, float, float, str, str, int, float]],
+    col_rules: list[tuple[float, float, float]],
+    ph: float,
+    body_fs: float,
+    prose_anchors: list[tuple[str, str]],
+) -> list[tuple[float, float, float, float, str, str, int, float]]:
+    """Strip bottom-of-column LaTeX footnotes (via footnote rule or conference notice fallback)
+    so cross-column paragraphs never absorb footnote text mid-sentence."""
+    if not col_blks:
+        return col_blks
+
+    def _matches_anchor(ntxt: str) -> bool:
+        for _pid, panc in prose_anchors:
+            if not panc:
+                continue
+            if ntxt.startswith(panc) or (len(panc) >= 12 and panc in ntxt):
+                return True
+        return False
+
+    def _estimate_local_prose_fs(blks: list[tuple[float, float, float, float, str, str, int, float]]) -> float:
+        # Use substantial prose blocks in this column (avoiding appendix-wide table skew on body_fs)
+        long_fs = sorted(b[7] for b in blks if b[7] > 0.0 and len(b[4].strip()) >= 40)
+        if long_fs:
+            return long_fs[len(long_fs) // 2]
+        any_fs = sorted(b[7] for b in blks if b[7] > 0.0)
+        if any_fs:
+            return any_fs[len(any_fs) // 2]
+        return body_fs
+
+    upper_blks = [b for b in col_blks if b[1] < ph * 0.78]
+    ref_fs = max(body_fs, _estimate_local_prose_fs(upper_blks or col_blks))
+    fn_max_fs = ref_fs - 0.45
+    body_x0s = [b[0] for b in col_blks if b[7] >= fn_max_fs]
+    col_left_x = min(body_x0s) if body_x0s else min(b[0] for b in col_blks)
+
+    # 1. Geometric LaTeX \footnoterule detection: isolated left-aligned short horizontal rule
+    #    in the lower half of the column where every block below it has footnote font size.
+    cand_rules = [
+        (rx0, rx1, ry)
+        for (rx0, rx1, ry) in col_rules
+        if abs(rx0 - col_left_x) <= 14.0
+        and sum(1 for (_ox0, _ox1, oy) in col_rules if abs(oy - ry) <= 3.0) == 1
+    ]
+    cand_rules.sort(key=lambda r: r[2])
+
+    kept = list(col_blks)
+    for _rx0, _rx1, ry in cand_rules:
+        below = [b for b in kept if b[1] >= ry - 2.0]
+        if not below:
+            continue
+        above = [b for b in kept if b[1] < ry - 2.0]
+        rule_ref_fs = max(body_fs, _estimate_local_prose_fs(above) if above else ref_fs)
+        rule_fn_max_fs = rule_ref_fs - 0.45
+        if all(0.0 < b[7] <= rule_fn_max_fs and not _matches_anchor(b[5]) for b in below):
+            kept = above
+            break
+
+    # 2. Fallback for rule-less conference copyright / affiliation / correspondence footnotes
+    #    sitting at the very bottom of the column.
+    while kept:
+        b = kept[-1]
+        if (
+            b[1] >= ph * 0.78
+            and 0.0 < b[7] <= fn_max_fs
+            and not _matches_anchor(b[5])
+            and _FOOTNOTE_NOTICE_RE.match(b[5])
+        ):
+            kept.pop()
+        else:
+            break
+
+    return kept
+
+
 def _parse_manual_sent_align(manual_align: Any, n_zh: int, n_en: int) -> list[list[int]] | None:
     if not isinstance(manual_align, list) or len(manual_align) != n_zh:
         return None
@@ -520,6 +612,7 @@ def build_regions(
 
             page_dims: list[tuple[float, float]] = []
             raw_blocks_per_page: list[list[tuple[float, float, float, float, str, str, int, float]]] = []
+            hrules_per_page: list[list[tuple[float, float, float]]] = []
             words_by_page_bno: dict[tuple[int, int], list[tuple]] = {}
             body_fs_samples: list[float] = []
 
@@ -527,6 +620,21 @@ def build_regions(
                 pw = float(page.rect.width) or 1.0
                 ph = float(page.rect.height) or 1.0
                 page_dims.append((pw, ph))
+
+                hrules: list[tuple[float, float, float]] = []
+                try:
+                    for drw in page.get_drawings():
+                        rr = drw.get("rect")
+                        if rr is None:
+                            continue
+                        rw = float(rr.width)
+                        rh = float(rr.height)
+                        ry0 = float(rr.y0)
+                        if rh <= 2.5 and 24.0 <= rw <= pw * 0.45 and ph * 0.50 <= ry0 <= ph * 0.915:
+                            hrules.append((float(rr.x0), float(rr.x1), ry0))
+                except Exception:
+                    hrules = []
+                hrules_per_page.append(hrules)
 
                 page_words = page.get_text("words")
                 body_left_x = _estimate_body_left_x(
@@ -728,8 +836,19 @@ def build_regions(
                     )
                 )
 
+                def rule_in_float(r: tuple[float, float, float]) -> bool:
+                    rcx = (r[0] + r[1]) / 2.0
+                    rcy = r[2]
+                    for _, (fx0, fy0, fx1, fy1) in fboxes:
+                        if fx0 <= rcx <= fx1 and fy0 <= rcy <= fy1:
+                            return True
+                    return False
+
+                page_rules = [r for r in hrules_per_page[p_idx] if not rule_in_float(r)]
+
                 if is_onecol:
                     pblks.sort(key=lambda b: (b[1], b[0]))
+                    pblks = _filter_column_footnotes(pblks, page_rules, ph, body_fs, prose_anchors)
                 else:
                     full_top = [b for b in pblks if b[0] < mid - 60 and b[2] > mid + 60 and b[1] < ph * 0.28]
                     rest = [b for b in pblks if b not in full_top]
@@ -738,6 +857,10 @@ def build_regions(
                     full_top.sort(key=lambda b: b[1])
                     left_col.sort(key=lambda b: b[1])
                     right_col.sort(key=lambda b: b[1])
+                    left_rules = [r for r in page_rules if (r[0] + r[1]) / 2.0 < mid]
+                    right_rules = [r for r in page_rules if (r[0] + r[1]) / 2.0 >= mid]
+                    left_col = _filter_column_footnotes(left_col, left_rules, ph, body_fs, prose_anchors)
+                    right_col = _filter_column_footnotes(right_col, right_rules, ph, body_fs, prose_anchors)
                     pblks = full_top + left_col + right_col
 
                 for b in pblks:
@@ -1746,6 +1869,400 @@ def _build_project_tex_index(
     return tex_files, item_files
 
 
+_EDITABLE_TEXT_EXTS = frozenset({".tex", ".bib", ".cls", ".sty", ".bst", ".txt", ".md"})
+_EDITABLE_SPECIAL_NAMES = frozenset({".gitignore", "latexmkrc", ".latexmkrc"})
+_ASSET_EXTS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".svg", ".eps", ".webp"})
+_UPLOADABLE_ASSET_EXTS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".svg", ".webp"})
+_SKIP_PROJECT_DIRS = frozenset({
+    ".git", ".hg", ".svn", ".paper_viewer", "__pycache__", "node_modules",
+    ".pytest_cache", ".vscode", ".idea", ".venv", "venv",
+})
+_BUILD_ARTIFACT_EXTS = frozenset({
+    ".aux", ".bbl", ".blg", ".log", ".out", ".toc", ".lof", ".lot",
+    ".fls", ".fdb_latexmk", ".gz", ".nav", ".snm", ".vrb", ".bcf",
+    ".xml", ".dvi", ".ps", ".tmp", ".synctex",
+})
+_MAX_UPLOAD_ASSET_BYTES = 6 * 1024 * 1024  # 6 MiB decoded (fits inside 8 MiB JSON POST cap)
+
+
+def _is_forbidden_project_rel(norm_rel: str, name: str) -> bool:
+    low_rel = norm_rel.replace("\\", "/").lower()
+    low_name = name.lower()
+    parts = [p for p in low_rel.split("/") if p]
+    if any(p in _SKIP_PROJECT_DIRS for p in parts):
+        return True
+    if low_name.endswith(".locks.json") or low_name.endswith("_zh.json"):
+        return True
+    return False
+
+
+def _resolve_project_file(
+    root_tex: Path,
+    rel_path: str | None,
+    *,
+    allowed_kind: str = "editable",
+) -> tuple[Path, str]:
+    """Resolve a relative project file strictly confined inside `root_tex.parent`."""
+    root_p = Path(root_tex).resolve()
+    root_dir = root_p.parent
+    rel_raw = (rel_path or "").strip().replace("\\", "/")
+    if not rel_raw or rel_raw == root_p.name:
+        return root_p, root_p.name
+    if rel_raw.startswith("/") or ":" in rel_raw or rel_raw.startswith("~"):
+        raise ValueError(f"Invalid relative project path: {rel_path!r}")
+    cand = (root_dir / rel_raw).resolve()
+    try:
+        norm_rel = cand.relative_to(root_dir).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"Project file escapes manuscript directory: {rel_path!r}") from exc
+    if _is_forbidden_project_rel(norm_rel, cand.name):
+        raise ValueError(f"Protected or internal path is not allowed: {rel_path!r}")
+
+    suf = cand.suffix.lower()
+    is_editable = (suf in _EDITABLE_TEXT_EXTS) or (cand.name.lower() in _EDITABLE_SPECIAL_NAMES)
+    is_asset = suf in _ASSET_EXTS
+    if allowed_kind == "editable" and not is_editable:
+        raise ValueError(f"Refusing non-editable file type: {cand.name}")
+    if allowed_kind == "asset" and not is_asset:
+        raise ValueError(f"Unsupported asset file type: {cand.name}")
+    if allowed_kind == "upload_asset" and suf not in _UPLOADABLE_ASSET_EXTS:
+        raise ValueError(f"Unsupported upload asset type: {cand.name}")
+    if allowed_kind == "any_project" and not (is_editable or is_asset):
+        raise ValueError(f"Unsupported project file type: {cand.name}")
+    return cand, norm_rel
+
+
+def _extract_project_symbols(root_tex: Path) -> dict[str, Any]:
+    """Extract BibTeX citation keys, LaTeX \\label targets, custom macros, and figure assets for autocomplete."""
+    root_p = Path(root_tex).resolve()
+    root_dir = root_p.parent
+    citations: list[dict[str, str]] = []
+    seen_cite: set[str] = set()
+    labels: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    macros: list[str] = []
+    seen_macros: set[str] = set()
+    figures: list[str] = []
+
+    bib_entry_re = re.compile(r"@([a-zA-Z]+)\s*\{\s*([^,\s}]+)\s*,")
+    bib_field_re = re.compile(r"\b(title|author|year)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|\"([^\"]*)\"|(\d{4}))", re.I)
+    label_re = re.compile(r"\\label(?:\[[^\]]*\])?\{([^}]+)\}")
+    macro_re = re.compile(r"\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand)\*?\s*\{\\([a-zA-Z]+)\}")
+
+    total_bib_bytes = 0
+    for cur_dir, dirs, files in os.walk(root_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_PROJECT_DIRS and not d.startswith("."))
+        cur_p = Path(cur_dir)
+        try:
+            rel_dir = cur_p.relative_to(root_dir)
+            if len(rel_dir.parts) > 4:
+                dirs[:] = []
+                continue
+        except ValueError:
+            continue
+
+        for fname in sorted(files):
+            fp = cur_p / fname
+            try:
+                rel = fp.relative_to(root_dir).as_posix()
+            except ValueError:
+                continue
+            if _is_forbidden_project_rel(rel, fname):
+                continue
+            suf = fp.suffix.lower()
+
+            if suf == ".bib" and total_bib_bytes < 2 * 1024 * 1024:
+                try:
+                    raw = fp.read_text(encoding="utf-8-sig", errors="replace")
+                    total_bib_bytes += len(raw)
+                except OSError:
+                    continue
+                matches = list(bib_entry_re.finditer(raw))
+                for idx, m in enumerate(matches):
+                    etype = m.group(1).lower()
+                    if etype in ("string", "preamble", "comment"):
+                        continue
+                    key = m.group(2).strip()
+                    if not key or key in seen_cite:
+                        continue
+                    seen_cite.add(key)
+                    end_pos = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+                    chunk = raw[m.end():min(end_pos, m.end() + 1200)]
+                    meta: dict[str, str] = {"key": key, "title": "", "author": "", "year": ""}
+                    for fm in bib_field_re.finditer(chunk):
+                        fk = fm.group(1).lower()
+                        fv = (fm.group(2) or fm.group(3) or fm.group(4) or "").strip()
+                        fv = re.sub(r"\s+", " ", fv.replace("{", "").replace("}", ""))
+                        if fk in meta and not meta[fk]:
+                            meta[fk] = fv[:100]
+                    citations.append(meta)
+                    if len(citations) >= 800:
+                        break
+
+            elif suf == ".tex":
+                try:
+                    raw = fp.read_text(encoding="utf-8-sig", errors="replace")
+                except OSError:
+                    continue
+                for ln_no, ln in enumerate(raw.splitlines(), 1):
+                    clean_ln = ln.split("%", 1)[0]
+                    for lm in label_re.finditer(clean_ln):
+                        lbl = lm.group(1).strip()
+                        if lbl and lbl not in seen_labels and len(labels) < 800:
+                            seen_labels.add(lbl)
+                            labels.append({"label": lbl, "file": rel, "line": ln_no})
+                    if fp == root_p or ln_no <= 200:
+                        for mm in macro_re.finditer(clean_ln):
+                            mname = "\\" + mm.group(1)
+                            if mname not in seen_macros and len(macros) < 300:
+                                seen_macros.add(mname)
+                                macros.append(mname)
+
+            elif suf in _ASSET_EXTS:
+                # Skip root compiled manuscript PDF from insertable figures list
+                if fp.parent == root_dir and suf == ".pdf" and fp.stem == root_p.stem:
+                    continue
+                if len(figures) < 400:
+                    figures.append(rel)
+
+    citations.sort(key=lambda x: x["key"].lower())
+    labels.sort(key=lambda x: x["label"].lower())
+    macros.sort(key=str.lower)
+    figures.sort(key=str.lower)
+    return {
+        "citations": citations,
+        "labels": labels,
+        "macros": macros,
+        "figures": figures,
+    }
+
+
+def list_project_files_for(
+    pdf_path: Path,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    """List modular project files (TeX, Bib, styles, figures) and autocomplete symbols."""
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    zh_path, raw_zh, items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _root_str, _root_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+    root_dir = root_tex.parent.resolve()
+    ldata = _call_load_locks(path)
+    locked_set = set((ldata.get("locks") or {}).keys())
+    tex_files, _item_files = _build_project_tex_index(root_tex, items, locked_set)
+    tex_by_rel = {tf["rel"]: tf for tf in tex_files}
+
+    entries: list[dict[str, Any]] = []
+    seen_rels: set[str] = set()
+    for cur_dir, dirs, files in os.walk(root_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_PROJECT_DIRS and not d.startswith("."))
+        cur_p = Path(cur_dir)
+        try:
+            rel_dir = cur_p.relative_to(root_dir)
+            if len(rel_dir.parts) > 4:
+                dirs[:] = []
+                continue
+        except ValueError:
+            continue
+        for fname in sorted(files):
+            fp = cur_p / fname
+            try:
+                rel = fp.relative_to(root_dir).as_posix()
+            except ValueError:
+                continue
+            if _is_forbidden_project_rel(rel, fname):
+                continue
+            suf = fp.suffix.lower()
+            if suf in _BUILD_ARTIFACT_EXTS and fname.lower() not in _EDITABLE_SPECIAL_NAMES:
+                continue
+            if fp.parent == root_dir and suf == ".pdf" and fp.stem == root_tex.stem:
+                continue
+            is_editable = (suf in _EDITABLE_TEXT_EXTS) or (fname.lower() in _EDITABLE_SPECIAL_NAMES)
+            is_asset = suf in _ASSET_EXTS
+            if not (is_editable or is_asset):
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if suf == ".tex":
+                kind = "tex"
+            elif suf == ".bib":
+                kind = "bib"
+            elif suf in (".sty", ".cls", ".bst"):
+                kind = "style"
+            elif is_asset:
+                kind = "asset"
+            else:
+                kind = "other"
+            tinfo = tex_by_rel.get(rel)
+            dir_part = str(rel_dir.as_posix()) if rel_dir.parts else ""
+            entries.append({
+                "rel": rel,
+                "dir": dir_part,
+                "name": fname,
+                "kind": kind,
+                "editable": is_editable,
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "is_root": bool(tinfo["is_root"]) if tinfo else (rel == root_tex.name),
+                "included": bool(tinfo is not None),
+                "lines": int(tinfo["lines"]) if tinfo else 0,
+                "locked_count": int(tinfo["locked_count"]) if tinfo else 0,
+            })
+            seen_rels.add(rel)
+            if len(entries) >= 500:
+                break
+        if len(entries) >= 500:
+            break
+
+    kind_rank = {"tex": 0, "bib": 1, "style": 2, "asset": 3, "other": 4}
+    entries.sort(key=lambda e: (0 if e["is_root"] else 1, kind_rank.get(e["kind"], 9), e["dir"], e["name"].lower()))
+    symbols = _extract_project_symbols(root_tex)
+    return {
+        "ok": True,
+        "file": path.name,
+        "root_tex": root_tex.name,
+        "root_dir": str(root_dir),
+        "files": entries,
+        "symbols": symbols,
+    }
+
+
+def manage_project_file_for(
+    pdf_path: Path,
+    *,
+    action: str,
+    rel_path: str,
+    new_rel_path: str | None = None,
+    content_b64: str | None = None,
+    text_content: str | None = None,
+    overwrite: bool = False,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    """Create/rename editable files or upload/preview figure assets strictly within the paper directory."""
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    zh_path, raw_zh, _items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _root_str, _root_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
+
+    act = (action or "").strip().lower()
+    if act == "create_file":
+        target, norm_rel = _resolve_project_file(root_tex, rel_path, allowed_kind="editable")
+        if target.exists() and not overwrite:
+            raise ValueError(f"File already exists: {norm_rel}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        init_txt = text_content if isinstance(text_content, str) else ""
+        if not init_txt and target.suffix.lower() == ".tex":
+            depth = len(Path(norm_rel).parts) - 1
+            rel_root = ("../" * depth) + root_tex.name
+            init_txt = f"% !TeX root = {rel_root}\n"
+        target.write_text(init_txt, encoding="utf-8")
+        return {"ok": True, "action": act, "rel": norm_rel, "size": target.stat().st_size}
+
+    if act == "rename_file":
+        if not new_rel_path or not isinstance(new_rel_path, str):
+            raise ValueError("'new_rel_path' is required for rename_file.")
+        src, src_rel = _resolve_project_file(root_tex, rel_path, allowed_kind="any_project")
+        dst, dst_rel = _resolve_project_file(root_tex, new_rel_path, allowed_kind="any_project")
+        if not src.is_file():
+            raise FileNotFoundError(f"Source file not found: {src_rel}")
+        if src == root_tex.resolve():
+            raise ValueError("Refusing to rename the main root TeX entry file.")
+        if dst.exists():
+            raise ValueError(f"Destination already exists: {dst_rel}")
+        # Protect files that hold active paragraph/section locks
+        ldata = _call_load_locks(path)
+        for cid, entry in (ldata.get("locks") or {}).items():
+            if isinstance(entry, dict):
+                erel = str(entry.get("tex_rel") or root_tex.name).replace("\\", "/")
+                if erel == src_rel:
+                    raise ValueError(f"Cannot rename {src_rel}: contains locked item '{cid}'. Unlock it first.")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dst)
+        return {"ok": True, "action": act, "old_rel": src_rel, "rel": dst_rel}
+
+    if act == "upload_asset":
+        if not isinstance(content_b64, str) or not content_b64.strip():
+            raise ValueError("'content_b64' is required for upload_asset.")
+        target, norm_rel = _resolve_project_file(root_tex, rel_path, allowed_kind="upload_asset")
+        if target.exists() and not overwrite:
+            raise ValueError(f"Asset already exists: {norm_rel}")
+        raw_b64 = content_b64.strip()
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 payload: {exc}") from exc
+        if len(raw_bytes) > _MAX_UPLOAD_ASSET_BYTES:
+            raise ValueError(f"Asset exceeds {_MAX_UPLOAD_ASSET_BYTES // (1024 * 1024)} MiB limit.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(raw_bytes)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        snippet = f"\\includegraphics[width=\\linewidth]{{{norm_rel}}}"
+        return {"ok": True, "action": act, "rel": norm_rel, "size": len(raw_bytes), "include_snippet": snippet}
+
+    if act == "preview_asset":
+        target, norm_rel = _resolve_project_file(root_tex, rel_path, allowed_kind="asset")
+        if not target.is_file():
+            raise FileNotFoundError(f"Asset not found: {norm_rel}")
+        suf = target.suffix.lower()
+        size = target.stat().st_size
+        if suf == ".pdf":
+            with pymupdf.open(str(target)) as adoc:
+                pcount = len(adoc)
+                if pcount == 0:
+                    raise ValueError("Empty PDF asset.")
+                pg = adoc[0]
+                mat = pymupdf.Matrix(1.6, 1.6)
+                pix = pg.get_pixmap(matrix=mat, alpha=False)
+                png_bytes = pix.tobytes("png")
+                w, h = pix.width, pix.height
+            data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+            return {
+                "ok": True, "action": act, "rel": norm_rel, "mime": "application/pdf",
+                "data_uri": data_uri, "width": w, "height": h, "page_count": pcount, "size": size,
+                "include_snippet": f"\\includegraphics[width=\\linewidth]{{{norm_rel}}}",
+            }
+        if suf in (".png", ".jpg", ".jpeg", ".webp", ".svg"):
+            if size > 4 * 1024 * 1024:
+                raise ValueError("Image asset too large to preview inline (>4 MiB).")
+            mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            raw_bytes = target.read_bytes()
+            data_uri = f"data:{mime};base64," + base64.b64encode(raw_bytes).decode("ascii")
+            return {
+                "ok": True, "action": act, "rel": norm_rel, "mime": mime,
+                "data_uri": data_uri, "size": size,
+                "include_snippet": f"\\includegraphics[width=\\linewidth]{{{norm_rel}}}",
+            }
+        return {
+            "ok": True, "action": act, "rel": norm_rel, "mime": "application/octet-stream",
+            "data_uri": "", "size": size,
+            "include_snippet": f"\\includegraphics[width=\\linewidth]{{{norm_rel}}}",
+        }
+
+    raise ValueError(f"Unsupported project file action: {action!r}")
+
+
 def get_tex_for(
     pdf_path: Path,
     *,
@@ -1762,7 +2279,9 @@ def get_tex_for(
     locked_ids = sorted((ldata.get("locks") or {}).keys())
     locked_set = set(locked_ids)
 
-    if hasattr(paper_lock, "resolve_project_subfile"):
+    if tex_rel and not str(tex_rel).strip().lower().endswith(".tex"):
+        tex_p, active_rel = _resolve_project_file(root_tex, tex_rel, allowed_kind="editable")
+    elif hasattr(paper_lock, "resolve_project_subfile"):
         tex_p, active_rel = paper_lock.resolve_project_subfile(root_tex, tex_rel)
     else:
         tex_p, active_rel = root_tex, root_tex.name
@@ -1855,15 +2374,18 @@ def save_tex_for(
 
     zh_path, raw_zh, items = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
     root_tex, root_tex_path_str, _root_uri = _resolve_tex_metadata(path, zh_path, raw_zh)
-    if hasattr(paper_lock, "resolve_project_subfile"):
+    if tex_rel and not str(tex_rel).strip().lower().endswith(".tex"):
+        tex_p, active_rel = _resolve_project_file(root_tex, tex_rel, allowed_kind="editable")
+    elif hasattr(paper_lock, "resolve_project_subfile"):
         tex_p, active_rel = paper_lock.resolve_project_subfile(root_tex, tex_rel)
     else:
         tex_p, active_rel = root_tex, root_tex.name
 
-    if tex_p.suffix.lower() != ".tex" or tex_p.name.lower().endswith(".locks.json"):
-        raise ValueError(f"Refusing to write non-TeX file: {tex_p.name}")
+    is_allowed_ext = (tex_p.suffix.lower() in _EDITABLE_TEXT_EXTS) or (tex_p.name.lower() in _EDITABLE_SPECIAL_NAMES)
+    if (not is_allowed_ext) or tex_p.name.lower().endswith(".locks.json") or tex_p.name.lower().endswith("_zh.json"):
+        raise ValueError(f"Refusing to write non-editable file: {tex_p.name}")
     if not tex_p.is_file():
-        raise FileNotFoundError(f"TeX source file not found: {tex_p}")
+        raise FileNotFoundError(f"Source file not found: {tex_p}")
 
     cur_st = tex_p.stat()
     if expected_mtime is not None and not force:
@@ -1930,7 +2452,7 @@ def save_tex_for(
             ldata = paper_lock.load_locks(path, strict=False)
             locks_dict = ldata.get("locks") if isinstance(ldata.get("locks"), dict) else {}
             locked_set = set(locks_dict.keys())
-            if locks_dict and items:
+            if tex_p.suffix.lower() == ".tex" and locks_dict and items:
                 if hasattr(paper_lock, "locate_project_tex_spans"):
                     located = paper_lock.locate_project_tex_spans(root_tex, items)
                 elif hasattr(paper_lock, "locate_tex_spans"):
@@ -1988,14 +2510,48 @@ def save_tex_for(
     }
 
 
-def _parse_latex_log_diagnostics(log_text: str) -> tuple[list[dict], list[str]]:
+def _parse_latex_diagnostics_rich(
+    log_text: str,
+    *,
+    blg_text: str = "",
+    root_tex_name: str = "",
+) -> tuple[list[dict], list[str], list[dict]]:
+    """Parse LaTeX `.log` and optional BibTeX `.blg` into (errors, legacy_warnings, rich_diagnostics)."""
     errors: list[dict] = []
     warnings: list[str] = []
-    if not log_text:
-        return errors, warnings
-    lines = log_text.splitlines()
-    for i, ln in enumerate(lines):
+    diagnostics: list[dict] = []
+    if not log_text and not blg_text:
+        return errors, warnings, diagnostics
+
+    file_stack: list[str] = [root_tex_name] if root_tex_name else []
+    open_file_re = re.compile(r"\((?:\./|\.\\)?([^\s()\"']+\.(?:tex|sty|cls|bbl|bib))", re.I)
+
+    def _cur_tex_file() -> str:
+        for fn in reversed(file_stack):
+            if fn.lower().endswith(".tex"):
+                return fn
+        return root_tex_name
+
+    lines = (log_text or "").splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
         s = ln.strip()
+
+        # Lightweight paren-based TeX input file tracking
+        for m_of in open_file_re.finditer(ln):
+            rel_f = m_of.group(1).replace("\\", "/").lstrip("./")
+            if rel_f and not rel_f.startswith("/") and ":" not in rel_f:
+                file_stack.append(rel_f)
+        if ")" in ln and len(file_stack) > 1:
+            n_open = ln.count("(")
+            n_close = ln.count(")")
+            for _ in range(max(0, n_close - n_open)):
+                if len(file_stack) > 1:
+                    file_stack.pop()
+
+        cur_f = _cur_tex_file()
+
         if s.startswith("!"):
             msg = s[1:].strip() or s
             line_num: int | None = None
@@ -2007,17 +2563,59 @@ def _parse_latex_log_diagnostics(log_text: str) -> tuple[list[dict], list[str]]:
                     if snippet:
                         msg = f"{msg} ({snippet[:90]})"
                     break
-            errors.append({"line": line_num, "message": msg})
-            if len(errors) >= 12:
-                break
+            item = {"severity": "error", "category": "latex", "file": cur_f, "line": line_num, "message": msg}
+            if len(errors) < 20:
+                errors.append({"line": line_num, "message": msg, "file": cur_f})
+            if len(diagnostics) < 80:
+                diagnostics.append(item)
         else:
-            m_fl = re.match(r"^[^:\s]+\.tex:(\d+):\s*(.+)$", s)
+            m_fl = re.match(r"^(?:\./|\.\\)?([^:\s]+\.tex):(\d+):\s*(.+)$", s)
             if m_fl and ("error" in s.lower() or "undefined" in s.lower() or "missing" in s.lower()):
-                errors.append({"line": int(m_fl.group(1)), "message": m_fl.group(2).strip()})
-                if len(errors) >= 12:
-                    break
-        if "Overfull \\hbox" in s and len(warnings) < 8:
-            warnings.append(s)
+                ef = m_fl.group(1).replace("\\", "/")
+                eln = int(m_fl.group(2))
+                emsg = m_fl.group(3).strip()
+                if len(errors) < 20:
+                    errors.append({"line": eln, "message": emsg, "file": ef})
+                if len(diagnostics) < 80:
+                    diagnostics.append({"severity": "error", "category": "latex", "file": ef, "line": eln, "message": emsg})
+            elif "Overfull \\hbox" in s or "Overfull \\vbox" in s:
+                if len(warnings) < 24:
+                    warnings.append(s)
+                m_at = re.search(r"at lines?\s+(\d+)", s)
+                wln = int(m_at.group(1)) if m_at else None
+                if len(diagnostics) < 80:
+                    diagnostics.append({"severity": "warning", "category": "box", "file": cur_f, "line": wln, "message": s})
+            elif s.startswith(("LaTeX Warning:", "Package natbib Warning:", "Package hyperref Warning:", "Package cleveref Warning:")):
+                # Join single continuation line if TeX wrapped the warning
+                full_w = s
+                if i + 1 < len(lines) and lines[i + 1].startswith(("               ", "                ", "(")):
+                    nxt = lines[i + 1].strip()
+                    if nxt and not nxt.startswith(("!", "LaTeX ", "Package ", "Overfull", "Underfull")):
+                        full_w = f"{s} {nxt}"
+                m_in = re.search(r"on input line (\d+)", full_w)
+                wln = int(m_in.group(1)) if m_in else None
+                cat = "ref" if ("Citation" in full_w or "Reference" in full_w or "Label" in full_w) else "warning"
+                if len(warnings) < 24:
+                    warnings.append(full_w)
+                if len(diagnostics) < 80:
+                    diagnostics.append({"severity": "warning", "category": cat, "file": cur_f, "line": wln, "message": full_w})
+        i += 1
+
+    if blg_text:
+        for bln in blg_text.splitlines():
+            bs = bln.strip()
+            if bs.startswith("Warning--") or "error message" in bs.lower():
+                sev = "error" if "error message" in bs.lower() else "warning"
+                if len(warnings) < 24 and sev == "warning":
+                    warnings.append(f"BibTeX: {bs}")
+                if len(diagnostics) < 80:
+                    diagnostics.append({"severity": sev, "category": "bibtex", "file": "", "line": None, "message": f"BibTeX: {bs}"})
+
+    return errors, warnings, diagnostics
+
+
+def _parse_latex_log_diagnostics(log_text: str) -> tuple[list[dict], list[str]]:
+    errors, warnings, _diag = _parse_latex_diagnostics_rich(log_text)
     return errors, warnings
 
 
@@ -2027,6 +2625,7 @@ def compile_tex_for(
     explicit_zh: Path | None = None,
     default_file: str | None = None,
     engine: str = "auto",
+    run_bibtex: bool | str = "auto",
 ) -> dict:
     path = Path(pdf_path).resolve()
     zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
@@ -2056,8 +2655,12 @@ def compile_tex_for(
             "engine": chosen,
             "returncode": -1,
             "elapsed_sec": 0.0,
-            "errors": [{"line": None, "message": f"未在系统 PATH 中找到编译器 `{chosen}`"}],
+            "errors": [{"line": None, "message": f"未在系统 PATH 中找到编译器 `{chosen}`", "file": tex_p.name}],
             "warnings": [],
+            "diagnostics": [{"severity": "error", "category": "latex", "file": tex_p.name, "line": None, "message": f"未在系统 PATH 中找到编译器 `{chosen}`"}],
+            "synctex_available": False,
+            "bibtex_ran": False,
+            "log_tail": "",
             "error": f"LaTeX compiler '{chosen}' not found on PATH.",
         }
 
@@ -2082,58 +2685,114 @@ def compile_tex_for(
         env["TEXINPUTS"] = prefix + env.get("TEXINPUTS", "")
         env["BSTINPUTS"] = prefix + env.get("BSTINPUTS", "")
 
-    cmd = [bin_path, "-interaction=nonstopmode", tex_p.stem]
+    cmd = [bin_path, "-interaction=nonstopmode", "-synctex=1", tex_p.stem]
     t0 = time.monotonic()
     passes = 0
+    bibtex_ran = False
     proc_rc = 0
     out_tail = ""
+    log_file = work_dir / f"{tex_p.stem}.log"
+    aux_file = work_dir / f"{tex_p.stem}.aux"
+    bbl_file = work_dir / f"{tex_p.stem}.bbl"
+    blg_file = work_dir / f"{tex_p.stem}.blg"
+
+    def _run_latex_pass() -> tuple[int, str, str]:
+        p = subprocess.run(
+            cmd,
+            cwd=str(work_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=50,
+        )
+        tail = "\n".join((p.stdout or "").splitlines()[-40:])
+        ltxt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else (p.stdout or "")
+        return p.returncode, tail, ltxt
+
     try:
-        for pass_idx in range(2):
-            passes += 1
-            proc = subprocess.run(
-                cmd,
-                cwd=str(work_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=45,
-            )
-            proc_rc = proc.returncode
-            out_tail = "\n".join((proc.stdout or "").splitlines()[-25:])
-            log_file = work_dir / f"{tex_p.stem}.log"
-            log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else (proc.stdout or "")
-            if proc_rc != 0:
-                break
-            if pass_idx == 0 and ("Rerun to get" in log_txt or "Label(s) may have changed" in log_txt):
-                continue
-            break
+        passes += 1
+        proc_rc, out_tail, log_txt = _run_latex_pass()
+
+        # Run bibtex automatically if bibliography data is present and stale/missing or requested
+        if proc_rc == 0:
+            need_bib = False
+            if run_bibtex is True or str(run_bibtex).lower() == "true":
+                need_bib = True
+            elif str(run_bibtex).lower() == "auto" and aux_file.is_file():
+                aux_txt = aux_file.read_text(encoding="utf-8", errors="replace")
+                if "\\bibdata{" in aux_txt:
+                    if not bbl_file.is_file() or "Citation `" in log_txt or "undefined citations" in log_txt.lower():
+                        need_bib = True
+                    else:
+                        bbl_mt = bbl_file.stat().st_mtime
+                        for bf in work_dir.glob("*.bib"):
+                            if bf.stat().st_mtime > bbl_mt:
+                                need_bib = True
+                                break
+            bibtex_bin = shutil.which("bibtex")
+            if need_bib and bibtex_bin:
+                bibtex_ran = True
+                subprocess.run(
+                    [bibtex_bin, tex_p.stem],
+                    cwd=str(work_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=25,
+                )
+                # Two follow-up passes after bibtex to settle citations & cross-refs
+                for _ in range(2):
+                    passes += 1
+                    proc_rc, out_tail, log_txt = _run_latex_pass()
+                    if proc_rc != 0:
+                        break
+            elif "Rerun to get" in log_txt or "Label(s) may have changed" in log_txt:
+                passes += 1
+                proc_rc, out_tail, log_txt = _run_latex_pass()
     except subprocess.TimeoutExpired:
         return {
             "ok": False,
             "engine": chosen,
             "returncode": -2,
             "elapsed_sec": round(time.monotonic() - t0, 2),
-            "errors": [{"line": None, "message": f"{chosen} 编译超时（>45s），请检查是否存在死循环宏或缺失输入提示"}],
+            "errors": [{"line": None, "message": f"{chosen} 编译超时（>50s），请检查是否存在死循环宏或缺失输入提示", "file": tex_p.name}],
             "warnings": [],
-            "error": f"{chosen} timed out after 45s.",
+            "diagnostics": [{"severity": "error", "category": "latex", "file": tex_p.name, "line": None, "message": f"{chosen} 编译超时（>50s）"}],
+            "synctex_available": False,
+            "bibtex_ran": bibtex_ran,
+            "log_tail": out_tail,
+            "error": f"{chosen} timed out after 50s.",
         }
 
     elapsed = round(time.monotonic() - t0, 2)
-    log_file = work_dir / f"{tex_p.stem}.log"
     log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else out_tail
-    errors, warnings = _parse_latex_log_diagnostics(log_txt)
+    blg_txt = blg_file.read_text(encoding="utf-8", errors="replace") if blg_file.is_file() else ""
+    errors, warnings, diagnostics = _parse_latex_diagnostics_rich(log_txt, blg_text=blg_txt, root_tex_name=tex_p.name)
 
     built_pdf = work_dir / f"{tex_p.stem}.pdf"
     target_pdf = path if path.exists() else built_pdf
     ok = (proc_rc == 0 or (not errors and target_pdf.is_file() and "Output written on" in log_txt)) and proc_rc == 0
     pdf_mt = target_pdf.stat().st_mtime if target_pdf.is_file() else 0.0
+    synctex_ok = (work_dir / f"{tex_p.stem}.synctex.gz").is_file() or (work_dir / f"{tex_p.stem}.synctex").is_file()
+    log_tail_lines = log_txt.splitlines()[-120:]
+    if blg_txt:
+        blg_warn_lines = [l for l in blg_txt.splitlines() if "Warning--" in l or "error" in l.lower()]
+        if blg_warn_lines:
+            log_tail_lines.append("--- BibTeX (.blg) ---")
+            log_tail_lines.extend(blg_warn_lines[:20])
+
     return {
         "ok": ok,
         "engine": chosen,
         "passes": passes,
+        "bibtex_ran": bibtex_ran,
+        "synctex_available": synctex_ok,
         "returncode": proc_rc,
         "elapsed_sec": elapsed,
         "tex": tex_p.name,
@@ -2142,8 +2801,509 @@ def compile_tex_for(
         "pdf_mtime_str": time.strftime("%H:%M:%S", time.localtime(pdf_mt)) if pdf_mt else "--:--:--",
         "errors": errors,
         "warnings": warnings,
+        "diagnostics": diagnostics,
+        "log_tail": "\n".join(log_tail_lines),
         "error": errors[0]["message"] if (not ok and errors) else (None if ok else f"{chosen} exited with code {proc_rc}"),
     }
+
+
+# =====================================================================
+# SyncTeX Bidirectional Jump (CLI + pure-Python .synctex.gz fallback)
+# =====================================================================
+
+def _synctex_file_for(pdf_path: Path) -> Path | None:
+    p = Path(pdf_path).resolve()
+    gz = p.with_suffix(".synctex.gz")
+    if gz.is_file():
+        return gz
+    raw = p.with_suffix(".synctex")
+    if raw.is_file():
+        return raw
+    return None
+
+
+def _parse_synctex_gz_fallback(synctex_file: Path) -> tuple[dict[int, Path], list[dict[str, Any]]]:
+    """Lightweight pure-Python `.synctex(.gz)` box parser used when `synctex` CLI is unavailable."""
+    raw = gzip.decompress(synctex_file.read_bytes()).decode("utf-8", errors="replace") if synctex_file.suffix.lower() == ".gz" else synctex_file.read_text(encoding="utf-8", errors="replace")
+    inputs: dict[int, Path] = {}
+    boxes: list[dict[str, Any]] = []
+    unit = 1.0
+    mag = 1000.0
+    cur_page = 0
+    # TeX scaled points -> PDF points factor: (unit * mag / 1000) / 65536 * (72 / 72.27)
+    box_re = re.compile(r"^[\[\(vhkx](\d+),(\d+)(?:,\d+)?:(-?\d+),(-?\d+)(?::(-?\d+),(-?\d+),(-?\d+))?")
+    for ln in raw.splitlines():
+        if ln.startswith("Input:"):
+            parts = ln.split(":", 2)
+            if len(parts) == 3:
+                try:
+                    inputs[int(parts[1])] = Path(parts[2].strip())
+                except ValueError:
+                    pass
+        elif ln.startswith("Unit:"):
+            try:
+                unit = float(ln.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif ln.startswith("Magnification:"):
+            try:
+                mag = float(ln.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif ln.startswith("{"):
+            try:
+                cur_page = int(ln[1:].strip())
+            except ValueError:
+                pass
+        elif ln.startswith("}"):
+            cur_page = 0
+        elif cur_page > 0:
+            m = box_re.match(ln)
+            if m:
+                scale = (unit * (mag / 1000.0)) / 65536.0 * (72.0 / 72.27)
+                tag = int(m.group(1))
+                line_no = int(m.group(2))
+                h = int(m.group(3)) * scale
+                v = int(m.group(4)) * scale
+                w = (int(m.group(5)) * scale) if m.group(5) is not None else 180.0
+                ht = (int(m.group(6)) * scale) if m.group(6) is not None else 12.0
+                boxes.append({"page": cur_page, "tag": tag, "line": line_no, "h": h, "v": v, "w": max(16.0, abs(w)), "ht": max(10.0, abs(ht))})
+    return inputs, boxes
+
+
+def _normalize_synctex_input_to_rel(raw_input: str, root_dir: Path) -> str:
+    cleaned = raw_input.strip().replace("\\", "/")
+    cleaned = re.sub(r"/\./", "/", cleaned)
+    cand = Path(cleaned)
+    if not cand.is_absolute():
+        cand = (root_dir / cand).resolve()
+    else:
+        try:
+            cand = cand.resolve()
+        except OSError:
+            pass
+    try:
+        return cand.relative_to(root_dir).as_posix()
+    except ValueError:
+        # Try case-insensitive match on Windows
+        low_root = str(root_dir).replace("\\", "/").lower().rstrip("/") + "/"
+        low_cand = str(cand).replace("\\", "/").lower()
+        if low_cand.startswith(low_root):
+            return str(cand).replace("\\", "/")[len(low_root):]
+        return cand.name
+
+
+def synctex_forward_for(
+    pdf_path: Path,
+    tex_rel: str | None,
+    line: int,
+    col: int = 1,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    """Forward SyncTeX: map `(tex_rel, line)` -> exact PDF `(page, rect)` ratios."""
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    stx = _synctex_file_for(path)
+    if stx is None:
+        return {"ok": False, "available": False, "error": "尚未生成 .synctex.gz，请先点击「保存并编译」一次以启用精准行级跳转。"}
+
+    zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    tex_p, active_rel = _resolve_project_file(root_tex, tex_rel, allowed_kind="editable")
+    ln_no = max(1, int(line))
+    col_no = max(1, int(col))
+
+    with pymupdf.open(str(path)) as doc:
+        page_sizes = [(float(pg.rect.width), float(pg.rect.height)) for pg in doc]
+
+    hits: list[dict[str, Any]] = []
+    synctex_bin = shutil.which("synctex")
+    if synctex_bin:
+        for tex_arg in (active_rel, str(tex_p)):
+            if hits:
+                break
+            try:
+                proc = subprocess.run(
+                    [synctex_bin, "view", "-i", f"{ln_no}:{col_no}:{tex_arg}", "-o", str(path.name)],
+                    cwd=str(root_tex.parent),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=6,
+                )
+                cur: dict[str, float] = {}
+                for raw_ln in (proc.stdout or "").splitlines():
+                    s = raw_ln.strip()
+                    if s.startswith("Page:"):
+                        if "page" in cur:
+                            hits.append(dict(cur))
+                        cur = {"page": float(s.split(":", 1)[1].strip())}
+                    elif s.startswith(("h:", "v:", "W:", "H:", "x:", "y:")):
+                        k, v = s.split(":", 1)
+                        try:
+                            cur[k] = float(v.strip())
+                        except ValueError:
+                            pass
+                if "page" in cur:
+                    hits.append(dict(cur))
+            except Exception:
+                hits = []
+
+    if not hits:
+        try:
+            inputs, boxes = _parse_synctex_gz_fallback(stx)
+            root_dir = root_tex.parent.resolve()
+            match_tags = {
+                tag for tag, ip in inputs.items()
+                if _normalize_synctex_input_to_rel(str(ip), root_dir).lower() == active_rel.lower()
+            }
+            cands = [b for b in boxes if b["tag"] in match_tags]
+            if cands:
+                best = min(cands, key=lambda b: abs(b["line"] - ln_no))
+                hits = [{"page": float(best["page"]), "h": best["h"], "v": best["v"], "W": best["w"], "H": best["ht"]}]
+        except Exception:
+            hits = []
+
+    if not hits:
+        return {"ok": False, "available": True, "tex_rel": active_rel, "line": ln_no, "error": "SyncTeX 未在该行找到对应 PDF 框（可能是注释或导言区）"}
+
+    best_hit = hits[0]
+    page_num = max(1, min(len(page_sizes), int(best_hit.get("page", 1))))
+    pw, ph = page_sizes[page_num - 1]
+    hx = float(best_hit.get("h", best_hit.get("x", 72.0)))
+    vy = float(best_hit.get("v", best_hit.get("y", 100.0)))
+    ww = max(24.0, float(best_hit.get("W", 220.0)))
+    hh = max(11.0, float(best_hit.get("H", 13.0)))
+    x0 = max(0.0, min(0.98, hx / pw))
+    y0 = max(0.0, min(0.98, (vy - hh) / ph))
+    x1 = max(x0 + 0.02, min(1.0, (hx + ww) / pw))
+    y1 = max(y0 + 0.012, min(1.0, (vy + 3.0) / ph))
+    return {
+        "ok": True,
+        "available": True,
+        "tex_rel": active_rel,
+        "line": ln_no,
+        "page": page_num,
+        "rect": [round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)],
+    }
+
+
+def synctex_inverse_for(
+    pdf_path: Path,
+    page: int,
+    x_pt: float,
+    y_pt: float,
+    *,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    """Inverse SyncTeX: map PDF `(page, x_pt, y_pt)` -> exact `(tex_rel, line)`."""
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    stx = _synctex_file_for(path)
+    if stx is None:
+        return {"ok": False, "available": False, "error": "尚未生成 .synctex.gz，请先点击「保存并编译」一次。"}
+
+    zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    root_dir = root_tex.parent.resolve()
+    pg_no = max(1, int(page))
+
+    found_input = ""
+    found_line = 0
+    found_col = 1
+    synctex_bin = shutil.which("synctex")
+    if synctex_bin:
+        for pdf_arg in (path.name, str(path)):
+            if found_input and found_line > 0:
+                break
+            try:
+                proc = subprocess.run(
+                    [synctex_bin, "edit", "-o", f"{pg_no}:{float(x_pt):.2f}:{float(y_pt):.2f}:{pdf_arg}"],
+                    cwd=str(root_dir),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=6,
+                )
+                for raw_ln in (proc.stdout or "").splitlines():
+                    s = raw_ln.strip()
+                    if s.startswith("Input:") and not found_input:
+                        found_input = s.split(":", 1)[1].strip()
+                    elif s.startswith("Line:") and not found_line:
+                        try:
+                            found_line = int(s.split(":", 1)[1].strip())
+                        except ValueError:
+                            pass
+                    elif s.startswith("Column:"):
+                        try:
+                            found_col = max(1, int(s.split(":", 1)[1].strip()))
+                        except ValueError:
+                            pass
+            except Exception:
+                found_input = ""
+                found_line = 0
+
+    if not found_input or found_line <= 0:
+        try:
+            inputs, boxes = _parse_synctex_gz_fallback(stx)
+            pg_boxes = [b for b in boxes if b["page"] == pg_no and b["tag"] in inputs]
+            if pg_boxes:
+                best = min(pg_boxes, key=lambda b: abs(b["v"] - float(y_pt)) * 3.0 + abs(b["h"] - float(x_pt)))
+                found_input = str(inputs[best["tag"]])
+                found_line = int(best["line"])
+        except Exception:
+            pass
+
+    if not found_input or found_line <= 0:
+        return {"ok": False, "available": True, "page": pg_no, "error": "未找到该坐标对应的 LaTeX 源码行"}
+
+    rel = _normalize_synctex_input_to_rel(found_input, root_dir)
+    # Confine strictly to editable project files inside root_dir
+    try:
+        _tp, norm_rel = _resolve_project_file(root_tex, rel, allowed_kind="editable")
+    except ValueError:
+        return {"ok": False, "available": True, "page": pg_no, "error": f"SyncTeX 命中外部或非编辑文件：{rel}"}
+    return {
+        "ok": True,
+        "available": True,
+        "page": pg_no,
+        "tex_rel": norm_rel,
+        "line": found_line,
+        "col": found_col,
+    }
+
+
+# =====================================================================
+# Local Git / GitHub Sync Helper (status / diff / pull / push)
+# =====================================================================
+
+def _run_git(cwd: Path, args: list[str], timeout: int = 25) -> subprocess.CompletedProcess:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise RuntimeError("未在系统 PATH 中找到 `git`，请先安装 Git。")
+    return subprocess.run(
+        [git_bin, *args],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _collect_git_status(work_dir: Path) -> dict[str, Any]:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return {"ok": False, "git_available": False, "is_repo": False, "error": "系统未安装 Git"}
+    # Only attach to a git repo rooted at work_dir (or its immediate parent project folder),
+    # never an unrelated ancestor such as the user's home directory.
+    wd = work_dir.resolve()
+    if not ((wd / ".git").exists() or (wd.parent != wd and (wd.parent / ".git").exists())):
+        return {"ok": True, "git_available": True, "is_repo": False, "work_dir": str(wd)}
+
+    top = _run_git(wd, ["rev-parse", "--show-toplevel"], timeout=6)
+    if top.returncode != 0:
+        return {"ok": True, "git_available": True, "is_repo": False, "work_dir": str(wd)}
+    top_path = Path(top.stdout.strip()).resolve()
+    if top_path not in (wd, wd.parent):
+        return {"ok": True, "git_available": True, "is_repo": False, "work_dir": str(wd)}
+
+    branch = _run_git(wd, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=6).stdout.strip()
+    upstream_p = _run_git(wd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], timeout=6)
+    upstream = upstream_p.stdout.strip() if upstream_p.returncode == 0 else ""
+    remote_p = _run_git(wd, ["remote", "get-url", "origin"], timeout=6)
+    remote_url = remote_p.stdout.strip() if remote_p.returncode == 0 else ""
+
+    ahead, behind = 0, 0
+    if upstream:
+        ab = _run_git(wd, ["rev-list", "--left-right", "--count", f"HEAD...{upstream}"], timeout=6)
+        if ab.returncode == 0:
+            parts = ab.stdout.strip().split()
+            if len(parts) == 2:
+                try:
+                    ahead, behind = int(parts[0]), int(parts[1])
+                except ValueError:
+                    pass
+
+    porc = _run_git(wd, ["status", "--porcelain=v1", "-uall", "--", "."], timeout=10)
+    changes: list[dict[str, str]] = []
+    has_conflicts = False
+    for ln in (porc.stdout or "").splitlines():
+        if len(ln) >= 4:
+            st_code = ln[:2]
+            rel_p = ln[3:].strip().strip('"')
+            if "U" in st_code or st_code in ("AA", "DD"):
+                has_conflicts = True
+            changes.append({"status": st_code.strip() or st_code, "path": rel_p})
+
+    log_p = _run_git(wd, ["log", "-n", "8", "--pretty=format:%h\t%ad\t%an\t%s", "--date=short"], timeout=8)
+    commits: list[dict[str, str]] = []
+    if log_p.returncode == 0:
+        for ln in (log_p.stdout or "").splitlines():
+            parts = ln.split("\t", 3)
+            if len(parts) == 4:
+                commits.append({
+                    "hash": parts[0],
+                    "date": parts[1],
+                    "when": parts[1],
+                    "author": parts[2],
+                    "subject": parts[3],
+                })
+
+    stat_p = _run_git(wd, ["diff", "--stat", "--", "."], timeout=8)
+    return {
+        "ok": True,
+        "git_available": True,
+        "is_repo": True,
+        "repo_root": str(top_path),
+        "branch": branch,
+        "upstream": upstream,
+        "remote_url": remote_url,
+        "ahead": ahead,
+        "behind": behind,
+        "clean": len(changes) == 0,
+        "has_conflicts": has_conflicts,
+        "changes": changes[:100],
+        "commits": commits,
+        "recent_commits": commits,
+        "diff_stat": (stat_p.stdout or "").strip()[:2000],
+    }
+
+
+def git_sync_for(
+    pdf_path: Path,
+    *,
+    action: str = "status",
+    message: str | None = None,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    """Run safe Git status/diff/pull/push operations for the manuscript repository."""
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    work_dir = root_tex.parent.resolve()
+
+    act = (action or "status").strip().lower()
+    if act == "status":
+        return _collect_git_status(work_dir)
+
+    st0 = _collect_git_status(work_dir)
+    if not st0.get("is_repo"):
+        return {**st0, "ok": False, "error": "当前论文目录尚未初始化 Git 仓库。"}
+
+    if act == "diff":
+        d = _run_git(work_dir, ["diff", "HEAD", "--", "."], timeout=10)
+        txt = d.stdout or ""
+        truncated = len(txt) > 120_000
+        return {
+            "ok": True,
+            "action": "diff",
+            "diff": txt[:120_000],
+            "truncated": truncated,
+            "branch": st0.get("branch", ""),
+        }
+
+    if act == "pull":
+        if st0.get("has_conflicts"):
+            return {**st0, "ok": False, "action": "pull", "error": "当前存在未解决的合并冲突，请先处理冲突后再拉取。"}
+        if not st0.get("remote_url"):
+            return {**st0, "ok": False, "action": "pull", "error": "尚未配置远端仓库 origin，无法拉取。"}
+        prev_head = _run_git(work_dir, ["rev-parse", "HEAD"], timeout=6).stdout.strip()
+        p = _run_git(work_dir, ["pull", "--rebase", "--autostash"], timeout=30)
+        new_head = _run_git(work_dir, ["rev-parse", "HEAD"], timeout=6).stdout.strip()
+        out_txt = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
+        st1 = _collect_git_status(work_dir)
+        return {
+            **st1,
+            "ok": p.returncode == 0,
+            "action": "pull",
+            "updated": bool(p.returncode == 0 and new_head and new_head != prev_head),
+            "output": out_txt[:2000],
+            "error": None if p.returncode == 0 else (out_txt[:400] or f"git pull failed (rc={p.returncode})"),
+        }
+
+    if act == "push":
+        if st0.get("has_conflicts"):
+            return {**st0, "ok": False, "action": "push", "error": "存在未解决冲突，已拒绝提交推送。"}
+        add_p = _run_git(work_dir, ["add", "-A", "--", "."], timeout=12)
+        if add_p.returncode != 0:
+            err = (add_p.stderr or add_p.stdout or "git add failed").strip()
+            return {**st0, "ok": False, "action": "push", "error": err}
+
+        # Safety check: never allow `.locks.json` or `.paper_viewer/` to be committed!
+        staged_p = _run_git(work_dir, ["diff", "--cached", "--name-only"], timeout=8)
+        staged_files = [ln.strip() for ln in (staged_p.stdout or "").splitlines() if ln.strip()]
+        bad_staged = [f for f in staged_files if _is_forbidden_project_rel(f, Path(f).name)]
+        if bad_staged:
+            _run_git(work_dir, ["reset", "HEAD", "--", *bad_staged], timeout=8)
+            return {
+                **_collect_git_status(work_dir),
+                "ok": False,
+                "action": "push",
+                "error": f"已拦截提交受保护的本地伴随/锁文件：{', '.join(bad_staged[:4])}（请加入 .gitignore）",
+            }
+
+        committed = False
+        commit_hash = ""
+        if staged_files:
+            msg_clean = re.sub(r"[\r\n]+", " ", str(message or "").strip())
+            if not msg_clean:
+                msg_clean = "chore: update manuscript from Chengmen Paper Viewer"
+            c_p = _run_git(work_dir, ["commit", "-m", msg_clean[:200]], timeout=15)
+            if c_p.returncode != 0:
+                err = (c_p.stderr or c_p.stdout or "git commit failed").strip()
+                return {**_collect_git_status(work_dir), "ok": False, "action": "push", "error": err[:400]}
+            committed = True
+            commit_hash = _run_git(work_dir, ["rev-parse", "--short", "HEAD"], timeout=6).stdout.strip()
+
+        pushed = False
+        push_out = ""
+        if st0.get("remote_url"):
+            push_args = ["push"] if st0.get("upstream") else ["push", "-u", "origin", st0.get("branch") or "HEAD"]
+            p_p = _run_git(work_dir, push_args, timeout=30)
+            push_out = ((p_p.stdout or "") + "\n" + (p_p.stderr or "")).strip()
+            if p_p.returncode != 0:
+                return {
+                    **_collect_git_status(work_dir),
+                    "ok": False,
+                    "action": "push",
+                    "committed": committed,
+                    "commit_hash": commit_hash,
+                    "pushed": False,
+                    "output": push_out[:2000],
+                    "error": push_out[:400] or f"git push failed (rc={p_p.returncode})",
+                }
+            pushed = True
+        else:
+            push_out = "已本地提交（未配置 origin 远端，跳过 push）"
+
+        st1 = _collect_git_status(work_dir)
+        return {
+            **st1,
+            "ok": True,
+            "action": "push",
+            "committed": committed,
+            "commit_hash": commit_hash,
+            "pushed": pushed,
+            "output": push_out[:2000],
+            "error": None,
+        }
+
+    raise ValueError(f"Unsupported git action: {action!r}")
 
 
 def render_viewer_html(
@@ -2188,6 +3348,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <title>Paper Bilingual Vector Preview</title>
   <style>
     :root {
+      color-scheme: dark;
       --bg: var(--color-background-primary, #1a1c20);
       --toolbar: var(--color-background-secondary, #25282e);
       --panel: var(--color-background-secondary, #202228);
@@ -2208,6 +3369,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       --btn-hover: var(--color-border-primary, #404550);
     }
     [data-theme="light"] {
+      color-scheme: light;
       --bg: var(--color-background-primary, #f4f6f9);
       --toolbar: var(--color-background-secondary, #ffffff);
       --panel: var(--color-background-secondary, #f8f9fb);
@@ -2279,6 +3441,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 12px;
       padding: 0 7px;
       outline: none;
+    }
+    select {
+      color-scheme: dark;
+      background-color: var(--btn-bg);
+      color: var(--text);
+    }
+    select option, select optgroup {
+      background-color: #25282e;
+      color: #eaecef;
+    }
+    [data-theme="light"] select {
+      color-scheme: light;
+    }
+    [data-theme="light"] select option, [data-theme="light"] select optgroup {
+      background-color: #ffffff;
+      color: #1b2230;
     }
     button {
       cursor: pointer;
@@ -2543,7 +3721,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
       height: 5px;
       cursor: row-resize;
     }
-    .splitter.hidden, .zh-pane.hidden { display: none; }
+    .splitter.hidden, .zh-pane.hidden, .tex-pane-host.hidden { display: none; }
+
+    .tex-pane-host {
+      flex: 0 0 34%;
+      min-width: 210px;
+      min-height: 180px;
+      background: var(--panel);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .split-container.tri-col { flex-direction: row !important; }
+    .split-container.tri-col > #texPaneHost { order: 1; }
+    .split-container.tri-col > #splitterTex { order: 2; width: 5px; height: auto; cursor: col-resize; }
+    .split-container.tri-col > #zhPane { order: 3; min-width: 200px; }
+    .split-container.tri-col > #splitter { order: 4; width: 5px; height: auto; cursor: col-resize; }
+    .split-container.tri-col > #viewer { order: 5; min-width: 210px; }
+    .tex-solo-header {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      background: #23262d;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    [data-theme="light"] .tex-solo-header {
+      background: var(--toolbar);
+    }
 
     .zh-pane {
       flex: 0 0 42%;
@@ -2678,16 +3884,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .lock-popover {
       display: none;
-      position: absolute;
-      right: 0;
-      top: 28px;
-      width: 268px;
+      position: fixed;
+      top: 40px;
+      left: 8px;
+      width: min(268px, calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
       background: #22262e;
       border: 1px solid #424a59;
       border-radius: 8px;
       box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
       padding: 9px;
-      z-index: 80;
+      z-index: 95;
     }
     .lock-popover.open { display: block; }
     .lock-pop-title {
@@ -2926,6 +4133,252 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 11px;
       padding: 0 8px;
     }
+    .card-pick-btn {
+      width: 18px;
+      height: 18px;
+      min-width: 18px;
+      padding: 0;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: transparent;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .card-pick-btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .card-pick-btn.is-picked {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .zh-card.is-picked {
+      border-color: var(--accent);
+      box-shadow: inset 3px 0 0 var(--accent);
+      background: var(--card-active);
+    }
+    .batch-review-bar {
+      display: none;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 6px 10px;
+      background: var(--toolbar);
+      border-bottom: 1px solid var(--accent);
+      font-size: 11px;
+    }
+    .batch-review-bar.open { display: flex; }
+    .batch-count-pill {
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 11px;
+    }
+    .batch-ids-preview {
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10.5px;
+      max-width: 190px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .batch-review-bar button {
+      height: 22px;
+      font-size: 11px;
+      padding: 0 7px;
+    }
+    .batch-review-bar button.primary {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .review-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(10, 12, 18, 0.58);
+      backdrop-filter: blur(2px);
+      z-index: 120;
+      padding: 16px;
+    }
+    .review-modal-backdrop.open { display: flex; }
+    .review-modal {
+      width: 100%;
+      max-width: 560px;
+      max-height: 86vh;
+      overflow-y: auto;
+      background: var(--card);
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      box-shadow: 0 16px 42px rgba(0, 0, 0, 0.55);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      color: var(--text);
+    }
+    .review-modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .review-modal-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .review-modal-kbd {
+      font-size: 10.5px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .review-targets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: center;
+      max-height: 82px;
+      overflow-y: auto;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+    }
+    .review-target-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(106, 161, 255, 0.35);
+      color: var(--text);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .review-target-chip.is-locked {
+      border-color: rgba(56, 189, 248, 0.65);
+    }
+    .review-target-chip button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 0 2px;
+      height: 14px;
+      font-size: 11px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .review-target-chip button:hover { color: var(--text); }
+    .review-excerpt-box {
+      display: none;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: var(--bg);
+      border-left: 3px solid var(--accent);
+      font-size: 11.5px;
+      color: var(--muted);
+      max-height: 76px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .review-excerpt-box.open { display: block; }
+    .review-presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .review-preset-btn {
+      height: 24px;
+      font-size: 11px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background: var(--btn-bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .review-preset-btn:hover,
+    .review-preset-btn.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .review-prompt-input {
+      width: 100%;
+      min-height: 92px;
+      max-height: 220px;
+      resize: vertical;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12.5px;
+      line-height: 1.5;
+      font-family: inherit;
+      outline: none;
+    }
+    .review-prompt-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .review-modal-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .review-lock-hint {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .review-modal-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+    .review-modal-actions button {
+      height: 27px;
+      font-size: 11.5px;
+      padding: 0 11px;
+      border-radius: 6px;
+    }
+    .review-modal-actions button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .review-modal-actions button.primary:hover {
+      filter: brightness(1.08);
+    }
     .empty-guide {
       position: absolute;
       inset: 0;
@@ -3080,10 +4533,125 @@ HTML_PAGE = r"""<!DOCTYPE html>
       color: var(--muted);
       margin-left: 3px;
     }
-    .edit-tex-card-btn:hover {
+    .edit-tex-card-btn:hover,
+    .edit-tex-card-btn.active {
       border-color: var(--accent);
       color: var(--text);
       background: var(--accent-soft);
+      font-weight: 600;
+    }
+    .inline-tex-editor {
+      margin-top: 8px;
+      padding: 8px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--accent);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      cursor: default;
+    }
+    .inline-tex-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .inline-tex-loc {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .inline-tex-head-btns {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .inline-tex-head-btns button {
+      height: 20px;
+      font-size: 10px;
+      padding: 0 6px;
+    }
+    .inline-tex-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .inline-tex-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .inline-tex-title-input {
+      width: 100%;
+      height: 28px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 0 8px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--accent);
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+    }
+    .inline-tex-area {
+      width: 100%;
+      min-height: 76px;
+      max-height: 260px;
+      padding: 7px 8px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      resize: vertical;
+      outline: none;
+    }
+    .inline-tex-area:focus,
+    .inline-tex-title-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .inline-tex-err {
+      padding: 5px 7px;
+      border-radius: 5px;
+      background: rgba(220, 38, 38, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10.5px;
+      line-height: 1.4;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    [data-theme="light"] .inline-tex-err { color: #b91c1c; }
+    .inline-tex-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .inline-tex-actions-left,
+    .inline-tex-actions-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .inline-tex-actions button {
+      height: 24px;
+      font-size: 11px;
+      padding: 0 8px;
     }
     .tex-controls {
       display: none;
@@ -3174,25 +4742,275 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .tex-diag-bar {
       display: none;
       flex-direction: column;
-      gap: 3px;
-      max-height: 110px;
-      overflow-y: auto;
-      padding: 6px 10px;
-      background: rgba(220, 38, 38, 0.12);
-      border-bottom: 1px solid rgba(239, 68, 68, 0.45);
+      max-height: 175px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
       font-size: 11px;
       flex-shrink: 0;
     }
     .tex-diag-bar.open { display: flex; }
+    .tex-diag-bar.has-errors {
+      border-bottom-color: rgba(239, 68, 68, 0.55);
+    }
+    .tex-diag-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 8px;
+      background: var(--card);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .tex-diag-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .tex-diag-tab {
+      height: 20px;
+      font-size: 10.5px;
+      padding: 0 7px;
+      border-radius: 4px;
+    }
+    .tex-diag-tab.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .tex-diag-body {
+      overflow-y: auto;
+      padding: 5px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
     .tex-diag-item {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
       cursor: pointer;
       color: #fca5a5;
-      padding: 2px 5px;
+      padding: 3px 6px;
       border-radius: 4px;
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      line-height: 1.4;
     }
+    .tex-diag-item.is-warn { color: #fcd34d; }
     [data-theme="light"] .tex-diag-item { color: #b91c1c; }
-    .tex-diag-item:hover { background: rgba(239, 68, 68, 0.18); }
+    [data-theme="light"] .tex-diag-item.is-warn { color: #b45309; }
+    .tex-diag-item:hover { background: rgba(106, 161, 255, 0.14); }
+    .tex-diag-loc {
+      flex-shrink: 0;
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 3px;
+      background: var(--btn-bg);
+      color: var(--accent);
+    }
+    .tex-diag-log {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10.5px;
+      line-height: 1.42;
+      color: var(--muted);
+      user-select: text;
+    }
+    /* Phase 1: TeXPage-grade workspace (file tree + find/replace + syntax editor + autocomplete) */
+    .tex-workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .tex-file-tree {
+      width: 184px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .tex-file-tree.collapsed { display: none; }
+    .tex-file-tree.drop-hover {
+      outline: 2px dashed var(--accent);
+      outline-offset: -3px;
+      background: var(--accent-soft);
+    }
+    .tex-tree-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 5px 7px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--card);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      flex-shrink: 0;
+    }
+    .tex-tree-actions {
+      display: flex;
+      gap: 3px;
+    }
+    .tex-tree-actions button {
+      height: 20px;
+      font-size: 10px;
+      padding: 0 5px;
+    }
+    .tex-tree-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 5px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .tex-tree-group {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 6px 5px 2px;
+    }
+    .tex-tree-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      color: var(--text);
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .tex-tree-item:hover {
+      background: var(--card-hover);
+    }
+    .tex-tree-item.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .tex-tree-item-main {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex: 1;
+    }
+    .tex-tree-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tex-tree-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .tex-tree-rename {
+      opacity: 0;
+      height: 17px;
+      font-size: 10px;
+      padding: 0 4px;
+      border-radius: 3px;
+    }
+    .tex-tree-item:hover .tex-tree-rename { opacity: 1; }
+    .tex-editor-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .tex-find-bar {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      padding: 5px 8px;
+      background: var(--card);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .tex-find-bar.open { display: flex; }
+    .tex-find-bar input {
+      height: 23px;
+      font-size: 11px;
+      padding: 0 7px;
+      width: 135px;
+      background: var(--bg);
+    }
+    .tex-find-bar button {
+      height: 23px;
+      font-size: 10.5px;
+      padding: 0 6px;
+    }
+    .tex-find-count {
+      font-size: 10.5px;
+      color: var(--muted);
+      min-width: 36px;
+      text-align: center;
+    }
+    .tex-asset-preview {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .tex-asset-preview.open { display: flex; }
+    .tex-asset-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+    .tex-asset-body {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .tex-asset-img {
+      max-height: 130px;
+      max-width: 240px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      object-fit: contain;
+    }
+    .tex-asset-code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      color: var(--accent);
+      background: var(--bg);
+      padding: 4px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border-subtle);
+      word-break: break-all;
+      user-select: text;
+    }
+    .tex-engine-select {
+      height: 23px;
+      font-size: 11px;
+      padding: 0 4px;
+      max-width: 82px;
+    }
     .tex-editor-box {
       position: relative;
       flex: 1;
@@ -3219,6 +5037,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       height: 20px;
       padding-right: 2px;
       border-right: 2px solid transparent;
+      cursor: pointer;
     }
     .tex-gutter-ln.is-span-line {
       color: var(--accent);
@@ -3229,18 +5048,83 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .tex-gutter-ln.is-locked-line {
       border-right-color: rgba(56, 189, 248, 0.65);
     }
-    .tex-textarea {
+    .tex-gutter-ln.is-err-line {
+      color: #f87171;
+      font-weight: 700;
+      border-right-color: #ef4444;
+      background: rgba(239, 68, 68, 0.14);
+    }
+    .tex-editor-stage {
+      position: relative;
       flex: 1;
       min-width: 0;
       height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .tex-highlight {
+      position: absolute;
+      top: 0;
+      left: 0;
+      bottom: 0;
       margin: 0;
       padding: 10px 12px 28px 10px;
+      box-sizing: border-box;
+      pointer-events: none;
+      overflow: hidden;
+      background: transparent;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 20px;
+      tab-size: 2;
+      white-space: pre-wrap;
+      word-break: break-word;
+      z-index: 1;
+    }
+    .tex-highlight.nowrap {
+      white-space: pre;
+      word-break: normal;
+    }
+    .tex-hl-line {
+      min-height: 20px;
+    }
+    .tex-hl-line.is-active-line {
+      background: rgba(106, 161, 255, 0.08);
+    }
+    .tex-hl-line.is-err-line {
+      background: rgba(239, 68, 68, 0.13);
+    }
+    .hl-comment { color: #6e7b8b; font-style: italic; }
+    .hl-sec { color: #f59e0b; font-weight: 600; }
+    .hl-env { color: #c084fc; font-weight: 600; }
+    .hl-ref { color: #38bdf8; }
+    .hl-cmd { color: #7cb3ff; }
+    .hl-math { color: #4ade80; }
+    .hl-brace { color: #fbbf24; }
+    [data-theme="light"] .hl-comment { color: #64748b; }
+    [data-theme="light"] .hl-sec { color: #b45309; }
+    [data-theme="light"] .hl-env { color: #7e22ce; }
+    [data-theme="light"] .hl-ref { color: #0284c7; }
+    [data-theme="light"] .hl-cmd { color: #1d4ed8; }
+    [data-theme="light"] .hl-math { color: #15803d; }
+    [data-theme="light"] .hl-brace { color: #b45309; }
+    .tex-textarea {
+      position: relative;
+      z-index: 2;
+      display: block;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 10px 12px 28px 10px;
+      box-sizing: border-box;
       border: none;
       border-radius: 0;
       outline: none;
       resize: none;
-      background: var(--bg);
-      color: var(--text);
+      background: transparent;
+      color: transparent;
+      caret-color: var(--text);
       font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
       font-size: 12.5px;
       line-height: 20px;
@@ -3249,10 +5133,208 @@ HTML_PAGE = r"""<!DOCTYPE html>
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .tex-textarea::selection {
+      background: rgba(106, 161, 255, 0.34);
+      color: transparent;
+    }
+    .tex-editor-stage.plain-mode .tex-highlight { display: none; }
+    .tex-editor-stage.plain-mode .tex-textarea {
+      background: var(--bg);
+      color: var(--text);
+    }
+    .tex-editor-stage.plain-mode .tex-textarea::selection {
+      color: inherit;
+    }
     .tex-textarea.nowrap {
       white-space: pre;
       word-break: normal;
       overflow-x: auto;
+    }
+    .tex-ac-popup {
+      display: none;
+      position: absolute;
+      z-index: 30;
+      min-width: 220px;
+      max-width: 340px;
+      max-height: 210px;
+      overflow-y: auto;
+      background: var(--card);
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+      padding: 3px;
+    }
+    .tex-ac-popup.open { display: block; }
+    .tex-ac-item {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      padding: 4px 7px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 11.5px;
+    }
+    .tex-ac-item:hover, .tex-ac-item.active {
+      background: var(--accent-soft);
+    }
+    .tex-ac-label {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tex-ac-detail {
+      font-size: 10px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    /* SyncTeX bidirectional cyan flash indicator on PDF */
+    .synctex-flash-box {
+      position: absolute;
+      border: 2px solid #06b6d4;
+      background: rgba(6, 182, 212, 0.24);
+      border-radius: 3px;
+      pointer-events: none;
+      box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.18);
+      animation: synctexPulse 1.8s ease-out forwards;
+      z-index: 8;
+    }
+    @keyframes synctexPulse {
+      0% { opacity: 1; transform: scale(1.015); }
+      65% { opacity: 0.92; transform: scale(1); }
+      100% { opacity: 0; transform: scale(1); }
+    }
+    /* Git sync toolbar popover */
+    .git-menu-wrap { position: relative; }
+    .git-popover {
+      display: none;
+      position: fixed;
+      top: 40px;
+      left: 8px;
+      width: min(356px, calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
+      max-height: 72vh;
+      overflow-y: auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+      padding: 10px;
+      z-index: 95;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .git-popover.open { display: flex; }
+    .git-pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .git-branch-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 600;
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px;
+    }
+    .git-ab-pill {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--btn-bg);
+      color: var(--muted);
+    }
+    .git-changes-list {
+      max-height: 120px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      padding: 5px 6px;
+    }
+    .git-change-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10.5px;
+    }
+    .git-st-tag {
+      width: 18px;
+      text-align: center;
+      font-weight: 700;
+      border-radius: 3px;
+      background: var(--btn-bg);
+      color: #fbbf24;
+      flex-shrink: 0;
+    }
+    .git-actions-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .git-actions-row input {
+      flex: 1;
+      height: 25px;
+      font-size: 11px;
+      padding: 0 7px;
+      background: var(--bg);
+    }
+    .git-diff-box {
+      display: none;
+      max-height: 180px;
+      overflow: auto;
+      margin: 0;
+      padding: 6px 8px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10px;
+      line-height: 1.4;
+      white-space: pre;
+      user-select: text;
+    }
+    .git-diff-box.open { display: block; }
+    .git-diff-add { color: #4ade80; }
+    .git-diff-del { color: #f87171; }
+    .git-diff-hunk { color: #38bdf8; }
+    .git-commits-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 6px;
+    }
+    .git-commit-row {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .git-commit-sha {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .git-commit-sub {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      color: var(--text);
     }
     .tex-mirror {
       position: absolute;
@@ -3262,6 +5344,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       left: 48px;
       right: 0;
       padding: 10px 12px 28px 10px;
+      box-sizing: border-box;
       font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
       font-size: 12.5px;
       line-height: 20px;
@@ -3304,6 +5387,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="group">
         <button id="zhToggleBtn" class="active" title="在右侧显示中文对照面板">中文对照</button>
         <button id="texToggleBtn" title="在右侧直接查看并改写 LaTeX (.tex) 英文源码">LaTeX 源码</button>
+        <button id="triColBtn" title="三栏并列同时查看：LaTeX 源码 | 中文对照 | 论文 PDF (Alt+3)">三栏并列</button>
         <button id="splitDirBtn" title="切换左右分栏 / 上下分栏">左右分栏</button>
         <button id="pdfLockMarkBtn" title="默认关闭以防干扰 PDF 排版判断；开启后仅在锁定段左侧显示细竖条">PDF锁标</button>
       </div>
@@ -3314,6 +5398,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="spacer"></div>
       <div class="group">
+        <div class="git-menu-wrap">
+          <button id="gitMenuBtn" title="本地 Git / GitHub 协作同步（拉取、Diff 预览、一键提交推送）">⎇ Git</button>
+          <div id="gitPopover" class="git-popover">
+            <div class="git-pop-head">
+              <span id="gitBranchBadge" class="git-branch-badge">⎇ 检测仓库中...</span>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <span id="gitAbPill" class="git-ab-pill" style="display:none;"></span>
+                <button id="gitRefreshBtn" style="height:21px;font-size:10.5px;padding:0 6px;" title="刷新 Git 状态">↻</button>
+              </div>
+            </div>
+            <div id="gitStatusNote" class="muted" style="font-size:10.5px;"></div>
+            <div id="gitChangesList" class="git-changes-list"></div>
+            <div class="git-actions-row">
+              <button id="gitPullBtn" title="安全拉取远端更新 (git pull --rebase --autostash)">⬇ Pull 拉取</button>
+              <button id="gitDiffBtn" title="预览当前工作区 Diff">📄 查看 Diff</button>
+            </div>
+            <pre id="gitDiffBox" class="git-diff-box"></pre>
+            <div class="git-actions-row">
+              <input id="gitCommitMsg" type="text" placeholder="提交说明 (Commit message)..." />
+              <button id="gitPushBtn" class="tex-compile-btn" title="提交并推送到远端（自动忽略锁与中文对照文件）">⬆ 推送</button>
+            </div>
+            <div id="gitCommitsList" class="git-commits-list"></div>
+          </div>
+        </div>
         <span class="live-badge" title="自动检测 PDF 与中文对照更新">
           <span id="liveDot" class="dot"></span>
           <span id="updatedAt">--:--:--</span>
@@ -3343,10 +5451,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <aside id="searchDrawer" class="search-drawer"></aside>
       <div id="splitContainer" class="split-container dir-row">
+        <section id="texPaneHost" class="tex-pane-host hidden">
+          <div id="texPaneHeader" class="tex-solo-header">
+            <div class="zh-header-top">
+              <div class="zh-title">
+                <span>LaTeX 源码</span>
+                <span id="texTriDirtyPill" class="pill dirty-pill" style="display:none;">未保存</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span id="texTriUpdatedAt" class="muted" style="font-size:11px;">源码就绪</span>
+                <button id="exitTriColBtn" style="height:21px;font-size:10.5px;padding:0 7px;" title="退出三栏并列，返回双栏视图">双栏</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <div id="splitterTex" class="splitter hidden" title="拖动调整 LaTeX 源码与中文对照宽度"></div>
         <main id="viewer" class="viewer"><div id="viewerInner" class="viewer-inner"></div></main>
         <div id="splitter" class="splitter" title="拖动调整分栏比例"></div>
         <section id="zhPane" class="zh-pane">
-          <div class="zh-header">
+          <div id="zhPaneHeader" class="zh-header">
             <div class="zh-header-top">
               <div class="pane-tabs">
                 <button id="paneTabZhBtn" class="pane-tab active" title="切换至中文逐句对照卡片">
@@ -3356,6 +5479,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <button id="paneTabTexBtn" class="pane-tab" title="切换至 LaTeX (.tex) 源码直接改写英文">
                   <span>LaTeX 源码</span>
                   <span id="texDirtyPill" class="pill dirty-pill" style="display:none;">未保存</span>
+                </button>
+                <button id="paneTabBothBtn" class="pane-tab" title="三栏并列：LaTeX 源码 | 中文对照 | 论文 PDF (Alt+3)">
+                  <span>三栏</span>
                 </button>
               </div>
               <div style="display:flex;align-items:center;gap:6px;">
@@ -3386,35 +5512,109 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <input id="zhFilterInput" class="zh-filter-input" type="text" placeholder="筛编号/中文..." />
             </div>
             <div id="texControlsRow" class="tex-controls">
+              <button id="texTreeToggleBtn" class="active" title="展开/收起左侧项目文件树（TeX / Bib / 样式 / 图表）">📁 文件</button>
               <select id="texFileSelect" class="tex-file-select" style="display:none;" title="切换主文件或 \input 子文件直接编辑"></select>
               <select id="texJumpSelect" class="tex-jump-select" title="按章节或图表一键跳转至对应 LaTeX 源码行（自动切换所属子文件）">
                 <option value="">跳至段落...</option>
               </select>
+              <select id="texEngineSelect" class="tex-engine-select" title="选择 LaTeX 编译引擎（默认自动识别 pdfLaTeX / XeLaTeX）">
+                <option value="auto">Auto</option>
+                <option value="pdflatex">pdfLaTeX</option>
+                <option value="xelatex">XeLaTeX</option>
+                <option value="lualatex">LuaLaTeX</option>
+              </select>
               <button id="texWrapBtn" class="active" title="切换自动换行（开启便于直接改写英文段落，关闭便于查看宽表格）">换行</button>
+              <button id="texSyntaxBtn" class="active" title="开关 LaTeX 语法高亮">🎨</button>
+              <button id="texFindBtn" title="打开查找与替换栏 (Ctrl+H)">🔍 替换</button>
               <input id="texSearchInput" class="tex-search-input" type="text" placeholder="搜源码 / :行号" title="输入英文/命令回车搜下一处，或输入 :180 跳至第 180 行" />
-              <button id="texReloadDiskBtn" title="从磁盘重新加载最新 .tex 文件">重读</button>
-              <button id="texSaveBtn" class="tex-save-btn" title="保存 .tex 修改到磁盘 (Ctrl+S)">💾 保存</button>
-              <button id="texCompileBtn" class="tex-compile-btn" title="保存并运行 pdflatex 重编译刷新左侧 PDF (Ctrl+Enter)">⚡ 保存并编译</button>
+              <button id="texReloadDiskBtn" title="从磁盘重新加载最新文件">重读</button>
+              <button id="texSaveBtn" class="tex-save-btn" title="保存修改到磁盘 (Ctrl+S)">💾 保存</button>
+              <button id="texCompileBtn" class="tex-compile-btn" title="保存并运行主文件编译 + SyncTeX + 自动 BibTeX (Ctrl+Enter)">⚡ 保存并编译</button>
             </div>
           </div>
+          <div id="batchReviewBar" class="batch-review-bar">
+            <span id="batchCountPill" class="batch-count-pill">已选 0 段</span>
+            <span id="batchIdsPreview" class="batch-ids-preview"></span>
+            <button id="batchPickSecBtn" title="一键勾选当前所在整节的全部段落">整节全选</button>
+            <button id="batchPickPageBtn" title="一键勾选当前页的全部段落">本页全选</button>
+            <button id="batchChatBtn" title="就已选多个段落输入自定义问题发给左侧对话 (Alt+C)">📎 联合提问</button>
+            <button id="batchReviewBtn" class="primary" title="将已选多个段落合并发给 Agent 联合审校 (Alt+R)">✨ 联合审校</button>
+            <button id="batchClearBtn" title="清空已勾选段落 (Esc)">清空</button>
+          </div>
           <div id="zhList" class="zh-list"></div>
-          <div id="zhTipBar" class="zh-tip">支持逐句联动：在右侧划词选中或单击任一中文句子，左侧同步荧光高亮对应英文原句（反之亦然）</div>
+          <div id="zhTipBar" class="zh-tip">快捷键：<b>Alt+3</b> 三栏并列 · <b>J/K</b> 切段 · <b>X</b> 多选 · <b>Alt+C</b> 提问 · <b>Alt+R</b> 审校 · <b>Alt+E</b> 源码 · <b>Alt+L</b> 锁段 · <b>[/]</b> 翻页</div>
           <div id="texViewWrap" class="tex-view-wrap">
-            <div id="texSpanBar" class="tex-span-bar">
-              <div id="texSpanInfo" class="span-info">LaTeX 源码就绪 · 点击左侧 PDF 段落可自动定位对应源码行</div>
-              <div style="display:flex;gap:4px;align-items:center;">
-                <button id="texAttachBtn" class="mcp-only mcp-ctx-btn mcp-cap-hidden" title="将当前光标所在的段落/选区附加到下一条 Agent 对话">📎 对话</button>
-                <button id="texReviewBtn" class="mcp-only mcp-msg-btn mcp-cap-hidden" title="将当前光标所在的段落/选区发给 Agent 审校润色">✨ 审校</button>
-                <button id="texJumpPdfBtn" title="将左侧 PDF 滚动至当前光标所在段落">↖ 定位 PDF</button>
+            <div id="texWorkspace" class="tex-workspace">
+              <aside id="texFileTree" class="tex-file-tree">
+                <div class="tex-tree-head">
+                  <span>项目文件</span>
+                  <div class="tex-tree-actions">
+                    <button id="texNewFileBtn" title="新建 .tex / .bib 文件">+ 新建</button>
+                    <button id="texUploadAssetBtn" title="上传图表文件到 figures/（也可直接拖入）">⬆ 传图</button>
+                    <button id="texTreeRefreshBtn" title="刷新项目文件树与补全符号">↻</button>
+                  </div>
+                </div>
+                <div id="texTreePromptRow" style="display:none;padding:5px 6px;border-bottom:1px solid var(--border-subtle);background:var(--bg);gap:4px;flex-direction:column;">
+                  <input id="texTreePromptInput" type="text" style="width:100%;height:22px;font-size:11px;padding:0 6px;" placeholder="例如 sections/new.tex" />
+                  <div style="display:flex;gap:4px;justify-content:flex-end;">
+                    <button id="texTreePromptOk" style="height:20px;font-size:10px;padding:0 7px;" class="tex-compile-btn">确定</button>
+                    <button id="texTreePromptCancel" style="height:20px;font-size:10px;padding:0 6px;">取消</button>
+                  </div>
+                </div>
+                <input id="texUploadInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.svg,.webp" style="display:none;" />
+                <div id="texTreeList" class="tex-tree-list"></div>
+              </aside>
+              <div id="texEditorMain" class="tex-editor-main">
+                <div id="texSpanBar" class="tex-span-bar">
+                  <div id="texSpanInfo" class="span-info">LaTeX 源码就绪 · 双击左侧 PDF 任意位置可 SyncTeX 精准反跳至源码行</div>
+                  <div style="display:flex;gap:4px;align-items:center;">
+                    <button id="texDiagToggleBtn" style="display:none;" title="展开/收起编译诊断与日志面板">📋 日志</button>
+                    <button id="texAttachBtn" class="mcp-only mcp-ctx-btn mcp-cap-hidden" title="将当前光标所在的段落/选区附加到下一条 Agent 对话">📎 对话</button>
+                    <button id="texReviewBtn" class="mcp-only mcp-msg-btn mcp-cap-hidden" title="将当前光标所在的段落/选区发给 Agent 审校润色">✨ 审校</button>
+                    <button id="texJumpPdfBtn" title="SyncTeX 正向跳转至左侧 PDF 对应位置 (Ctrl+J)">↖ 定位 PDF</button>
+                  </div>
+                </div>
+                <div id="texFindBar" class="tex-find-bar">
+                  <input id="texFindInput" type="text" placeholder="查找..." />
+                  <span id="texFindCount" class="tex-find-count">0/0</span>
+                  <button id="texFindPrevBtn" title="上一处 (Shift+Enter)">↑</button>
+                  <button id="texFindNextBtn" title="下一处 (Enter)">↓</button>
+                  <button id="texFindCaseBtn" title="区分大小写">Aa</button>
+                  <input id="texReplaceInput" type="text" placeholder="替换为..." />
+                  <button id="texReplaceOneBtn" title="替换当前选中项">替换</button>
+                  <button id="texReplaceAllBtn" title="替换当前文件全部匹配项">全部替换</button>
+                  <button id="texFindCloseBtn" title="关闭查找替换栏 (Esc)">✕</button>
+                </div>
+                <div id="texAssetPreview" class="tex-asset-preview">
+                  <div class="tex-asset-head">
+                    <span id="texAssetTitle" style="font-weight:600;"></span>
+                    <div style="display:flex;gap:4px;">
+                      <button id="texAssetCopyBtn" title="复制 \includegraphics 代码">📋 复制代码</button>
+                      <button id="texAssetInsertBtn" title="在当前编辑器光标处插入 \includegraphics">➕ 插入光标</button>
+                      <button id="texAssetCloseBtn" title="关闭资源预览">✕</button>
+                    </div>
+                  </div>
+                  <div class="tex-asset-body">
+                    <img id="texAssetImg" class="tex-asset-img" alt="Asset preview" />
+                    <div style="display:flex;flex-direction:column;gap:5px;min-width:0;flex:1;">
+                      <div id="texAssetMeta" class="muted" style="font-size:11px;"></div>
+                      <div id="texAssetCode" class="tex-asset-code"></div>
+                    </div>
+                  </div>
+                </div>
+                <div id="texDiagBar" class="tex-diag-bar"></div>
+                <div id="texEditorBox" class="tex-editor-box">
+                  <div id="texGutter" class="tex-gutter"></div>
+                  <div id="texEditorStage" class="tex-editor-stage">
+                    <pre id="texHighlight" class="tex-highlight" aria-hidden="true"></pre>
+                    <textarea id="texTextarea" class="tex-textarea" spellcheck="false" placeholder="正在加载 .tex 源码..."></textarea>
+                  </div>
+                  <div id="texAcPopup" class="tex-ac-popup"></div>
+                  <div id="texMirror" class="tex-mirror" aria-hidden="true"></div>
+                </div>
+                <div id="texTipBar" class="zh-tip">快捷键：<b>Ctrl+S</b> 保存 · <b>Ctrl+Enter</b> 编译(SyncTeX+BibTeX) · <b>Ctrl+J</b> 正向跳 PDF · <b>双击 PDF</b> 反向跳源码 · <b>Ctrl+H</b> 替换 · <b>Ctrl+Space</b> 补全</div>
               </div>
             </div>
-            <div id="texDiagBar" class="tex-diag-bar"></div>
-            <div id="texEditorBox" class="tex-editor-box">
-              <div id="texGutter" class="tex-gutter"></div>
-              <textarea id="texTextarea" class="tex-textarea" spellcheck="false" placeholder="正在加载 .tex 源码..."></textarea>
-              <div id="texMirror" class="tex-mirror" aria-hidden="true"></div>
-            </div>
-            <div id="texTipBar" class="zh-tip">快捷键：<b>Ctrl+S</b> 保存源码 · <b>Ctrl+Enter</b> 保存并重编译刷新左侧 PDF · 点击左侧 PDF 任意段落自动跳至对应源码</div>
           </div>
         </section>
       </div>
@@ -3422,8 +5622,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
   <div id="selActionBar" class="sel-action-bar">
     <button id="selEditTexBtn" title="在右侧直接打开 LaTeX 源码并定位到所选语句改写英文">📝 源码改写</button>
-    <button id="selAttachBtn" title="将所选片段附加到下一条对话上下文">📎 附加到对话</button>
-    <button id="selReviewBtn" title="发送所选片段请 Agent 审校润色">✨ 发给 Agent 审校</button>
+    <button id="selAttachBtn" title="打开自定义提问浮层并带入当前选区，直发左侧对话 (Alt+C)">📎 提问对话</button>
+    <button id="selReviewBtn" title="打开审校浮层并带入当前选区（Shift+点击直接秒发）(Alt+R)">✨ 审校选区</button>
+  </div>
+  <div id="reviewModalBackdrop" class="review-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reviewModalTitle">
+    <div class="review-modal">
+      <div class="review-modal-head">
+        <div id="reviewModalTitle" class="review-modal-title">✨ 审校 / 对话提问</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="review-modal-kbd">Ctrl+Enter 发送 · Esc 关闭</span>
+          <button id="reviewCloseBtn" style="height:22px;padding:0 7px;" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div id="reviewTargetsList" class="review-targets"></div>
+      <div id="reviewExcerptBox" class="review-excerpt-box"></div>
+      <div id="reviewPresetsRow" class="review-presets"></div>
+      <textarea id="reviewPromptInput" class="review-prompt-input" placeholder="输入你想问的问题或具体审校要求（例如：检查这一段的数字与表 1 是否一致 / 按 ICML 审稿人视角挑逻辑漏洞 / 压缩 2 行版面）..."></textarea>
+      <div class="review-modal-foot">
+        <label class="review-lock-hint">
+          <input id="reviewRespectLockChk" type="checkbox" checked />
+          <span>已锁段落仅给建议不改源码</span>
+        </label>
+        <div class="review-modal-actions">
+          <button id="reviewCopyBtn" title="复制完整提问与段落上下文到剪贴板（适合粘贴到 /btw 支线对话）">📋 仅复制</button>
+          <button id="reviewCancelBtn">取消</button>
+          <button id="reviewSendBtn" class="primary">🚀 发送到左侧对话</button>
+        </div>
+      </div>
+    </div>
   </div>
   <div id="hoverPill" class="hover-pill"></div>
   <div id="toast" class="toast"></div>
@@ -3535,6 +5761,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             zhVisible,
             rightPaneMode,
             texWrap,
+            texSyntaxOn,
+            texTreeVisible,
+            texEngine,
             splitDir,
             zhFilterMode,
             autoFollow,
@@ -3549,8 +5778,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function hydrateUiState(uiState) {
       if (!uiState || typeof uiState !== 'object') return;
       if (typeof uiState.zhVisible === 'boolean') zhVisible = uiState.zhVisible;
-      if (uiState.rightPaneMode === 'zh' || uiState.rightPaneMode === 'tex') rightPaneMode = uiState.rightPaneMode;
+      if (uiState.rightPaneMode === 'zh' || uiState.rightPaneMode === 'tex' || uiState.rightPaneMode === 'both') rightPaneMode = uiState.rightPaneMode;
       if (typeof uiState.texWrap === 'boolean') texWrap = uiState.texWrap;
+      if (typeof uiState.texSyntaxOn === 'boolean') texSyntaxOn = uiState.texSyntaxOn;
+      if (typeof uiState.texTreeVisible === 'boolean') texTreeVisible = uiState.texTreeVisible;
+      if (['auto', 'pdflatex', 'xelatex', 'lualatex'].includes(uiState.texEngine)) texEngine = uiState.texEngine;
       if (uiState.splitDir === 'row' || uiState.splitDir === 'col') splitDir = uiState.splitDir;
       if (['all', 'page', 'locked', 'todo'].includes(uiState.zhFilterMode)) zhFilterMode = uiState.zhFilterMode;
       if (typeof uiState.autoFollow === 'boolean') autoFollow = uiState.autoFollow;
@@ -3614,28 +5846,86 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const zhPane = document.getElementById('zhPane');
     const zhToggleBtn = document.getElementById('zhToggleBtn');
     const texToggleBtn = document.getElementById('texToggleBtn');
+    const triColBtn = document.getElementById('triColBtn');
     const paneTabZhBtn = document.getElementById('paneTabZhBtn');
     const paneTabTexBtn = document.getElementById('paneTabTexBtn');
+    const paneTabBothBtn = document.getElementById('paneTabBothBtn');
+    const texPaneHost = document.getElementById('texPaneHost');
+    const texPaneHeader = document.getElementById('texPaneHeader');
+    const texTriDirtyPill = document.getElementById('texTriDirtyPill');
+    const texTriUpdatedAt = document.getElementById('texTriUpdatedAt');
+    const exitTriColBtn = document.getElementById('exitTriColBtn');
+    const splitterTex = document.getElementById('splitterTex');
+    const zhPaneHeader = document.getElementById('zhPaneHeader');
     const texDirtyPill = document.getElementById('texDirtyPill');
     const zhControlsRow = document.getElementById('zhControlsRow');
     const texControlsRow = document.getElementById('texControlsRow');
+    const texTreeToggleBtn = document.getElementById('texTreeToggleBtn');
     const texFileSelect = document.getElementById('texFileSelect');
     const texJumpSelect = document.getElementById('texJumpSelect');
+    const texEngineSelect = document.getElementById('texEngineSelect');
     const texWrapBtn = document.getElementById('texWrapBtn');
+    const texSyntaxBtn = document.getElementById('texSyntaxBtn');
+    const texFindBtn = document.getElementById('texFindBtn');
     const texSearchInput = document.getElementById('texSearchInput');
     const texReloadDiskBtn = document.getElementById('texReloadDiskBtn');
     const texSaveBtn = document.getElementById('texSaveBtn');
     const texCompileBtn = document.getElementById('texCompileBtn');
     const zhTipBar = document.getElementById('zhTipBar');
     const texViewWrap = document.getElementById('texViewWrap');
+    const texFileTree = document.getElementById('texFileTree');
+    const texTreeList = document.getElementById('texTreeList');
+    const texNewFileBtn = document.getElementById('texNewFileBtn');
+    const texUploadAssetBtn = document.getElementById('texUploadAssetBtn');
+    const texUploadInput = document.getElementById('texUploadInput');
+    const texTreeRefreshBtn = document.getElementById('texTreeRefreshBtn');
+    const texTreePromptRow = document.getElementById('texTreePromptRow');
+    const texTreePromptInput = document.getElementById('texTreePromptInput');
+    const texTreePromptOk = document.getElementById('texTreePromptOk');
+    const texTreePromptCancel = document.getElementById('texTreePromptCancel');
     const texSpanInfo = document.getElementById('texSpanInfo');
+    const texDiagToggleBtn = document.getElementById('texDiagToggleBtn');
     const texAttachBtn = document.getElementById('texAttachBtn');
     const texReviewBtn = document.getElementById('texReviewBtn');
     const texJumpPdfBtn = document.getElementById('texJumpPdfBtn');
+    const texFindBar = document.getElementById('texFindBar');
+    const texFindInput = document.getElementById('texFindInput');
+    const texFindCount = document.getElementById('texFindCount');
+    const texFindPrevBtn = document.getElementById('texFindPrevBtn');
+    const texFindNextBtn = document.getElementById('texFindNextBtn');
+    const texFindCaseBtn = document.getElementById('texFindCaseBtn');
+    const texReplaceInput = document.getElementById('texReplaceInput');
+    const texReplaceOneBtn = document.getElementById('texReplaceOneBtn');
+    const texReplaceAllBtn = document.getElementById('texReplaceAllBtn');
+    const texFindCloseBtn = document.getElementById('texFindCloseBtn');
+    const texAssetPreview = document.getElementById('texAssetPreview');
+    const texAssetTitle = document.getElementById('texAssetTitle');
+    const texAssetImg = document.getElementById('texAssetImg');
+    const texAssetMeta = document.getElementById('texAssetMeta');
+    const texAssetCode = document.getElementById('texAssetCode');
+    const texAssetCopyBtn = document.getElementById('texAssetCopyBtn');
+    const texAssetInsertBtn = document.getElementById('texAssetInsertBtn');
+    const texAssetCloseBtn = document.getElementById('texAssetCloseBtn');
     const texDiagBar = document.getElementById('texDiagBar');
     const texGutter = document.getElementById('texGutter');
+    const texEditorStage = document.getElementById('texEditorStage');
+    const texHighlight = document.getElementById('texHighlight');
     const texTextarea = document.getElementById('texTextarea');
+    const texAcPopup = document.getElementById('texAcPopup');
     const texMirror = document.getElementById('texMirror');
+    const gitMenuBtn = document.getElementById('gitMenuBtn');
+    const gitPopover = document.getElementById('gitPopover');
+    const gitBranchBadge = document.getElementById('gitBranchBadge');
+    const gitAbPill = document.getElementById('gitAbPill');
+    const gitRefreshBtn = document.getElementById('gitRefreshBtn');
+    const gitStatusNote = document.getElementById('gitStatusNote');
+    const gitChangesList = document.getElementById('gitChangesList');
+    const gitPullBtn = document.getElementById('gitPullBtn');
+    const gitDiffBtn = document.getElementById('gitDiffBtn');
+    const gitDiffBox = document.getElementById('gitDiffBox');
+    const gitCommitMsg = document.getElementById('gitCommitMsg');
+    const gitPushBtn = document.getElementById('gitPushBtn');
+    const gitCommitsList = document.getElementById('gitCommitsList');
     const splitDirBtn = document.getElementById('splitDirBtn');
     const pdfLockMarkBtn = document.getElementById('pdfLockMarkBtn');
     const zhList = document.getElementById('zhList');
@@ -3654,9 +5944,32 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const lockModeAskBtn = document.getElementById('lockModeAskBtn');
     const lockSecList = document.getElementById('lockSecList');
 
-    let rightPaneMode = safeStorageGet('paper_right_mode') === 'tex' ? 'tex' : 'zh';
+    const savedRightMode = safeStorageGet('paper_right_mode');
+    let rightPaneMode = (savedRightMode === 'tex' || savedRightMode === 'both') ? savedRightMode : 'zh';
+    let lastTwoColMode = rightPaneMode === 'tex' ? 'tex' : 'zh';
+    let triWidths = [34, 28, 38];
+    try {
+      const savedTri = JSON.parse(safeStorageGet('paper_tri_widths') || 'null');
+      if (Array.isArray(savedTri) && savedTri.length === 3 && savedTri.every(v => Number.isFinite(v) && v >= 15)) {
+        const sumTri = savedTri[0] + savedTri[1] + savedTri[2];
+        if (Math.abs(sumTri - 100) < 2) triWidths = savedTri;
+      }
+    } catch (_) {}
+    function isTexPaneVisible() {
+      return zhVisible && (rightPaneMode === 'tex' || rightPaneMode === 'both');
+    }
+    function isZhPaneVisible() {
+      return zhVisible && (rightPaneMode === 'zh' || rightPaneMode === 'both');
+    }
     let texWrap = safeStorageGet('paper_tex_wrap') !== '0';
+    let texSyntaxOn = safeStorageGet('paper_tex_syntax') !== '0';
+    let texTreeVisible = safeStorageGet('paper_tex_tree') !== '0';
+    let texEngine = safeStorageGet('paper_tex_engine') || 'auto';
     let currentTex = null;
+    let projectFilesData = null;
+    let projectSymbols = { citations: [], labels: [], macros: [], figures: [] };
+    let texTreePromptState = null; // { mode: 'create'|'rename', oldRel: '' }
+    let currentAssetSnippet = '';
     let texInFlight = false;
     let texDirty = false;
     let texSaving = false;
@@ -3664,9 +5977,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     let texConflictPending = false;
     let activeTexItemId = null;
     let activeTexRange = null;
+    let activeTexCursorLine = 1;
     let texGutterTimer = null;
+    let texHighlightTimer = null;
     let lastTexSearchQuery = '';
     let lastTexSearchPos = -1;
+    let texFindCaseSensitive = false;
+    let texFindMatches = [];
+    let texFindCurIdx = -1;
+    let texAcState = null; // { items, activeIdx, startOffset, endOffset, kind }
+    let lastCompileDiag = { diagnostics: [], logTail: '', tab: 'all', open: false };
+    let currentTexErrorLines = new Set();
+    let gitStateData = null;
+    let gitBusy = false;
+    let synctexFlashTimer = null;
+    let inlineCardEdit = null; // In-card inline LaTeX editor state inside Chinese companion panel
 
     let toastTimer = null;
     function showToast(msg) {
@@ -3756,6 +6081,170 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    const batchReviewBar = document.getElementById('batchReviewBar');
+    const batchCountPill = document.getElementById('batchCountPill');
+    const batchIdsPreview = document.getElementById('batchIdsPreview');
+    const batchPickSecBtn = document.getElementById('batchPickSecBtn');
+    const batchPickPageBtn = document.getElementById('batchPickPageBtn');
+    const batchChatBtn = document.getElementById('batchChatBtn');
+    const batchReviewBtn = document.getElementById('batchReviewBtn');
+    const batchClearBtn = document.getElementById('batchClearBtn');
+    const reviewModalBackdrop = document.getElementById('reviewModalBackdrop');
+    const reviewModalTitle = document.getElementById('reviewModalTitle');
+    const reviewTargetsList = document.getElementById('reviewTargetsList');
+    const reviewExcerptBox = document.getElementById('reviewExcerptBox');
+    const reviewPresetsRow = document.getElementById('reviewPresetsRow');
+    const reviewPromptInput = document.getElementById('reviewPromptInput');
+    const reviewRespectLockChk = document.getElementById('reviewRespectLockChk');
+    const reviewCloseBtn = document.getElementById('reviewCloseBtn');
+    const reviewCopyBtn = document.getElementById('reviewCopyBtn');
+    const reviewCancelBtn = document.getElementById('reviewCancelBtn');
+    const reviewSendBtn = document.getElementById('reviewSendBtn');
+
+    const pickedIds = new Set();
+    let lastPickedId = null;
+    let lastFilteredIds = [];
+    let reviewDraftItems = [];
+    let reviewDraftExcerpt = '';
+    let reviewActivePreset = '';
+
+    const REVIEW_PRESETS = [
+      {
+        key: 'reviewer',
+        label: '🔍 审稿人挑刺',
+        text: '请从顶会审稿人视角审校以下内容，指出论证漏洞、过度宣称（overclaiming）或证据缺口，并给出具体修改建议。',
+      },
+      {
+        key: 'numbers',
+        label: '🔢 核对数字/引用',
+        text: '请核对以下内容中的所有实验数字、百分比、表格/图表与章节交叉引用是否与正文及实验汇总严格一致，标记任何偏差。',
+      },
+      {
+        key: 'polish',
+        label: '✍️ 学术英文润色',
+        text: '请对以下英文表述进行顶会学术润色：提升精炼度与流畅度、消除重复和中式表达，同时保持核心科学含义和 LaTeX 宏不变。',
+      },
+      {
+        key: 'compress',
+        label: '✂️ 压缩篇幅',
+        text: '请在不丢失任何关键定量结果与技术细节的前提下，将以下内容压缩精简约 15%–25% 以节省版面。',
+      },
+      {
+        key: 'coherence',
+        label: '🔗 跨段逻辑衔接',
+        text: '请联合审校以下多个段落的整体叙事结构、跨段逻辑递进、术语符号统一性与前后呼应，指出冗余或断层并给出重构建议。',
+      },
+      {
+        key: 'bilingual',
+        label: '🌐 中英对照校准',
+        text: '请核对以下段落的英文源码与中文伴随翻译是否逐句准确对应，检查是否有漏译、误译或过时数字。',
+      },
+    ];
+
+    function getOrderedPickedItems() {
+      if (!currentZh || !Array.isArray(currentZh.items)) return [];
+      return currentZh.items.filter(it => pickedIds.has(it.id));
+    }
+
+    function updateBatchReviewUi() {
+      const ordered = getOrderedPickedItems();
+      const validIds = new Set(ordered.map(it => it.id));
+      for (const pid of Array.from(pickedIds)) {
+        if (!validIds.has(pid)) pickedIds.delete(pid);
+      }
+      if (batchReviewBar) {
+        batchReviewBar.classList.toggle('open', ordered.length > 0 && isZhPaneVisible());
+      }
+      if (batchCountPill) {
+        batchCountPill.textContent = `已选 ${ordered.length} 段`;
+      }
+      if (batchIdsPreview) {
+        const previewIds = ordered.slice(0, 4).map(it => it.id).join(', ');
+        batchIdsPreview.textContent = ordered.length > 4 ? `${previewIds} 等` : previewIds;
+        batchIdsPreview.title = ordered.map(it => it.id).join(', ');
+      }
+      if (zhList) {
+        zhList.querySelectorAll('.zh-card').forEach(card => {
+          const cid = card.dataset.id;
+          const isP = pickedIds.has(cid);
+          card.classList.toggle('is-picked', isP);
+          const pb = card.querySelector('.card-pick-btn');
+          if (pb) {
+            pb.classList.toggle('is-picked', isP);
+            pb.textContent = isP ? '✓' : '';
+            pb.setAttribute('aria-pressed', isP ? 'true' : 'false');
+          }
+        });
+      }
+    }
+
+    function togglePickItem(itemId, shiftKey = false) {
+      if (!itemId || !itemById[itemId]) return;
+      if (shiftKey && lastPickedId && lastFilteredIds.length) {
+        const a = lastFilteredIds.indexOf(lastPickedId);
+        const b = lastFilteredIds.indexOf(itemId);
+        if (a !== -1 && b !== -1) {
+          const lo = Math.min(a, b);
+          const hi = Math.max(a, b);
+          for (let i = lo; i <= hi; i += 1) {
+            pickedIds.add(lastFilteredIds[i]);
+          }
+          lastPickedId = itemId;
+          updateBatchReviewUi();
+          showToast(`已连续勾选 ${hi - lo + 1} 个段落（共 ${pickedIds.size} 段）`);
+          return;
+        }
+      }
+      if (pickedIds.has(itemId)) {
+        pickedIds.delete(itemId);
+      } else {
+        pickedIds.add(itemId);
+        lastPickedId = itemId;
+      }
+      updateBatchReviewUi();
+    }
+
+    function pickCurrentSection() {
+      if (!currentZh || !Array.isArray(currentZh.items)) return;
+      const anchorItem = (selectedZhId && itemById[selectedZhId])
+        || getOrderedPickedItems()[0]
+        || currentZh.items.find(it => itemMatchesPage(it, currentPage))
+        || currentZh.items[0];
+      if (!anchorItem) return;
+      const grp = anchorItem.section_group || '其他';
+      let added = 0;
+      currentZh.items.forEach(it => {
+        if ((it.section_group || '其他') === grp) {
+          if (!pickedIds.has(it.id)) added += 1;
+          pickedIds.add(it.id);
+        }
+      });
+      lastPickedId = anchorItem.id;
+      updateBatchReviewUi();
+      showToast(`已勾选「${grp}」整节共 ${pickedIds.size} 段（新增 ${added} 段）`);
+    }
+
+    function pickCurrentPage() {
+      if (!currentZh || !Array.isArray(currentZh.items)) return;
+      let added = 0;
+      currentZh.items.forEach(it => {
+        if (itemMatchesPage(it, currentPage)) {
+          if (!pickedIds.has(it.id)) added += 1;
+          pickedIds.add(it.id);
+        }
+      });
+      updateBatchReviewUi();
+      showToast(`已勾选第 ${currentPage} 页全部段落（共 ${pickedIds.size} 段，新增 ${added} 段）`);
+    }
+
+    function clearPickedItems(silent = false) {
+      if (pickedIds.size === 0) return;
+      pickedIds.clear();
+      lastPickedId = null;
+      updateBatchReviewUi();
+      if (!silent) showToast('已清空多选段落');
+    }
+
     function formatItemContextMarkdown(item, extraSnippet = '') {
       const fInfo = (item && currentTex && currentTex.item_files) ? currentTex.item_files[item.id] : null;
       const subfileTag = fInfo && fInfo.rel ? `${fInfo.rel}:L${fInfo.span[0]}–${fInfo.span[1]}` : (item?.lines || '');
@@ -3777,54 +6266,266 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       return lines.join('\n');
     }
 
-    async function attachContextToAgent(item, extraSnippet = '') {
-      if (!IS_MCP_APP || !MCP_BRIDGE) return;
-      mcpCapabilities = MCP_BRIDGE.getCapabilities();
-      if (!mcpCapabilities.updateModelContext) return;
-      try {
-        const md = formatItemContextMarkdown(item, extraSnippet);
-        const label = item ? `${item.id}${item.lines ? ' (' + item.lines + ')' : ''}` : `P${currentPage} 选区`;
-        const res = await MCP_BRIDGE.updateModelContext(
-          [{ type: 'text', text: md }],
-          {
-            uri: currentTexUri || currentPdfPath || '',
-            itemId: item ? item.id : '',
-            title: label,
-            selection: extraSnippet || (item ? (item.en_preview || item.zh || label) : label),
-            pageTitle: `${currentFile || 'Paper'} · ${item ? item.id : 'P' + currentPage}`,
-          },
-        );
-        if (res && res.ok === false) {
-          showToast('附加到对话失败，请检查宿主连接');
-        } else {
-          showToast(`已将 ${label} 附加到下一条对话，可直接输入修改指令`);
-        }
-        hideSelectionActionBar();
-      } catch (e) {
-        console.error(e);
-        showToast('附加到对话失败');
+    function formatMultiItemContextMarkdown(itemsArr, extraSnippet = '') {
+      const valid = (itemsArr || []).filter(Boolean);
+      if (valid.length <= 1) {
+        return formatItemContextMarkdown(valid[0] || null, extraSnippet);
       }
+      const lines = [
+        `Paper: ${currentFile || '(unknown)'}`,
+        currentTexPath ? `TeX: ${currentTexPath}` : '',
+        `Selected paragraphs (${valid.length}): ${valid.map(it => it.id).join(', ')}`,
+      ].filter(Boolean);
+      if (extraSnippet) {
+        lines.push('', 'Selected excerpt:', extraSnippet);
+      }
+      valid.forEach((it, idx) => {
+        const fInfo = (currentTex && currentTex.item_files) ? currentTex.item_files[it.id] : null;
+        const subfileTag = fInfo && fInfo.rel ? `${fInfo.rel}:L${fInfo.span[0]}–${fInfo.span[1]}` : (it.lines || '');
+        const lockTag = lockedSet.has(it.id) ? 'LOCKED (do not edit without unlocking)' : 'unlocked';
+        lines.push(
+          '',
+          `### [${idx + 1}/${valid.length}] ${it.id} | Page: P${it.page}${subfileTag ? ' | Source: ' + subfileTag : ''}${it.section ? ' | Section: ' + it.section : ''}`,
+          `Lock status: ${lockTag}`,
+        );
+        if (it.en_preview) lines.push(`English preview: ${it.en_preview}`);
+        if (it.zh) lines.push(`Chinese companion: ${it.zh}`);
+      });
+      return lines.join('\n');
     }
 
-    async function sendReviewToAgent(item, extraSnippet = '') {
-      if (!IS_MCP_APP || !MCP_BRIDGE) return;
-      mcpCapabilities = MCP_BRIDGE.getCapabilities();
-      if (!mcpCapabilities.message) return;
-      try {
-        const md = formatItemContextMarkdown(item, extraSnippet);
-        const label = item ? `${item.id}${item.lines ? ' (' + item.lines + ')' : ''}` : `第 ${currentPage} 页选中片段`;
-        const prompt = `请审校论文 ${currentFile} 的 ${label}（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
-        const res = await MCP_BRIDGE.sendMessage(prompt);
-        if (res && res.ok) {
-          showToast(`已发送 ${label} 给 Agent 审校`);
-        } else {
-          showToast('发送消息被宿主拒绝');
+    function resolveTargetItems(singleItem) {
+      const picked = getOrderedPickedItems();
+      if (picked.length > 0 && (!singleItem || pickedIds.has(singleItem.id))) {
+        return picked;
+      }
+      return singleItem ? [singleItem] : [];
+    }
+
+    function isReviewComposerOpen() {
+      return Boolean(reviewModalBackdrop && reviewModalBackdrop.classList.contains('open'));
+    }
+
+    function renderReviewComposerTargets() {
+      if (!reviewTargetsList) return;
+      reviewTargetsList.textContent = '';
+      if (!reviewDraftItems.length) {
+        const span = document.createElement('span');
+        span.className = 'review-target-chip';
+        span.textContent = `P${currentPage} 当前选区`;
+        reviewTargetsList.appendChild(span);
+        return;
+      }
+      reviewDraftItems.forEach(it => {
+        const chip = document.createElement('span');
+        const isLocked = lockedSet.has(it.id);
+        chip.className = 'review-target-chip' + (isLocked ? ' is-locked' : '');
+        const fInfo = (currentTex && currentTex.item_files) ? currentTex.item_files[it.id] : null;
+        const subTag = fInfo && fInfo.rel ? `${fInfo.rel}:L${fInfo.span[0]}–${fInfo.span[1]}` : (it.lines || `P${it.page}`);
+        const lbl = document.createElement('span');
+        lbl.textContent = `${isLocked ? '🔒 ' : ''}${it.id} (${subTag})`;
+        chip.appendChild(lbl);
+        if (reviewDraftItems.length > 1) {
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.textContent = '×';
+          rm.title = `从本次对话中移除 ${it.id}`;
+          rm.onclick = () => {
+            reviewDraftItems = reviewDraftItems.filter(x => x.id !== it.id);
+            renderReviewComposerTargets();
+          };
+          chip.appendChild(rm);
         }
-        hideSelectionActionBar();
+        reviewTargetsList.appendChild(chip);
+      });
+    }
+
+    function renderReviewPresets() {
+      if (!reviewPresetsRow) return;
+      reviewPresetsRow.textContent = '';
+      REVIEW_PRESETS.forEach(pr => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'review-preset-btn' + (reviewActivePreset === pr.key ? ' active' : '');
+        btn.textContent = pr.label;
+        btn.onclick = () => {
+          reviewActivePreset = pr.key;
+          if (reviewPromptInput) {
+            reviewPromptInput.value = pr.text;
+            reviewPromptInput.focus();
+            const end = reviewPromptInput.value.length;
+            reviewPromptInput.setSelectionRange(end, end);
+          }
+          renderReviewPresets();
+        };
+        reviewPresetsRow.appendChild(btn);
+      });
+    }
+
+    function buildReviewComposerPrompt() {
+      const customText = (reviewPromptInput ? reviewPromptInput.value : '').trim();
+      const targets = reviewDraftItems;
+      const label = targets.length > 1
+        ? `${targets.length} 个段落（${targets.map(it => it.id).join(', ')}）`
+        : (targets.length === 1
+          ? `${targets[0].id}${targets[0].lines ? ' (' + targets[0].lines + ')' : ''}`
+          : `第 ${currentPage} 页选中片段`);
+      const lockClause = (reviewRespectLockChk && reviewRespectLockChk.checked)
+        ? '（如包含已锁定段落，请仅给修改建议不要直接改源码）'
+        : '';
+      const head = customText
+        ? `关于论文 ${currentFile || '(当前论文)'} 的 ${label}${lockClause}：\n${customText}`
+        : `请审校论文 ${currentFile || '(当前论文)'} 的 ${label}${lockClause}：`;
+      const md = formatMultiItemContextMarkdown(targets, reviewDraftExcerpt);
+      return { prompt: `${head}\n\n${md}`, label };
+    }
+
+    function closeReviewComposer() {
+      if (reviewModalBackdrop) reviewModalBackdrop.classList.remove('open');
+    }
+
+    function openReviewComposer({ items = [], extraSnippet = '', mode = 'chat', presetKey = '' } = {}) {
+      if (!reviewModalBackdrop) return;
+      reviewDraftItems = (items || []).filter(Boolean);
+      reviewDraftExcerpt = (extraSnippet || '').trim();
+      const n = reviewDraftItems.length;
+      if (reviewModalTitle) {
+        if (mode === 'review') {
+          reviewModalTitle.textContent = n > 1 ? `✨ 联合审校（已选 ${n} 段）` : '✨ 审校当前片段';
+        } else {
+          reviewModalTitle.textContent = n > 1 ? `📎 联合提问对话（已选 ${n} 段）` : '📎 发起自定义对话';
+        }
+      }
+      renderReviewComposerTargets();
+      if (reviewExcerptBox) {
+        reviewExcerptBox.textContent = reviewDraftExcerpt;
+        reviewExcerptBox.classList.toggle('open', Boolean(reviewDraftExcerpt));
+      }
+      if (presetKey) {
+        reviewActivePreset = presetKey;
+      } else if (mode === 'review') {
+        reviewActivePreset = n > 1 ? 'coherence' : 'reviewer';
+      } else {
+        reviewActivePreset = '';
+      }
+      renderReviewPresets();
+      if (reviewPromptInput) {
+        if (reviewActivePreset) {
+          const found = REVIEW_PRESETS.find(p => p.key === reviewActivePreset);
+          reviewPromptInput.value = found ? found.text : '';
+        } else {
+          reviewPromptInput.value = '';
+        }
+      }
+      const canSendDirect = Boolean(IS_MCP_APP && MCP_BRIDGE && (MCP_BRIDGE.getCapabilities()?.message));
+      if (reviewSendBtn) {
+        reviewSendBtn.textContent = canSendDirect ? '🚀 发送到左侧对话' : '📋 复制 Prompt';
+      }
+      hideSelectionActionBar();
+      reviewModalBackdrop.classList.add('open');
+      requestAnimationFrame(() => {
+        if (reviewPromptInput) {
+          reviewPromptInput.focus();
+          const end = reviewPromptInput.value.length;
+          reviewPromptInput.setSelectionRange(end, end);
+        }
+      });
+    }
+
+    async function copyReviewComposerPrompt() {
+      const { prompt, label } = buildReviewComposerPrompt();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(prompt);
+          showToast(`已复制 ${label} 的完整提问到剪贴板`);
+          return true;
+        }
       } catch (e) {
         console.error(e);
-        showToast('发送审校消息失败');
       }
+      showToast('剪贴板不可用，请手动复制输入框内容');
+      return false;
+    }
+
+    async function submitReviewComposer() {
+      const { prompt, label } = buildReviewComposerPrompt();
+      if (IS_MCP_APP && MCP_BRIDGE) {
+        mcpCapabilities = MCP_BRIDGE.getCapabilities();
+        if (mcpCapabilities.message) {
+          try {
+            const res = await MCP_BRIDGE.sendMessage(prompt);
+            if (res && res.ok) {
+              showToast(`已发送 ${label} 到左侧对话`);
+              closeReviewComposer();
+              return;
+            }
+            showToast('发送消息被宿主拒绝，可点「仅复制」手动粘贴');
+            return;
+          } catch (e) {
+            console.error(e);
+            showToast('发送消息失败，可点「仅复制」手动粘贴');
+            return;
+          }
+        }
+      }
+      const ok = await copyReviewComposerPrompt();
+      if (ok) closeReviewComposer();
+    }
+
+    async function attachContextToAgent(item, extraSnippet = '', opts = {}) {
+      const targets = Array.isArray(opts.items) ? opts.items : resolveTargetItems(item);
+      if (opts.directContext && IS_MCP_APP && MCP_BRIDGE) {
+        mcpCapabilities = MCP_BRIDGE.getCapabilities();
+        if (mcpCapabilities.updateModelContext) {
+          try {
+            const md = formatMultiItemContextMarkdown(targets, extraSnippet);
+            const first = targets[0] || item || null;
+            const label = targets.length > 1
+              ? `${targets.length} 个段落`
+              : (first ? `${first.id}${first.lines ? ' (' + first.lines + ')' : ''}` : `P${currentPage} 选区`);
+            await MCP_BRIDGE.updateModelContext(
+              [{ type: 'text', text: md }],
+              {
+                uri: currentTexUri || currentPdfPath || '',
+                itemId: first ? first.id : '',
+                title: label,
+                selection: extraSnippet || (first ? (first.en_preview || first.zh || label) : label),
+                pageTitle: `${currentFile || 'Paper'} · ${label}`,
+              },
+            );
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      }
+      openReviewComposer({ items: targets, extraSnippet, mode: 'chat' });
+    }
+
+    async function sendReviewToAgent(item, extraSnippet = '', opts = {}) {
+      const targets = Array.isArray(opts.items) ? opts.items : resolveTargetItems(item);
+      if (opts.instant && IS_MCP_APP && MCP_BRIDGE) {
+        mcpCapabilities = MCP_BRIDGE.getCapabilities();
+        if (!mcpCapabilities.message) return;
+        try {
+          const md = formatMultiItemContextMarkdown(targets, extraSnippet);
+          const label = targets.length > 1
+            ? `${targets.length} 个段落（${targets.map(it => it.id).join(', ')}）`
+            : (targets[0] ? `${targets[0].id}${targets[0].lines ? ' (' + targets[0].lines + ')' : ''}` : `第 ${currentPage} 页选中片段`);
+          const prompt = `请审校论文 ${currentFile} 的 ${label}（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
+          const res = await MCP_BRIDGE.sendMessage(prompt);
+          if (res && res.ok) {
+            showToast(`已秒发 ${label} 给 Agent 审校`);
+          } else {
+            showToast('发送消息被宿主拒绝');
+          }
+          hideSelectionActionBar();
+        } catch (e) {
+          console.error(e);
+          showToast('发送审校消息失败');
+        }
+        return;
+      }
+      openReviewComposer({ items: targets, extraSnippet, mode: 'review', presetKey: opts.presetKey || '' });
     }
 
     function renderRecentPapers() {
@@ -3937,12 +6638,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         currentMeta = null;
         currentZh = null;
         currentTex = null;
+        projectFilesData = null;
+        projectSymbols = { citations: [], labels: [], macros: [], figures: [] };
+        currentTexErrorLines = new Set();
+        lastCompileDiag = { diagnostics: [], logTail: '', tab: 'all', open: false };
+        closeAssetPreview();
+        closeTexAutocomplete();
+        inlineCardEdit = null;
         texDirty = false;
         texConflictPending = false;
         activeTexItemId = null;
         activeTexRange = null;
         currentPage = 1;
         selectedZhId = null;
+        clearPickedItems(true);
+        closeReviewComposer();
         activeSent = null;
         hoverSent = null;
         hoveredPdfLink = null;
@@ -3968,13 +6678,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       if (epoch !== fileSwitchEpoch || payloadSeq !== openPayloadSeq) return;
 
-      if (rightPaneMode === 'tex' && zhVisible) {
+      if (isTexPaneVisible()) {
         await loadTex(false, false);
       }
 
       if (sc.jump_id && itemById[sc.jump_id]) {
         jumpToZhItem(sc.jump_id, true);
-        if (rightPaneMode === 'tex') {
+        if (isTexPaneVisible()) {
           jumpToTexItem(sc.jump_id, false);
         }
         jumpToPdfItem(sc.jump_id, sc.page || itemById[sc.jump_id].page || 1);
@@ -4673,6 +7383,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (texDirtyPill) {
         texDirtyPill.style.display = texDirty ? 'inline-block' : 'none';
       }
+      if (texTriDirtyPill) {
+        texTriDirtyPill.style.display = texDirty ? 'inline-block' : 'none';
+      }
       if (texSaveBtn) {
         texSaveBtn.classList.toggle('is-dirty', texDirty);
         texSaveBtn.textContent = texSaving ? '保存中...' : (texConflictPending ? '⚠ 确认覆盖' : (texDirty ? '💾 保存*' : '💾 保存'));
@@ -4681,74 +7394,144 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         texCompileBtn.textContent = texCompiling ? '⏳ 编译中...' : '⚡ 保存并编译';
         texCompileBtn.disabled = texCompiling;
       }
+      const texStatusText = !currentTex
+        ? (texInFlight ? '读取源码中...' : '源码未加载')
+        : (!currentTex.available
+          ? '未找到 .tex'
+          : `${currentTex.tex_rel || currentTex.tex || '.tex'} · ${texDirty ? '未保存' : ('已存 ' + (currentTex.mtime_str || '--:--:--'))}`);
+      if (texTriUpdatedAt) {
+        texTriUpdatedAt.textContent = texStatusText;
+      }
       if (rightPaneMode === 'tex' && zhUpdatedAt) {
-        if (!currentTex) {
-          zhUpdatedAt.textContent = texInFlight ? '读取源码中...' : '源码未加载';
-        } else if (!currentTex.available) {
-          zhUpdatedAt.textContent = '未找到 .tex';
-        } else {
-          zhUpdatedAt.textContent = `${currentTex.tex || '.tex'} · ${texDirty ? '未保存' : ('已存 ' + (currentTex.mtime_str || '--:--:--'))}`;
-        }
-      } else if (rightPaneMode === 'zh' && zhUpdatedAt && currentZh) {
+        zhUpdatedAt.textContent = texStatusText;
+      } else if (isZhPaneVisible() && zhUpdatedAt && currentZh) {
         zhUpdatedAt.textContent = currentZh.available ? `同步 ${currentZh.mtime_str}` : (currentZh.error ? 'JSON 异常' : '未挂载对照');
       }
     }
 
     function applyLayoutState(persist = true) {
-      const isTex = (rightPaneMode === 'tex');
+      const isBoth = (rightPaneMode === 'both');
+      const isTexSolo = (rightPaneMode === 'tex');
+      const showTex = zhVisible && (isTexSolo || isBoth);
+      const showZh = zhVisible && (!isTexSolo);
+      const wasTri = splitContainer.classList.contains('tri-col');
+
+      if (isBoth && zhVisible) {
+        if (texControlsRow && texPaneHeader && texControlsRow.parentElement !== texPaneHeader) {
+          texPaneHeader.appendChild(texControlsRow);
+        }
+        if (texViewWrap && texPaneHost && texViewWrap.parentElement !== texPaneHost) {
+          texPaneHost.appendChild(texViewWrap);
+        }
+        if (texPaneHost) texPaneHost.classList.remove('hidden');
+        if (splitterTex) splitterTex.classList.remove('hidden');
+        splitContainer.classList.add('tri-col');
+        if (texPaneHost) texPaneHost.style.flex = `0 0 ${triWidths[0].toFixed(1)}%`;
+        zhPane.style.flex = `0 0 ${triWidths[1].toFixed(1)}%`;
+        viewer.style.flex = `1 1 ${triWidths[2].toFixed(1)}%`;
+      } else {
+        if (texControlsRow && zhPaneHeader && texControlsRow.parentElement !== zhPaneHeader) {
+          zhPaneHeader.appendChild(texControlsRow);
+        }
+        if (texViewWrap && texViewWrap.parentElement !== zhPane) {
+          zhPane.appendChild(texViewWrap);
+        }
+        if (texPaneHost) texPaneHost.classList.add('hidden');
+        if (splitterTex) splitterTex.classList.add('hidden');
+        splitContainer.classList.remove('tri-col');
+        if (wasTri) {
+          zhPane.style.flex = '0 0 42%';
+          viewer.style.flex = '1 1 58%';
+        }
+      }
+
       zhPane.classList.toggle('hidden', !zhVisible);
       splitter.classList.toggle('hidden', !zhVisible);
-      zhToggleBtn.classList.toggle('active', zhVisible && !isTex);
-      if (texToggleBtn) texToggleBtn.classList.toggle('active', zhVisible && isTex);
-      if (paneTabZhBtn) paneTabZhBtn.classList.toggle('active', !isTex);
-      if (paneTabTexBtn) paneTabTexBtn.classList.toggle('active', isTex);
-      if (zhControlsRow) zhControlsRow.classList.toggle('hidden', isTex);
-      if (texControlsRow) texControlsRow.classList.toggle('open', isTex);
-      if (zhList) zhList.classList.toggle('hidden', isTex);
-      if (zhTipBar) zhTipBar.classList.toggle('hidden', isTex);
-      if (texViewWrap) texViewWrap.classList.toggle('open', isTex);
+      zhToggleBtn.classList.toggle('active', zhVisible && rightPaneMode === 'zh');
+      if (texToggleBtn) texToggleBtn.classList.toggle('active', zhVisible && isTexSolo);
+      if (triColBtn) triColBtn.classList.toggle('active', zhVisible && isBoth);
+      if (paneTabZhBtn) paneTabZhBtn.classList.toggle('active', rightPaneMode === 'zh');
+      if (paneTabTexBtn) paneTabTexBtn.classList.toggle('active', isTexSolo);
+      if (paneTabBothBtn) paneTabBothBtn.classList.toggle('active', isBoth);
+      if (zhControlsRow) zhControlsRow.classList.toggle('hidden', !showZh);
+      if (texControlsRow) texControlsRow.classList.toggle('open', showTex);
+      if (zhList) zhList.classList.toggle('hidden', !showZh);
+      if (zhTipBar) zhTipBar.classList.toggle('hidden', !showZh);
+      if (texViewWrap) texViewWrap.classList.toggle('open', showTex);
       if (texWrapBtn) texWrapBtn.classList.toggle('active', texWrap);
+      if (texSyntaxBtn) texSyntaxBtn.classList.toggle('active', texSyntaxOn);
+      if (texTreeToggleBtn) texTreeToggleBtn.classList.toggle('active', texTreeVisible);
+      if (texFileTree) texFileTree.classList.toggle('collapsed', !texTreeVisible);
+      if (texEngineSelect && ['auto', 'pdflatex', 'xelatex', 'lualatex'].includes(texEngine)) {
+        texEngineSelect.value = texEngine;
+      }
       if (texTextarea) texTextarea.classList.toggle('nowrap', !texWrap);
+      if (texHighlight) texHighlight.classList.toggle('nowrap', !texWrap);
       updateTexStatusHeader();
 
-      splitContainer.classList.toggle('dir-row', splitDir === 'row');
-      splitContainer.classList.toggle('dir-col', splitDir === 'col');
+      splitContainer.classList.toggle('dir-row', isBoth || splitDir === 'row');
+      splitContainer.classList.toggle('dir-col', !isBoth && splitDir === 'col');
       splitDirBtn.textContent = splitDir === 'row' ? '左右分栏' : '上下分栏';
-      splitDirBtn.style.display = zhVisible ? 'inline-flex' : 'none';
+      splitDirBtn.style.display = (zhVisible && !isBoth) ? 'inline-flex' : 'none';
+      if (typeof updateBatchReviewUi === 'function') updateBatchReviewUi();
 
       if (persist) {
         safeStorageSet('paper_zh_visible', zhVisible ? '1' : '0');
         safeStorageSet('paper_right_mode', rightPaneMode);
         safeStorageSet('paper_tex_wrap', texWrap ? '1' : '0');
+        safeStorageSet('paper_tex_syntax', texSyntaxOn ? '1' : '0');
+        safeStorageSet('paper_tex_tree', texTreeVisible ? '1' : '0');
+        safeStorageSet('paper_tex_engine', texEngine);
         safeStorageSet('paper_split_dir', splitDir);
         scheduleSaveUiState();
       }
       requestAnimationFrame(() => {
         if (zoomMode === 'fit') applyZoom();
-        if (zhVisible && isTex) {
+        if (showTex) {
           if (!currentTex && !texInFlight && (currentPdfPath || currentFile || !IS_MCP_APP)) {
             loadTex(false, false);
           } else {
             scheduleRenderTexGutter(0);
+            scheduleRenderTexHighlight(0);
+          }
+          if (!projectFilesData && (currentPdfPath || currentFile || !IS_MCP_APP)) {
+            loadProjectFiles(false);
           }
         }
       });
     }
 
     async function setRightPaneMode(mode, targetItemId = null, focusEditor = false) {
-      const nextMode = mode === 'tex' ? 'tex' : 'zh';
+      let nextMode = (mode === 'both' || mode === 'tex') ? mode : 'zh';
+      if (nextMode === 'tex' && rightPaneMode === 'both' && targetItemId) {
+        nextMode = 'both';
+      }
+      if (nextMode === 'zh' || nextMode === 'tex') {
+        lastTwoColMode = nextMode;
+      } else if (nextMode === 'both' && rightPaneMode !== 'both') {
+        if (window.innerWidth < 1480 && texTreeVisible) {
+          texTreeVisible = false;
+        }
+      }
       rightPaneMode = nextMode;
       zhVisible = true;
       applyLayoutState(true);
-      if (nextMode === 'tex') {
+      if (nextMode === 'tex' || nextMode === 'both') {
         if (!currentTex || !currentTex.available) {
           await loadTex(false, false);
         }
+        if (!projectFilesData) {
+          loadProjectFiles(false);
+        }
         const jumpId = targetItemId || selectedZhId;
         if (jumpId) {
+          if (nextMode === 'both' && itemById[jumpId]) {
+            jumpToZhItem(jumpId, true);
+          }
           await jumpToTexItem(jumpId, focusEditor);
         } else {
           renderTexGutter();
+          renderTexHighlight();
           if (focusEditor && texTextarea) texTextarea.focus();
         }
       } else if (targetItemId && itemById[targetItemId]) {
@@ -4837,6 +7620,60 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    function findMatchingBracketInfo(text, pos) {
+      if (!text || pos < 0 || pos > text.length) return null;
+      const openMap = { '{': '}', '[': ']', '(': ')' };
+      const closeMap = { '}': '{', ']': '[', ')': '(' };
+      let idx = -1;
+      if (pos > 0 && (openMap[text[pos - 1]] || closeMap[text[pos - 1]])) {
+        idx = pos - 1;
+      } else if (pos < text.length && (openMap[text[pos]] || closeMap[text[pos]])) {
+        idx = pos;
+      }
+      if (idx === -1) return null;
+      // Ignore escaped brackets like \{ or \}
+      let bs = 0;
+      for (let k = idx - 1; k >= 0 && text[k] === '\\'; k--) bs++;
+      if (bs % 2 === 1) return null;
+
+      const ch = text[idx];
+      const maxScan = 5000;
+      if (openMap[ch]) {
+        const target = openMap[ch];
+        let depth = 0;
+        const limit = Math.min(text.length, idx + maxScan);
+        for (let i = idx; i < limit; i++) {
+          if (text[i] === '\\') { i++; continue; }
+          if (text[i] === ch) depth++;
+          else if (text[i] === target) {
+            depth--;
+            if (depth === 0) {
+              const ln = text.slice(0, i).split('\n').length;
+              return { matched: true, ch, target, line: ln };
+            }
+          }
+        }
+        return { matched: false, ch, target };
+      }
+      const target = closeMap[ch];
+      let depth = 0;
+      const limit = Math.max(0, idx - maxScan);
+      for (let i = idx; i >= limit; i--) {
+        let b2 = 0;
+        for (let k = i - 1; k >= 0 && text[k] === '\\'; k--) b2++;
+        if (b2 % 2 === 1) continue;
+        if (text[i] === ch) depth++;
+        else if (text[i] === target) {
+          depth--;
+          if (depth === 0) {
+            const ln = text.slice(0, i).split('\n').length;
+            return { matched: true, ch, target, line: ln };
+          }
+        }
+      }
+      return { matched: false, ch, target };
+    }
+
     function updateTexSpanBanner(cursorLine = null) {
       if (!texSpanInfo) return;
       if (!currentTex || !currentTex.available) {
@@ -4847,9 +7684,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const it = id ? itemById[id] : null;
       const rng = activeTexRange;
       const fileTag = currentTex.tex_rel || currentTex.tex || '.tex';
-      const lnPart = cursorLine ? `${fileTag} · 第 ${cursorLine} 行 · ` : `${fileTag} · `;
+      const effLine = cursorLine || activeTexCursorLine || 1;
+      const lnPart = `${fileTag} · L${effLine} · `;
+      let bracketNote = '';
+      if (texTextarea) {
+        const bInfo = findMatchingBracketInfo(texTextarea.value || '', texTextarea.selectionStart || 0);
+        if (bInfo) {
+          bracketNote = bInfo.matched ? ` · 匹配 ${bInfo.target} (L${bInfo.line})` : ` · ⚠ 未闭合 ${bInfo.ch}`;
+        }
+      }
       if (it && rng) {
-        texSpanInfo.textContent = `${lnPart}当前段：${it.id} (L${rng[0]}–${rng[1]}) · ${it.section || ''} ${it.title || ''}`;
+        texSpanInfo.textContent = `${lnPart}${it.id} (L${rng[0]}–${rng[1]}) · ${it.section || ''} ${it.title || ''}${bracketNote}`;
         if (lockedSet.has(it.id)) {
           const tag = document.createElement('span');
           tag.className = 'span-lock-tag';
@@ -4857,9 +7702,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           texSpanInfo.appendChild(tag);
         }
       } else if (rng) {
-        texSpanInfo.textContent = `${lnPart}定位范围：L${rng[0]}–${rng[1]}（共 ${currentTex.line_count || 0} 行）`;
+        texSpanInfo.textContent = `${lnPart}定位范围 L${rng[0]}–${rng[1]}（共 ${currentTex.line_count || 0} 行）${bracketNote}`;
       } else {
-        texSpanInfo.textContent = `${lnPart}共 ${(texTextarea?.value || '').split('\n').length} 行 · 点击左侧 PDF 可自动切换子文件并定位`;
+        texSpanInfo.textContent = `${lnPart}共 ${(texTextarea?.value || '').split('\n').length} 行${bracketNote || ' · 双击左侧 PDF 可 SyncTeX 反跳'}`;
       }
     }
 
@@ -4875,9 +7720,206 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }, delayMs);
     }
 
+    function appendHlSpan(parent, cls, text) {
+      if (!text) return;
+      if (!cls) {
+        parent.appendChild(document.createTextNode(text));
+        return;
+      }
+      const sp = document.createElement('span');
+      sp.className = cls;
+      sp.textContent = text;
+      parent.appendChild(sp);
+    }
+
+    function tokenizeBibLineInto(row, line) {
+      const mEntry = line.match(/^(\s*@[a-zA-Z]+)(\{)([^,\s}]*)(.*)$/);
+      if (mEntry) {
+        appendHlSpan(row, 'hl-sec', mEntry[1]);
+        appendHlSpan(row, 'hl-brace', mEntry[2]);
+        appendHlSpan(row, 'hl-ref', mEntry[3]);
+        appendHlSpan(row, '', mEntry[4]);
+        return;
+      }
+      const mField = line.match(/^(\s*)([a-zA-Z_][a-zA-Z0-9_-]*)(\s*=\s*)(.*)$/);
+      if (mField) {
+        appendHlSpan(row, '', mField[1]);
+        appendHlSpan(row, 'hl-cmd', mField[2]);
+        appendHlSpan(row, '', mField[3]);
+        appendHlSpan(row, '', mField[4]);
+        return;
+      }
+      if (line.trimStart().startsWith('%')) {
+        appendHlSpan(row, 'hl-comment', line);
+        return;
+      }
+      appendHlSpan(row, '', line || ' ');
+    }
+
+    const _TEX_SEC_CMDS = new Set([
+      'part', 'chapter', 'section', 'subsection', 'subsubsection', 'paragraph', 'subparagraph',
+      'title', 'author', 'maketitle', 'appendix', 'documentclass', 'usepackage',
+    ]);
+    const _TEX_REF_CMDS = new Set([
+      'cite', 'citep', 'citet', 'citealt', 'citealp', 'citeauthor', 'citeyear', 'nocite',
+      'ref', 'cref', 'Cref', 'eqref', 'autoref', 'pageref', 'label', 'input', 'include',
+      'includegraphics', 'bibliography', 'bibliographystyle', 'url', 'href',
+    ]);
+
+    function tokenizeTexLineInto(row, line, isBib) {
+      if (!line) {
+        row.appendChild(document.createTextNode('\u200b'));
+        return;
+      }
+      if (isBib) {
+        tokenizeBibLineInto(row, line);
+        return;
+      }
+      const n = line.length;
+      let i = 0;
+      let plainStart = 0;
+      const flushPlain = (end) => {
+        if (end > plainStart) {
+          row.appendChild(document.createTextNode(line.slice(plainStart, end)));
+        }
+      };
+      while (i < n) {
+        const ch = line[i];
+        if (ch === '%') {
+          flushPlain(i);
+          appendHlSpan(row, 'hl-comment', line.slice(i));
+          plainStart = n;
+          break;
+        }
+        if (ch === '$') {
+          flushPlain(i);
+          const isDbl = (i + 1 < n && line[i + 1] === '$');
+          const delimLen = isDbl ? 2 : 1;
+          let j = i + delimLen;
+          while (j < n) {
+            if (line[j] === '\\') { j += 2; continue; }
+            if (isDbl && line[j] === '$' && j + 1 < n && line[j + 1] === '$') { j += 2; break; }
+            if (!isDbl && line[j] === '$') { j += 1; break; }
+            j++;
+          }
+          appendHlSpan(row, 'hl-math', line.slice(i, j));
+          i = j;
+          plainStart = i;
+          continue;
+        }
+        if (ch === '\\') {
+          flushPlain(i);
+          if (i + 1 < n && /[a-zA-Z@]/.test(line[i + 1])) {
+            let j = i + 1;
+            while (j < n && /[a-zA-Z@]/.test(line[j])) j++;
+            if (j < n && line[j] === '*') j++;
+            const cmdRaw = line.slice(i, j);
+            const cmdBase = cmdRaw.slice(1).replace(/\*$/, '');
+            if (cmdBase === 'begin' || cmdBase === 'end') {
+              let endEnv = j;
+              if (j < n && line[j] === '{') {
+                const closeIdx = line.indexOf('}', j + 1);
+                if (closeIdx !== -1) endEnv = closeIdx + 1;
+              }
+              appendHlSpan(row, 'hl-env', line.slice(i, endEnv));
+              i = endEnv;
+            } else if (_TEX_SEC_CMDS.has(cmdBase)) {
+              appendHlSpan(row, 'hl-sec', cmdRaw);
+              i = j;
+            } else if (_TEX_REF_CMDS.has(cmdBase)) {
+              appendHlSpan(row, 'hl-ref', cmdRaw);
+              i = j;
+            } else {
+              appendHlSpan(row, 'hl-cmd', cmdRaw);
+              i = j;
+            }
+          } else {
+            const step = Math.min(n, i + 2);
+            appendHlSpan(row, 'hl-cmd', line.slice(i, step));
+            i = step;
+          }
+          plainStart = i;
+          continue;
+        }
+        if (ch === '{' || ch === '}' || ch === '[' || ch === ']') {
+          flushPlain(i);
+          appendHlSpan(row, 'hl-brace', ch);
+          i++;
+          plainStart = i;
+          continue;
+        }
+        i++;
+      }
+      flushPlain(n);
+    }
+
+    function syncTexHighlightScroll() {
+      if (!texHighlight || !texTextarea) return;
+      texHighlight.scrollTop = texTextarea.scrollTop;
+      texHighlight.scrollLeft = texTextarea.scrollLeft;
+    }
+
+    function updateActiveHighlightLine(curLine) {
+      activeTexCursorLine = Math.max(1, curLine || 1);
+      if (!texHighlight) return;
+      const children = texHighlight.children;
+      for (let i = 0; i < children.length; i++) {
+        children[i].classList.toggle('is-active-line', (i + 1) === activeTexCursorLine);
+      }
+    }
+
+    function renderTexHighlight() {
+      if (!texHighlight || !texEditorStage || !texTextarea) return;
+      if (!isTexPaneVisible()) return;
+      const val = texTextarea.value || '';
+      const plainFallback = !texSyntaxOn || !currentTex || !currentTex.available || val.length > 140000;
+      texEditorStage.classList.toggle('plain-mode', plainFallback);
+      if (plainFallback) {
+        texHighlight.textContent = '';
+        return;
+      }
+      const cw = Math.max(40, texTextarea.clientWidth || 0);
+      if (texWrap) {
+        texHighlight.style.width = `${cw}px`;
+        texHighlight.style.minWidth = '';
+      } else {
+        texHighlight.style.width = '100%';
+        texHighlight.style.minWidth = `${cw}px`;
+      }
+      const relLower = String(currentTex.tex_rel || currentTex.tex || '').toLowerCase();
+      const isBib = relLower.endsWith('.bib');
+      const lines = val.split('\n');
+      const frag = document.createDocumentFragment();
+      for (let idx = 0; idx < lines.length; idx++) {
+        const lnNo = idx + 1;
+        const row = document.createElement('div');
+        let cls = 'tex-hl-line';
+        if (lnNo === activeTexCursorLine) cls += ' is-active-line';
+        if (currentTexErrorLines.has(lnNo)) cls += ' is-err-line';
+        row.className = cls;
+        tokenizeTexLineInto(row, lines[idx], isBib);
+        frag.appendChild(row);
+      }
+      texHighlight.textContent = '';
+      texHighlight.appendChild(frag);
+      syncTexHighlightScroll();
+    }
+
+    function scheduleRenderTexHighlight(delayMs = 25) {
+      if (texHighlightTimer) clearTimeout(texHighlightTimer);
+      if (delayMs <= 0) {
+        renderTexHighlight();
+        return;
+      }
+      texHighlightTimer = setTimeout(() => {
+        texHighlightTimer = null;
+        renderTexHighlight();
+      }, delayMs);
+    }
+
     function renderTexGutter() {
       if (!texGutter || !texTextarea) return;
-      if (!zhVisible || rightPaneMode !== 'tex') return;
+      if (!isTexPaneVisible()) return;
       const val = texTextarea.value || '';
       const lines = val.split('\n');
       const nLines = Math.max(1, lines.length);
@@ -4917,9 +7959,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       for (let i = 1; i <= nLines; i++) {
         const div = document.createElement('div');
         let cls = 'tex-gutter-ln';
-        if (i >= spanS && i <= spanE) cls += ' is-span-line';
+        if (currentTexErrorLines.has(i)) cls += ' is-err-line';
+        else if (i >= spanS && i <= spanE) cls += ' is-span-line';
         else if (lockedLines.has(i)) cls += ' is-locked-line';
         div.className = cls;
+        div.dataset.line = String(i);
+        div.title = `双击第 ${i} 行 SyncTeX 正向跳转 PDF`;
         if (heights) {
           div.style.height = `${heights[i - 1]}px`;
         }
@@ -4953,10 +7998,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const { sLn, eLn, charStart } = getLineCharOffsets(val, startLine, endLine);
       activeTexItemId = itemId;
       activeTexRange = [sLn, eLn];
+      activeTexCursorLine = sLn;
       if (texJumpSelect) {
         texJumpSelect.value = (itemId && itemById[itemId]) ? itemId : '';
       }
       renderTexGutter();
+      updateActiveHighlightLine(sLn);
       updateTexSpanBanner(sLn);
 
       const gRow = texGutter.children[sLn - 1];
@@ -4964,6 +8011,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const targetScroll = Math.max(0, topPx - Math.round(texTextarea.clientHeight * 0.22));
       texTextarea.scrollTo({ top: targetScroll, behavior: 'smooth' });
       texGutter.scrollTop = targetScroll;
+      syncTexHighlightScroll();
 
       if (focusEditor) {
         texTextarea.focus({ preventScroll: true });
@@ -5016,6 +8064,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (texJumpSelect && hitId && itemById[hitId]) {
         texJumpSelect.value = hitId;
       }
+      updateActiveHighlightLine(curLine);
       updateTexSpanBanner(curLine);
       if (changedSpan && texGutter) {
         const s = hitRange ? hitRange[0] : -1;
@@ -5027,24 +8076,155 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    function renderTexDiagnostics(errors = [], warnings = []) {
+    function refreshCurrentTexErrorLines() {
+      currentTexErrorLines = new Set();
+      const curRel = String(currentTex?.tex_rel || currentTex?.tex || '').replace(/\\/g, '/').toLowerCase();
+      (lastCompileDiag.diagnostics || []).forEach(d => {
+        if (!d || d.severity !== 'error' || !Number.isInteger(d.line)) return;
+        const df = String(d.file || '').replace(/\\/g, '/').toLowerCase();
+        if (!df || !curRel || df === curRel || curRel.endsWith('/' + df) || df.endsWith('/' + curRel)) {
+          currentTexErrorLines.add(d.line);
+        }
+      });
+    }
+
+    function renderTexDiagnostics(errors = [], warnings = [], richDiagnostics = null, logTail = null, forceOpen = null) {
       if (!texDiagBar) return;
+      let items = Array.isArray(richDiagnostics) ? richDiagnostics : null;
+      if (!items) {
+        items = [];
+        if (Array.isArray(errors)) {
+          errors.forEach(e => {
+            if (typeof e === 'string') {
+              items.push({ severity: 'error', category: 'latex', file: '', line: null, message: e });
+            } else if (e) {
+              items.push({ severity: 'error', category: 'latex', file: e.file || '', line: e.line ?? null, message: e.message || String(e) });
+            }
+          });
+        }
+        if (Array.isArray(warnings)) {
+          warnings.forEach(w => {
+            if (typeof w === 'string') {
+              items.push({ severity: 'warning', category: 'warning', file: '', line: null, message: w });
+            } else if (w) {
+              items.push({ severity: 'warning', category: w.category || 'warning', file: w.file || '', line: w.line ?? null, message: w.message || String(w) });
+            }
+          });
+        }
+      }
+      lastCompileDiag.diagnostics = items;
+      if (typeof logTail === 'string') lastCompileDiag.logTail = logTail;
+      const nErr = items.filter(d => d.severity === 'error').length;
+      const nWarn = items.filter(d => d.severity !== 'error').length;
+      if (forceOpen === true) lastCompileDiag.open = true;
+      else if (forceOpen === false) lastCompileDiag.open = false;
+      else lastCompileDiag.open = nErr > 0;
+      if (nErr > 0 && lastCompileDiag.tab === 'warn') lastCompileDiag.tab = 'error';
+
+      refreshCurrentTexErrorLines();
+      if (texDiagToggleBtn) {
+        const hasAny = items.length > 0 || Boolean(lastCompileDiag.logTail);
+        texDiagToggleBtn.style.display = hasAny ? 'inline-flex' : 'none';
+        if (nErr > 0) texDiagToggleBtn.textContent = `❌ ${nErr} 错 · ⚠ ${nWarn}`;
+        else if (nWarn > 0) texDiagToggleBtn.textContent = `⚠ ${nWarn} 警告`;
+        else texDiagToggleBtn.textContent = '📄 日志';
+      }
+
       texDiagBar.textContent = '';
-      if (!Array.isArray(errors) || errors.length === 0) {
+      texDiagBar.classList.toggle('has-errors', nErr > 0);
+      if (!lastCompileDiag.open) {
         texDiagBar.classList.remove('open');
         return;
       }
-      errors.forEach(err => {
-        const row = document.createElement('div');
-        row.className = 'tex-diag-item';
-        const ln = err && Number.isInteger(err.line) ? err.line : null;
-        row.textContent = ln ? `❌ L${ln}: ${err.message}` : `❌ ${err?.message || err}`;
-        if (ln) {
-          row.title = `点击跳至第 ${ln} 行修复`;
-          row.onclick = () => jumpToTexLine(ln, ln, null, true);
-        }
-        texDiagBar.appendChild(row);
+
+      const head = document.createElement('div');
+      head.className = 'tex-diag-head';
+      const tabs = document.createElement('div');
+      tabs.className = 'tex-diag-tabs';
+      const tabDefs = [
+        ['all', `全部 (${items.length})`],
+        ['error', `❌ 错误 (${nErr})`],
+        ['warn', `⚠ 警告 (${nWarn})`],
+        ['log', '📄 原始日志'],
+      ];
+      tabDefs.forEach(([tid, label]) => {
+        const b = document.createElement('button');
+        b.className = 'tex-diag-tab' + (lastCompileDiag.tab === tid ? ' active' : '');
+        b.textContent = label;
+        b.onclick = () => {
+          lastCompileDiag.tab = tid;
+          renderTexDiagnostics(errors, warnings, lastCompileDiag.diagnostics, lastCompileDiag.logTail, true);
+        };
+        tabs.appendChild(b);
       });
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'tex-diag-tab';
+      closeBtn.textContent = '✕';
+      closeBtn.title = '收起编译诊断面板';
+      closeBtn.onclick = () => {
+        lastCompileDiag.open = false;
+        texDiagBar.classList.remove('open');
+      };
+      head.appendChild(tabs);
+      head.appendChild(closeBtn);
+      texDiagBar.appendChild(head);
+
+      const body = document.createElement('div');
+      body.className = 'tex-diag-body';
+      if (lastCompileDiag.tab === 'log') {
+        const pre = document.createElement('pre');
+        pre.className = 'tex-diag-log';
+        pre.textContent = lastCompileDiag.logTail || '（暂无编译日志输出）';
+        body.appendChild(pre);
+      } else {
+        const filtered = items.filter(d => {
+          if (lastCompileDiag.tab === 'error') return d.severity === 'error';
+          if (lastCompileDiag.tab === 'warn') return d.severity !== 'error';
+          return true;
+        });
+        if (!filtered.length) {
+          const okDiv = document.createElement('div');
+          okDiv.className = 'muted';
+          okDiv.style.padding = '4px 6px';
+          okDiv.textContent = lastCompileDiag.tab === 'error' ? '✅ 无编译错误' : '✅ 当前分类无警告或错误';
+          body.appendChild(okDiv);
+        } else {
+          filtered.forEach(diag => {
+            const row = document.createElement('div');
+            row.className = 'tex-diag-item' + (diag.severity === 'error' ? '' : ' is-warn');
+            const ico = document.createElement('span');
+            ico.textContent = diag.severity === 'error' ? '❌' : '⚠';
+            row.appendChild(ico);
+            const df = diag.file || '';
+            const ln = Number.isInteger(diag.line) ? diag.line : null;
+            if (df || ln) {
+              const loc = document.createElement('span');
+              loc.className = 'tex-diag-loc';
+              loc.textContent = df ? (ln ? `${df}:L${ln}` : df) : `L${ln}`;
+              row.appendChild(loc);
+            }
+            const msgEl = document.createElement('span');
+            msgEl.textContent = diag.message || '';
+            row.appendChild(msgEl);
+            if (df || ln) {
+              row.title = `点击跳至 ${df || '当前文件'}${ln ? ' 第 ' + ln + ' 行' : ''}`;
+              row.onclick = async () => {
+                const curRel = currentTex ? (currentTex.tex_rel || currentTex.tex || '') : '';
+                if (df && df !== curRel) {
+                  if (texDirty) {
+                    showToast(`当前 ${curRel} 有未保存修改，请先按 Ctrl+S 保存后再跳至 ${df}`);
+                    return;
+                  }
+                  await loadTex(false, false, df);
+                }
+                if (ln) jumpToTexLine(ln, ln, null, true);
+              };
+            }
+            body.appendChild(row);
+          });
+        }
+      }
+      texDiagBar.appendChild(body);
       texDiagBar.classList.add('open');
     }
 
@@ -5114,18 +8294,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         texDirty = false;
         texConflictPending = false;
-        renderTexDiagnostics([]);
+        closeTexAutocomplete();
+        refreshCurrentTexErrorLines();
         rebuildTexFileDropdown();
         rebuildTexJumpDropdown();
+        renderProjectFileTree();
         updateTexStatusHeader();
         renderTexGutter();
+        renderTexHighlight();
         updateTexSpanBanner();
+        if (texFindBar && texFindBar.classList.contains('open')) recomputeTexFindMatches(false);
         if (!switchedSubfile && preserveScrollNeeded(isAuto, forceDisk) && texTextarea) {
           texTextarea.scrollTop = prevScroll;
           if (texGutter) texGutter.scrollTop = prevScroll;
+          syncTexHighlightScroll();
         } else if (switchedSubfile && texTextarea) {
           texTextarea.scrollTop = 0;
           if (texGutter) texGutter.scrollTop = 0;
+          syncTexHighlightScroll();
         }
         if (forceDisk && !isAuto) {
           showToast(`已从磁盘重读 ${data.tex_rel || data.tex || '.tex'}`);
@@ -5205,7 +8391,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         rebuildTexFileDropdown();
         rebuildTexJumpDropdown();
         renderTexGutter();
+        renderTexHighlight();
         updateTexStatusHeader();
+        loadProjectFiles(false);
         showToast(`已保存 ${res.tex_rel || res.tex || '.tex'} (${res.mtime_str})`);
         return true;
       } catch (e) {
@@ -5222,10 +8410,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
       const force = Boolean(texConflictPending);
       const activeRel = currentTex.tex_rel || undefined;
+      const chosenEngine = (texEngineSelect && texEngineSelect.value) ? texEngineSelect.value : (texEngine || 'auto');
       texCompiling = true;
       liveDot.classList.add('updating');
       updateTexStatusHeader();
-      showToast('正在保存并运行主文件 pdflatex 编译...');
+      showToast(`正在保存并运行 ${chosenEngine === 'auto' ? 'LaTeX' : chosenEngine} 编译（含 SyncTeX）...`);
       try {
         const content = texTextarea.value;
         let res;
@@ -5237,6 +8426,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               tex_rel: activeRel,
               expected_mtime: currentTex.mtime || undefined,
               force,
+              engine: chosenEngine,
+              run_bibtex: 'auto',
               pdf_path: currentPdfPath || undefined,
               file: currentFile || undefined,
               zh_path: currentZhPath || undefined,
@@ -5256,6 +8447,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               content,
               expected_mtime: currentTex.mtime || null,
               force,
+              engine: chosenEngine,
+              run_bibtex: 'auto',
             }),
           });
           res = await httpRes.json();
@@ -5278,16 +8471,30 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           rebuildTexFileDropdown();
           rebuildTexJumpDropdown();
           renderTexGutter();
+          renderTexHighlight();
         }
         if (!res || !res.ok) {
-          renderTexDiagnostics(res?.errors || [{ line: null, message: res?.error || '编译失败' }], res?.warnings || []);
-          showToast(`编译存在错误：${res?.error || '请查看上方红色诊断条'}`);
+          renderTexDiagnostics(
+            res?.errors || [{ line: null, message: res?.error || '编译失败' }],
+            res?.warnings || [],
+            res?.diagnostics || null,
+            res?.log_tail || '',
+            true,
+          );
+          renderTexGutter();
+          renderTexHighlight();
+          showToast(`编译存在错误：${res?.error || '请查看上方诊断面板'}`);
           return;
         }
-        renderTexDiagnostics([], res.warnings || []);
+        renderTexDiagnostics([], res.warnings || [], res.diagnostics || [], res.log_tail || '', false);
+        renderTexGutter();
+        renderTexHighlight();
         await Promise.all([loadMeta(true, false), loadZh(false)]);
-        const warnNote = (Array.isArray(res.warnings) && res.warnings.length > 0) ? `（含 ${res.warnings.length} 处 Overfull 提示）` : '';
-        showToast(`✅ 编译成功 (${res.elapsed_sec}s)，左侧 PDF 已实时更新${warnNote}`);
+        loadProjectFiles(false);
+        const bibNote = res.bibtex_ran ? ' + BibTeX' : '';
+        const stxNote = res.synctex_available ? ' · SyncTeX 就绪' : '';
+        const warnNote = (Array.isArray(res.warnings) && res.warnings.length > 0) ? `（含 ${res.warnings.length} 处警告）` : '';
+        showToast(`✅ ${res.engine || 'LaTeX'}${bibNote} 编译成功 (${res.elapsed_sec}s)${stxNote}${warnNote}`);
       } catch (e) {
         console.error(e);
         showToast('编译请求失败: ' + (e?.message || e));
@@ -5335,6 +8542,995 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       texTextarea.focus({ preventScroll: true });
       texTextarea.setSelectionRange(idx, idx + raw.length);
       syncCursorToTexSpan();
+    }
+
+    // ---- Phase 1: LaTeX Autocomplete Popup ----
+    const _COMMON_TEX_ENVS = [
+      'figure', 'figure*', 'table', 'table*', 'tabular', 'equation', 'align', 'align*',
+      'itemize', 'enumerate', 'description', 'theorem', 'lemma', 'proposition', 'corollary',
+      'definition', 'remark', 'proof', 'algorithm', 'algorithmic', 'minipage', 'center', 'abstract',
+    ];
+    const _COMMON_TEX_CMDS = [
+      { label: '\\section{}', insert: '\\section{}', cursorBack: 1, detail: '章节标题' },
+      { label: '\\subsection{}', insert: '\\subsection{}', cursorBack: 1, detail: '二级标题' },
+      { label: '\\subsubsection{}', insert: '\\subsubsection{}', cursorBack: 1, detail: '三级标题' },
+      { label: '\\paragraph{}', insert: '\\paragraph{}', cursorBack: 1, detail: '段落标题' },
+      { label: '\\textbf{}', insert: '\\textbf{}', cursorBack: 1, detail: '粗体' },
+      { label: '\\emph{}', insert: '\\emph{}', cursorBack: 1, detail: '斜体强调' },
+      { label: '\\texttt{}', insert: '\\texttt{}', cursorBack: 1, detail: '等宽代码体' },
+      { label: '\\cref{}', insert: '\\cref{}', cursorBack: 1, detail: '智能交叉引用' },
+      { label: '\\Cref{}', insert: '\\Cref{}', cursorBack: 1, detail: '句首智能引用' },
+      { label: '\\ref{}', insert: '\\ref{}', cursorBack: 1, detail: '交叉引用' },
+      { label: '\\eqref{}', insert: '\\eqref{}', cursorBack: 1, detail: '公式引用' },
+      { label: '\\label{}', insert: '\\label{}', cursorBack: 1, detail: '定义标签' },
+      { label: '\\cite{}', insert: '\\cite{}', cursorBack: 1, detail: '引用文献' },
+      { label: '\\citep{}', insert: '\\citep{}', cursorBack: 1, detail: '括号引用 (natbib)' },
+      { label: '\\citet{}', insert: '\\citet{}', cursorBack: 1, detail: '正文引用 (natbib)' },
+      { label: '\\caption{}', insert: '\\caption{}', cursorBack: 1, detail: '图表标题' },
+      { label: '\\includegraphics[width=\\linewidth]{}', insert: '\\includegraphics[width=\\linewidth]{}', cursorBack: 1, detail: '插入图片' },
+      { label: '\\input{}', insert: '\\input{}', cursorBack: 1, detail: '引入子文件' },
+      { label: '\\begin{}', insert: '\\begin{}', cursorBack: 1, detail: '环境起始' },
+      { label: '\\frac{}{}', insert: '\\frac{}{}', cursorBack: 3, detail: '分式' },
+      { label: '\\mathbb{}', insert: '\\mathbb{}', cursorBack: 1, detail: '黑板粗体数学符号' },
+      { label: '\\mathcal{}', insert: '\\mathcal{}', cursorBack: 1, detail: '花体数学符号' },
+      { label: '\\mathrm{}', insert: '\\mathrm{}', cursorBack: 1, detail: '正体数学符号' },
+      { label: '\\toprule', insert: '\\toprule', cursorBack: 0, detail: '三线表顶线' },
+      { label: '\\midrule', insert: '\\midrule', cursorBack: 0, detail: '三线表中线' },
+      { label: '\\bottomrule', insert: '\\bottomrule', cursorBack: 0, detail: '三线表底线' },
+    ];
+
+    function closeTexAutocomplete() {
+      texAcState = null;
+      if (texAcPopup) {
+        texAcPopup.classList.remove('open');
+        texAcPopup.textContent = '';
+      }
+    }
+
+    function renderTexAcPopup() {
+      if (!texAcPopup || !texTextarea || !texAcState || !texAcState.items.length) {
+        closeTexAutocomplete();
+        return;
+      }
+      const pos = texTextarea.selectionStart || 0;
+      const before = texTextarea.value.slice(0, pos);
+      const lines = before.split('\n');
+      const curLine = lines.length;
+      const col = lines[lines.length - 1].length;
+      const gRow = texGutter && texGutter.children[curLine - 1];
+      const topInEditor = (gRow ? (gRow.offsetTop + gRow.offsetHeight) : (curLine * 20 + 10)) - texTextarea.scrollTop;
+      const boxH = texEditorStage ? texEditorStage.clientHeight : 320;
+      const boxW = texEditorStage ? texEditorStage.clientWidth : 400;
+      const popTop = topInEditor + 200 > boxH ? Math.max(8, topInEditor - 220) : Math.max(24, topInEditor + 2);
+      const popLeft = Math.min(Math.max(54, 54 + col * 7.5 - texTextarea.scrollLeft), Math.max(54, boxW - 230));
+      texAcPopup.style.top = `${Math.round(popTop)}px`;
+      texAcPopup.style.left = `${Math.round(popLeft)}px`;
+
+      const frag = document.createDocumentFragment();
+      texAcState.items.forEach((it, idx) => {
+        const row = document.createElement('div');
+        row.className = 'tex-ac-item' + (idx === texAcState.activeIdx ? ' active' : '');
+        const lbl = document.createElement('div');
+        lbl.className = 'tex-ac-label';
+        lbl.textContent = it.label;
+        row.appendChild(lbl);
+        if (it.detail) {
+          const det = document.createElement('div');
+          det.className = 'tex-ac-detail';
+          det.textContent = it.detail;
+          row.appendChild(det);
+        }
+        row.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          texAcState.activeIdx = idx;
+          acceptTexAutocomplete();
+        });
+        frag.appendChild(row);
+      });
+      texAcPopup.textContent = '';
+      texAcPopup.appendChild(frag);
+      texAcPopup.classList.add('open');
+      const actEl = texAcPopup.children[texAcState.activeIdx];
+      if (actEl) scrollChildIntoContainer(texAcPopup, actEl, 'center', 'auto');
+    }
+
+    function acceptTexAutocomplete() {
+      if (!texAcState || !texTextarea) return false;
+      const item = texAcState.items[texAcState.activeIdx];
+      if (!item) {
+        closeTexAutocomplete();
+        return false;
+      }
+      const start = texAcState.startOffset;
+      const end = texAcState.endOffset;
+      const insertStr = item.insert;
+      const back = item.cursorBack || 0;
+      closeTexAutocomplete();
+      texTextarea.focus({ preventScroll: true });
+      texTextarea.setRangeText(insertStr, start, end, 'end');
+      if (back > 0) {
+        const nextCaret = start + insertStr.length - back;
+        texTextarea.setSelectionRange(nextCaret, nextCaret);
+      }
+      texDirty = true;
+      texConflictPending = false;
+      updateTexStatusHeader();
+      scheduleRenderTexGutter(100);
+      scheduleRenderTexHighlight(15);
+      syncCursorToTexSpan();
+      return true;
+    }
+
+    function updateTexAutocomplete(manualTrigger = false) {
+      if (!texTextarea || !currentTex || !currentTex.available) {
+        closeTexAutocomplete();
+        return;
+      }
+      const pos = texTextarea.selectionStart || 0;
+      if (pos !== (texTextarea.selectionEnd || 0)) {
+        closeTexAutocomplete();
+        return;
+      }
+      const val = texTextarea.value || '';
+      const lineStart = val.lastIndexOf('\n', pos - 1) + 1;
+      const lineBefore = val.slice(lineStart, pos);
+
+      // 1. \cite{...}
+      const mCite = lineBefore.match(/\\cite[a-zA-Z]*\*?(?:\[[^\]]*\])*\{([^}]*)$/);
+      if (mCite) {
+        const rawArg = mCite[1];
+        const commaIdx = rawArg.lastIndexOf(',');
+        const q = (commaIdx >= 0 ? rawArg.slice(commaIdx + 1) : rawArg).trim().toLowerCase();
+        const startOff = pos - (commaIdx >= 0 ? rawArg.slice(commaIdx + 1).trimStart().length : rawArg.length);
+        const list = (projectSymbols.citations || [])
+          .filter(c => !q || c.key.toLowerCase().includes(q) || (c.title || '').toLowerCase().includes(q) || (c.author || '').toLowerCase().includes(q))
+          .slice(0, 14)
+          .map(c => ({
+            label: c.key,
+            insert: c.key,
+            cursorBack: 0,
+            detail: [c.year, c.author ? c.author.split(' and ')[0] : '', c.title].filter(Boolean).join(' · '),
+          }));
+        if (list.length) {
+          texAcState = { items: list, activeIdx: 0, startOffset: startOff, endOffset: pos, kind: 'cite' };
+          renderTexAcPopup();
+          return;
+        }
+      }
+
+      // 2. \cref{...} / \ref{...} / \eqref{...}
+      const mRef = lineBefore.match(/\\(?:c|C|eq|auto|page|name)?ref\*?\{([^}]*)$/);
+      if (mRef) {
+        const rawArg = mRef[1];
+        const commaIdx = rawArg.lastIndexOf(',');
+        const q = (commaIdx >= 0 ? rawArg.slice(commaIdx + 1) : rawArg).trim().toLowerCase();
+        const startOff = pos - (commaIdx >= 0 ? rawArg.slice(commaIdx + 1).trimStart().length : rawArg.length);
+        const list = (projectSymbols.labels || [])
+          .filter(l => !q || l.label.toLowerCase().includes(q))
+          .slice(0, 14)
+          .map(l => ({
+            label: l.label,
+            insert: l.label,
+            cursorBack: 0,
+            detail: `${l.file}:L${l.line}`,
+          }));
+        if (list.length) {
+          texAcState = { items: list, activeIdx: 0, startOffset: startOff, endOffset: pos, kind: 'ref' };
+          renderTexAcPopup();
+          return;
+        }
+      }
+
+      // 3. \begin{...}
+      const mEnv = lineBefore.match(/\\begin\{([a-zA-Z*]*)$/);
+      if (mEnv) {
+        const q = mEnv[1].toLowerCase();
+        const startOff = pos - mEnv[1].length;
+        const alreadyClosed = val[pos] === '}';
+        const list = _COMMON_TEX_ENVS
+          .filter(e => !q || e.toLowerCase().startsWith(q))
+          .slice(0, 12)
+          .map(e => {
+            const tail = `\n  \n\\end{${e}}`;
+            return {
+              label: e,
+              insert: alreadyClosed ? e : `${e}}${tail}`,
+              cursorBack: alreadyClosed ? 0 : (`\n\\end{${e}}`).length,
+              detail: alreadyClosed ? `环境 ${e}` : `自动补全 \\end{${e}}`,
+            };
+          });
+        if (list.length) {
+          texAcState = { items: list, activeIdx: 0, startOffset: startOff, endOffset: pos, kind: 'env' };
+          renderTexAcPopup();
+          return;
+        }
+      }
+
+      // 4. \includegraphics[...]{...}
+      const mFig = lineBefore.match(/\\includegraphics(?:\[[^\]]*\])*\{([^}]*)$/);
+      if (mFig) {
+        const q = mFig[1].toLowerCase();
+        const startOff = pos - mFig[1].length;
+        const list = (projectSymbols.figures || [])
+          .filter(f => !q || f.toLowerCase().includes(q))
+          .slice(0, 14)
+          .map(f => ({ label: f, insert: f, cursorBack: 0, detail: '项目图表资源' }));
+        if (list.length) {
+          texAcState = { items: list, activeIdx: 0, startOffset: startOff, endOffset: pos, kind: 'fig' };
+          renderTexAcPopup();
+          return;
+        }
+      }
+
+      // 5. \macro or common LaTeX commands
+      const mCmd = manualTrigger ? lineBefore.match(/\\([a-zA-Z]*)$/) : lineBefore.match(/\\([a-zA-Z]{2,})$/);
+      if (mCmd) {
+        const q = ('\\' + mCmd[1]).toLowerCase();
+        const startOff = pos - mCmd[0].length;
+        const macroItems = (projectSymbols.macros || []).map(m => ({
+          label: m,
+          insert: m,
+          cursorBack: 0,
+          detail: '项目自定义宏',
+        }));
+        const merged = [];
+        const seen = new Set();
+        for (const c of [...macroItems, ..._COMMON_TEX_CMDS]) {
+          if (seen.has(c.label)) continue;
+          if (!q || c.label.toLowerCase().startsWith(q)) {
+            seen.add(c.label);
+            merged.push(c);
+          }
+          if (merged.length >= 14) break;
+        }
+        if (merged.length && !(merged.length === 1 && merged[0].insert === mCmd[0])) {
+          texAcState = { items: merged, activeIdx: 0, startOffset: startOff, endOffset: pos, kind: 'cmd' };
+          renderTexAcPopup();
+          return;
+        }
+      }
+      closeTexAutocomplete();
+    }
+
+    // ---- Phase 1: Inline Find & Replace ----
+    function recomputeTexFindMatches(jumpNearest = false) {
+      if (!texFindInput || !texTextarea) return;
+      const needleRaw = texFindInput.value || '';
+      texFindMatches = [];
+      texFindCurIdx = -1;
+      if (!needleRaw) {
+        if (texFindCount) texFindCount.textContent = '0/0';
+        return;
+      }
+      const hay = texFindCaseSensitive ? (texTextarea.value || '') : (texTextarea.value || '').toLowerCase();
+      const needle = texFindCaseSensitive ? needleRaw : needleRaw.toLowerCase();
+      let idx = hay.indexOf(needle, 0);
+      while (idx !== -1 && texFindMatches.length < 2000) {
+        texFindMatches.push(idx);
+        idx = hay.indexOf(needle, idx + Math.max(1, needle.length));
+      }
+      if (!texFindMatches.length) {
+        if (texFindCount) texFindCount.textContent = '0/0';
+        return;
+      }
+      if (jumpNearest) {
+        const caret = texTextarea.selectionStart || 0;
+        let found = texFindMatches.findIndex(p => p >= caret);
+        if (found === -1) found = 0;
+        jumpTexFindMatch(found, false);
+      } else if (texFindCount) {
+        texFindCount.textContent = `0/${texFindMatches.length}`;
+      }
+    }
+
+    function jumpTexFindMatch(index, focusEditor = false) {
+      if (!texFindMatches.length || !texTextarea || !texFindInput) {
+        if (texFindCount) texFindCount.textContent = '0/0';
+        return;
+      }
+      const n = texFindMatches.length;
+      texFindCurIdx = ((index % n) + n) % n;
+      const start = texFindMatches[texFindCurIdx];
+      const len = (texFindInput.value || '').length;
+      if (texFindCount) texFindCount.textContent = `${texFindCurIdx + 1}/${n}`;
+      const hitLine = (texTextarea.value || '').slice(0, start).split('\n').length;
+      jumpToTexLine(hitLine, hitLine, activeTexItemId, false);
+      if (focusEditor) texTextarea.focus({ preventScroll: true });
+      texTextarea.setSelectionRange(start, start + len);
+      syncCursorToTexSpan();
+    }
+
+    function openTexFindBar(focusReplace = false) {
+      if (!texFindBar) return;
+      texFindBar.classList.add('open');
+      if (texFindBtn) texFindBtn.classList.add('active');
+      if (texTextarea && texFindInput) {
+        const sel = (texTextarea.value || '').slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0);
+        if (sel && !sel.includes('\n') && sel.length <= 80) {
+          texFindInput.value = sel;
+        }
+      }
+      recomputeTexFindMatches(true);
+      if (focusReplace && texReplaceInput) {
+        texReplaceInput.focus();
+        texReplaceInput.select();
+      } else if (texFindInput) {
+        texFindInput.focus();
+        texFindInput.select();
+      }
+    }
+
+    function closeTexFindBar() {
+      if (!texFindBar) return;
+      texFindBar.classList.remove('open');
+      if (texFindBtn) texFindBtn.classList.remove('active');
+      if (texTextarea) texTextarea.focus({ preventScroll: true });
+    }
+
+    function replaceTexCurrent() {
+      if (!texTextarea || !texFindInput || !texReplaceInput || !texFindMatches.length) return;
+      const needle = texFindInput.value || '';
+      const repl = texReplaceInput.value || '';
+      if (!needle) return;
+      if (texFindCurIdx < 0 || texFindCurIdx >= texFindMatches.length) {
+        jumpTexFindMatch(0, false);
+      }
+      const start = texFindMatches[texFindCurIdx];
+      const curSlice = (texTextarea.value || '').slice(start, start + needle.length);
+      const eq = texFindCaseSensitive ? (curSlice === needle) : (curSlice.toLowerCase() === needle.toLowerCase());
+      if (!eq) {
+        recomputeTexFindMatches(true);
+        return;
+      }
+      texTextarea.setRangeText(repl, start, start + needle.length, 'end');
+      texDirty = true;
+      texConflictPending = false;
+      updateTexStatusHeader();
+      scheduleRenderTexGutter(100);
+      scheduleRenderTexHighlight(15);
+      recomputeTexFindMatches(true);
+    }
+
+    function replaceTexAll() {
+      if (!texTextarea || !texFindInput || !texReplaceInput) return;
+      const needle = texFindInput.value || '';
+      if (!needle) return;
+      const repl = texReplaceInput.value || '';
+      recomputeTexFindMatches(false);
+      if (!texFindMatches.length) {
+        showToast(`未找到 "${needle}"`);
+        return;
+      }
+      const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(esc, texFindCaseSensitive ? 'g' : 'gi');
+      const count = texFindMatches.length;
+      const nextVal = (texTextarea.value || '').replace(re, () => repl);
+      texTextarea.setRangeText(nextVal, 0, texTextarea.value.length, 'start');
+      texDirty = true;
+      texConflictPending = false;
+      updateTexStatusHeader();
+      scheduleRenderTexGutter(100);
+      scheduleRenderTexHighlight(15);
+      recomputeTexFindMatches(false);
+      showToast(`已替换全部 ${count} 处匹配`);
+    }
+
+    // ---- Phase 1: Modular Project File Tree & Asset Management ----
+    async function loadProjectFiles(showToastOnDone = false) {
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      try {
+        let data;
+        if (IS_MCP_APP) {
+          if (!MCP_BRIDGE) return;
+          data = await MCP_BRIDGE.callTool(
+            'app_list_files',
+            {
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            4,
+          );
+        } else {
+          const url = `/api/files${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
+          const res = await fetch(url, { cache: 'no-store' });
+          if (!res.ok) return;
+          data = await res.json();
+        }
+        if (!data || !data.ok) return;
+        projectFilesData = data;
+        projectSymbols = data.symbols || { citations: [], labels: [], macros: [], figures: [] };
+        renderProjectFileTree();
+        if (showToastOnDone) {
+          showToast(`已刷新项目文件树（${(data.files || []).length} 个文件，${(projectSymbols.citations || []).length} 条文献，${(projectSymbols.labels || []).length} 个标签）`);
+        }
+      } catch (e) {
+        console.error('[chengmen] loadProjectFiles error:', e);
+      }
+    }
+
+    function openTreePrompt(mode, initVal = '', oldRel = '') {
+      if (!texTreePromptRow || !texTreePromptInput) return;
+      texTreePromptState = { mode, oldRel };
+      texTreePromptInput.value = initVal;
+      texTreePromptInput.placeholder = mode === 'rename' ? '输入新路径，例如 sections/intro.tex' : '新建路径，例如 sections/new.tex';
+      texTreePromptRow.style.display = 'flex';
+      texTreePromptInput.focus();
+      texTreePromptInput.select();
+    }
+
+    function closeTreePrompt() {
+      texTreePromptState = null;
+      if (texTreePromptRow) texTreePromptRow.style.display = 'none';
+    }
+
+    async function callProjectFileAction(payload) {
+      if (IS_MCP_APP) {
+        return await MCP_BRIDGE.callTool(
+          'app_manage_file',
+          {
+            ...payload,
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+            zh_path: currentZhPath || undefined,
+          },
+          9,
+        );
+      }
+      const res = await fetch('/api/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+        body: JSON.stringify({ file: currentFile, ...payload }),
+      });
+      const out = await res.json();
+      if (!res.ok || out.error) throw new Error(out.error || `HTTP ${res.status}`);
+      return out;
+    }
+
+    async function submitTreePrompt() {
+      if (!texTreePromptState || !texTreePromptInput) return;
+      const val = texTreePromptInput.value.trim().replace(/\\/g, '/');
+      if (!val) {
+        showToast('请输入有效的相对文件路径');
+        return;
+      }
+      const { mode, oldRel } = texTreePromptState;
+      closeTreePrompt();
+      try {
+        if (mode === 'create') {
+          const out = await callProjectFileAction({ action: 'create_file', rel_path: val });
+          await loadProjectFiles(false);
+          if (!texDirty) {
+            await loadTex(false, false, out.rel || val);
+          }
+          showToast(`✅ 已新建文件：${out.rel || val}`);
+        } else if (mode === 'rename') {
+          if (val === oldRel) return;
+          const out = await callProjectFileAction({ action: 'rename_file', rel_path: oldRel, new_rel_path: val });
+          await loadProjectFiles(false);
+          const curRel = currentTex ? (currentTex.tex_rel || currentTex.tex || '') : '';
+          if (curRel === oldRel && !texDirty) {
+            await loadTex(false, false, out.rel || val);
+          }
+          showToast(`✅ 已重命名：${oldRel} → ${out.rel || val}`);
+        }
+      } catch (e) {
+        showToast('文件操作失败: ' + (e?.message || e));
+      }
+    }
+
+    async function uploadProjectAssetFile(fileObj) {
+      if (!fileObj) return;
+      if (fileObj.size > 6 * 1024 * 1024) {
+        showToast('单张资源文件不能超过 6 MiB');
+        return;
+      }
+      const safeName = (fileObj.name || 'figure.png').replace(/[^a-zA-Z0-9._\-]/g, '_');
+      const relPath = `figures/${safeName}`;
+      try {
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('读取本地文件失败'));
+          reader.readAsDataURL(fileObj);
+        });
+        const out = await callProjectFileAction({
+          action: 'upload_asset',
+          rel_path: relPath,
+          content_b64: b64,
+          overwrite: true,
+        });
+        await loadProjectFiles(false);
+        showToast(`✅ 已上传图表至 ${out.rel || relPath}`);
+        openAssetPreview(out.rel || relPath);
+      } catch (e) {
+        showToast('上传图表失败: ' + (e?.message || e));
+      }
+    }
+
+    function closeAssetPreview() {
+      if (texAssetPreview) texAssetPreview.classList.remove('open');
+      currentAssetSnippet = '';
+    }
+
+    async function openAssetPreview(relPath) {
+      if (!texAssetPreview || !relPath) return;
+      try {
+        let data;
+        if (IS_MCP_APP) {
+          data = await MCP_BRIDGE.callTool(
+            'app_manage_file',
+            {
+              action: 'preview_asset',
+              rel_path: relPath,
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            8,
+          );
+        } else {
+          const qs = `rel=${encodeURIComponent(relPath)}${currentFile ? '&file=' + encodeURIComponent(currentFile) : ''}`;
+          const res = await fetch(`/api/asset?${qs}`, { cache: 'no-store' });
+          data = await res.json();
+          if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        currentAssetSnippet = data.include_snippet || `\\includegraphics[width=\\linewidth]{${relPath}}`;
+        if (texAssetTitle) texAssetTitle.textContent = `🖼 ${data.rel || relPath}`;
+        if (texAssetImg) {
+          if (data.data_uri) {
+            texAssetImg.src = data.data_uri;
+            texAssetImg.style.display = 'block';
+          } else {
+            texAssetImg.style.display = 'none';
+          }
+        }
+        if (texAssetMeta) {
+          const kb = data.size ? `${(data.size / 1024).toFixed(1)} KiB` : '';
+          const dim = (data.width && data.height) ? `${data.width}×${data.height}px` : '';
+          texAssetMeta.textContent = [data.mime || '', kb, dim].filter(Boolean).join(' · ');
+        }
+        if (texAssetCode) texAssetCode.textContent = currentAssetSnippet;
+        texAssetPreview.classList.add('open');
+      } catch (e) {
+        showToast('预览资源失败: ' + (e?.message || e));
+      }
+    }
+
+    function renderProjectFileTree() {
+      if (!texTreeList) return;
+      const files = (projectFilesData && Array.isArray(projectFilesData.files)) ? projectFilesData.files : [];
+      texTreeList.textContent = '';
+      if (!files.length) {
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.style.padding = '8px 6px';
+        empty.style.fontSize = '11px';
+        empty.textContent = '暂无项目文件';
+        texTreeList.appendChild(empty);
+        return;
+      }
+      const activeRel = currentTex ? (currentTex.tex_rel || currentTex.tex || '') : '';
+      const groups = [
+        ['tex', '📄 TeX 源码'],
+        ['bib', '📚 参考文献'],
+        ['style', '🎨 样式与宏'],
+        ['asset', '🖼 图表资源'],
+        ['other', '📝 其他'],
+      ];
+      const frag = document.createDocumentFragment();
+      groups.forEach(([gk, gtitle]) => {
+        const list = files.filter(f => f.kind === gk);
+        if (!list.length) return;
+        const gh = document.createElement('div');
+        gh.className = 'tex-tree-group';
+        gh.textContent = `${gtitle} (${list.length})`;
+        frag.appendChild(gh);
+        list.forEach(f => {
+          const row = document.createElement('div');
+          row.className = 'tex-tree-item' + (f.rel === activeRel ? ' active' : '');
+          row.title = f.rel;
+
+          const main = document.createElement('div');
+          main.className = 'tex-tree-item-main';
+          const ico = document.createElement('span');
+          ico.textContent = f.is_root ? '★' : (gk === 'tex' ? '📄' : (gk === 'bib' ? '📚' : (gk === 'asset' ? '🖼' : '⚙')));
+          const nm = document.createElement('span');
+          nm.className = 'tex-tree-name';
+          nm.textContent = f.rel;
+          main.appendChild(ico);
+          main.appendChild(nm);
+          row.appendChild(main);
+
+          const meta = document.createElement('div');
+          meta.className = 'tex-tree-meta';
+          if (f.locked_count > 0) {
+            const lk = document.createElement('span');
+            lk.textContent = `🔒${f.locked_count}`;
+            lk.style.color = '#38bdf8';
+            meta.appendChild(lk);
+          }
+          if (!f.is_root && f.locked_count === 0) {
+            const renBtn = document.createElement('button');
+            renBtn.className = 'tex-tree-rename';
+            renBtn.textContent = '✎';
+            renBtn.title = `重命名 ${f.rel}`;
+            renBtn.onclick = (e) => {
+              e.stopPropagation();
+              openTreePrompt('rename', f.rel, f.rel);
+            };
+            meta.appendChild(renBtn);
+          }
+          row.appendChild(meta);
+
+          row.onclick = async () => {
+            if (f.editable) {
+              closeAssetPreview();
+              if (f.rel === activeRel) return;
+              if (texDirty) {
+                showToast(`当前 ${activeRel} 有未保存修改，请先按 Ctrl+S 保存或点「重读」后再切换`);
+                return;
+              }
+              await loadTex(false, false, f.rel);
+              showToast(`已打开 ${f.rel}`);
+            } else {
+              openAssetPreview(f.rel);
+            }
+          };
+          frag.appendChild(row);
+        });
+      });
+      texTreeList.appendChild(frag);
+    }
+
+    // ---- Phase 1: Bidirectional SyncTeX Jump ----
+    function flashSynctexPdfRect(pageNum, rect) {
+      if (!Array.isArray(rect) || rect.length < 4) return;
+      const pageCard = viewer.querySelector(`.page-card[data-page="${pageNum}"]`);
+      if (!pageCard) {
+        jumpToPage(pageNum);
+        return;
+      }
+      currentPage = pageNum;
+      pageInput.value = pageNum;
+      ensureMcpPageLoaded(pageNum, 8);
+      const cardRect = pageCard.getBoundingClientRect();
+      const vRect = viewer.getBoundingClientRect();
+      const cardTopInViewer = cardRect.top - vRect.top + viewer.scrollTop;
+      const cardLeftInViewer = cardRect.left - vRect.left + viewer.scrollLeft;
+      const targetY = cardTopInViewer + rect[1] * pageCard.clientHeight - Math.max(48, viewer.clientHeight * 0.28);
+      const midX = cardLeftInViewer + ((rect[0] + rect[2]) / 2) * pageCard.clientWidth;
+      const targetX = viewer.scrollWidth > viewer.clientWidth + 4 ? Math.max(0, midX - viewer.clientWidth / 2) : 0;
+      viewer.scrollTo({ left: targetX, top: Math.max(0, targetY), behavior: 'smooth' });
+
+      viewer.querySelectorAll('.synctex-flash-box').forEach(el => el.remove());
+      const ov = pageCard.querySelector('.page-overlay');
+      if (ov) {
+        const box = document.createElement('div');
+        box.className = 'synctex-flash-box';
+        box.style.left = `${(rect[0] * 100).toFixed(3)}%`;
+        box.style.top = `${(rect[1] * 100).toFixed(3)}%`;
+        box.style.width = `${Math.max(4, (rect[2] - rect[0]) * 100).toFixed(3)}%`;
+        box.style.height = `${Math.max(1.4, (rect[3] - rect[1]) * 100).toFixed(3)}%`;
+        ov.appendChild(box);
+        if (synctexFlashTimer) clearTimeout(synctexFlashTimer);
+        synctexFlashTimer = setTimeout(() => {
+          box.remove();
+          synctexFlashTimer = null;
+        }, 1900);
+      }
+    }
+
+    async function runSynctexForward(explicitLine = null) {
+      if (!texTextarea || !currentTex || !currentTex.available) return;
+      syncCursorToTexSpan();
+      const pos = texTextarea.selectionStart || 0;
+      const lineNo = explicitLine || (texTextarea.value.slice(0, pos).split('\n').length);
+      const activeRel = currentTex.tex_rel || currentTex.tex || '';
+      try {
+        let res;
+        if (IS_MCP_APP) {
+          res = await MCP_BRIDGE.callTool(
+            'app_synctex',
+            {
+              direction: 'forward',
+              tex_rel: activeRel || undefined,
+              line: lineNo,
+              col: 1,
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            9,
+          );
+        } else {
+          const qs = `dir=forward&line=${encodeURIComponent(lineNo)}&tex_rel=${encodeURIComponent(activeRel)}${currentFile ? '&file=' + encodeURIComponent(currentFile) : ''}`;
+          const httpRes = await fetch(`/api/synctex?${qs}`, { cache: 'no-store' });
+          res = await httpRes.json();
+        }
+        if (res && res.ok && res.page && Array.isArray(res.rect)) {
+          flashSynctexPdfRect(res.page, res.rect);
+          showToast(`SyncTeX → 第 ${res.page} 页 (${activeRel}:L${lineNo})`);
+          return;
+        }
+      } catch (_) {}
+      // Seamless fallback to companion paragraph jump when .synctex.gz is unavailable
+      const cid = activeTexItemId || selectedZhId;
+      if (cid && itemById[cid]) {
+        selectedZhId = cid;
+        jumpToPdfItem(cid, itemById[cid].page || currentPage);
+        flashPdfBlock(cid);
+        showToast(`已按段落定位至 ${cid}（提示：点击「保存并编译」一次即可启用 SyncTeX 精准行级跳转）`);
+      } else {
+        showToast('未生成 .synctex.gz 或当前行无 PDF 对应框，请先点击「保存并编译」');
+      }
+    }
+
+    async function runSynctexInverse(pageNum, xPt, yPt, nx, ny) {
+      try {
+        let res;
+        if (IS_MCP_APP) {
+          res = await MCP_BRIDGE.callTool(
+            'app_synctex',
+            {
+              direction: 'inverse',
+              page: pageNum,
+              x: xPt,
+              y: yPt,
+              pdf_path: currentPdfPath || undefined,
+              file: currentFile || undefined,
+              zh_path: currentZhPath || undefined,
+            },
+            9,
+          );
+        } else {
+          const qs = `dir=inverse&page=${encodeURIComponent(pageNum)}&x=${encodeURIComponent(xPt.toFixed(2))}&y=${encodeURIComponent(yPt.toFixed(2))}${currentFile ? '&file=' + encodeURIComponent(currentFile) : ''}`;
+          const httpRes = await fetch(`/api/synctex?${qs}`, { cache: 'no-store' });
+          res = await httpRes.json();
+        }
+        if (res && res.ok && res.tex_rel && res.line) {
+          if (rightPaneMode !== 'both') rightPaneMode = 'tex';
+          zhVisible = true;
+          applyLayoutState(true);
+          if (!currentTex || !currentTex.available) {
+            await loadTex(false, false, res.tex_rel);
+          } else {
+            const curRel = currentTex.tex_rel || currentTex.tex || '';
+            if (curRel !== res.tex_rel) {
+              if (texDirty) {
+                showToast(`SyncTeX 命中 ${res.tex_rel}:L${res.line}，但当前 ${curRel} 有未保存修改，请先保存`);
+                return;
+              }
+              await loadTex(false, false, res.tex_rel);
+            }
+          }
+          jumpToTexLine(res.line, res.line, null, true);
+          syncCursorToTexSpan();
+          showToast(`SyncTeX ← ${res.tex_rel}:L${res.line}`);
+          return;
+        }
+      } catch (_) {}
+      // Fallback to companion paragraph anchor on double-click when .synctex.gz is not yet built
+      const hit = hitTestRegion(pageNum, nx, ny);
+      if (hit && itemById[hit.id]) {
+        await setRightPaneMode('tex', hit.id, true);
+        showToast(`已定位段落 ${hit.id}（编译一次后可启用 SyncTeX 精确行反跳）`);
+      } else {
+        showToast('尚未生成 .synctex.gz，请点击右侧「保存并编译」以开启双击 PDF 精确反跳源码');
+      }
+    }
+
+    // ---- Phase 1: Built-In Git / GitHub Sync Panel ----
+    async function callGitApi(action, message = null) {
+      if (IS_MCP_APP) {
+        return await MCP_BRIDGE.callTool(
+          'app_git_sync',
+          {
+            action,
+            message: message || undefined,
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+            zh_path: currentZhPath || undefined,
+          },
+          8,
+        );
+      }
+      if (action === 'status' || action === 'diff') {
+        const qs = `action=${encodeURIComponent(action)}${currentFile ? '&file=' + encodeURIComponent(currentFile) : ''}`;
+        const res = await fetch(`/api/git?${qs}`, { cache: 'no-store' });
+        return await res.json();
+      }
+      const res = await fetch('/api/git', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+        body: JSON.stringify({ file: currentFile, action, message }),
+      });
+      return await res.json();
+    }
+
+    function renderGitPopover(st) {
+      gitStateData = st;
+      if (gitMenuBtn) {
+        if (st && st.is_repo && st.branch) {
+          const chCnt = Array.isArray(st.changes) ? st.changes.length : 0;
+          const badge = chCnt > 0 ? ` •${chCnt}` : '';
+          gitMenuBtn.textContent = `⎇ ${st.branch}${badge}`;
+          gitMenuBtn.classList.toggle('active', chCnt > 0 || (st.ahead || 0) > 0 || (st.behind || 0) > 0);
+        } else {
+          gitMenuBtn.textContent = '⎇ Git';
+          gitMenuBtn.classList.remove('active');
+        }
+      }
+      if (!gitBranchBadge || !gitChangesList || !gitCommitsList) return;
+      if (!st || !st.is_repo) {
+        gitBranchBadge.textContent = '⎇ 未初始化 Git 仓库';
+        if (gitAbPill) gitAbPill.style.display = 'none';
+        if (gitStatusNote) gitStatusNote.textContent = st?.error || '当前论文目录尚未关联 Git 仓库。';
+        gitChangesList.textContent = '';
+        gitCommitsList.textContent = '';
+        if (gitPullBtn) gitPullBtn.disabled = true;
+        if (gitDiffBtn) gitDiffBtn.disabled = true;
+        if (gitPushBtn) gitPushBtn.disabled = true;
+        return;
+      }
+      if (gitPullBtn) gitPullBtn.disabled = gitBusy;
+      if (gitDiffBtn) gitDiffBtn.disabled = gitBusy;
+      if (gitPushBtn) gitPushBtn.disabled = gitBusy;
+      gitBranchBadge.textContent = `⎇ ${st.branch || 'HEAD'}`;
+      if (gitAbPill) {
+        const ab = [];
+        if (st.ahead > 0) ab.push(`↑${st.ahead}`);
+        if (st.behind > 0) ab.push(`↓${st.behind}`);
+        gitAbPill.textContent = ab.join(' ');
+        gitAbPill.style.display = ab.length ? 'inline-block' : 'none';
+      }
+      if (gitStatusNote) {
+        gitStatusNote.textContent = st.remote_url ? `远端：${st.remote_url}` : '本地仓库（未配置远端 origin）';
+      }
+
+      gitChangesList.textContent = '';
+      const changes = Array.isArray(st.changes) ? st.changes : [];
+      if (!changes.length) {
+        const cleanEl = document.createElement('div');
+        cleanEl.className = 'muted';
+        cleanEl.textContent = '✅ 工作区干净，无待提交改动';
+        gitChangesList.appendChild(cleanEl);
+      } else {
+        changes.forEach(ch => {
+          const row = document.createElement('div');
+          row.className = 'git-change-row';
+          const tag = document.createElement('span');
+          tag.className = 'git-st-tag';
+          tag.textContent = ch.status || 'M';
+          const pEl = document.createElement('span');
+          pEl.textContent = ch.path || '';
+          pEl.style.overflow = 'hidden';
+          pEl.style.textOverflow = 'ellipsis';
+          pEl.style.whiteSpace = 'nowrap';
+          row.appendChild(tag);
+          row.appendChild(pEl);
+          gitChangesList.appendChild(row);
+        });
+      }
+
+      gitCommitsList.textContent = '';
+      const commits = Array.isArray(st.commits) ? st.commits : (Array.isArray(st.recent_commits) ? st.recent_commits : []);
+      if (commits.length) {
+        const title = document.createElement('div');
+        title.className = 'muted';
+        title.style.fontSize = '10px';
+        title.textContent = '最近提交';
+        gitCommitsList.appendChild(title);
+        commits.slice(0, 6).forEach(c => {
+          const row = document.createElement('div');
+          row.className = 'git-commit-row';
+          const sha = document.createElement('span');
+          sha.className = 'git-commit-sha';
+          sha.textContent = c.hash || '';
+          const sub = document.createElement('span');
+          sub.className = 'git-commit-sub';
+          sub.textContent = c.subject || '';
+          const dt = c.date || c.when || '';
+          sub.title = `${c.hash} ${c.subject} (${dt})`;
+          const wh = document.createElement('span');
+          wh.textContent = dt;
+          wh.style.flexShrink = '0';
+          row.appendChild(sha);
+          row.appendChild(sub);
+          row.appendChild(wh);
+          gitCommitsList.appendChild(row);
+        });
+      }
+    }
+
+    async function loadGitStatus(silent = false) {
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      try {
+        const res = await callGitApi('status');
+        renderGitPopover(res);
+      } catch (e) {
+        if (!silent) showToast('读取 Git 状态失败: ' + (e?.message || e));
+      }
+    }
+
+    async function runGitDiff() {
+      if (!gitDiffBox || gitBusy) return;
+      if (gitDiffBox.classList.contains('open')) {
+        gitDiffBox.classList.remove('open');
+        return;
+      }
+      gitBusy = true;
+      try {
+        const res = await callGitApi('diff');
+        const txt = (res && res.diff) ? res.diff : '（当前工作区无已跟踪文件改动 Diff）';
+        gitDiffBox.textContent = '';
+        const frag = document.createDocumentFragment();
+        txt.split('\n').forEach((ln, idx, arr) => {
+          const sp = document.createElement('span');
+          if (ln.startsWith('+') && !ln.startsWith('+++')) sp.className = 'git-diff-add';
+          else if (ln.startsWith('-') && !ln.startsWith('---')) sp.className = 'git-diff-del';
+          else if (ln.startsWith('@@') || ln.startsWith('diff --git')) sp.className = 'git-diff-hunk';
+          sp.textContent = ln + (idx < arr.length - 1 ? '\n' : '');
+          frag.appendChild(sp);
+        });
+        gitDiffBox.appendChild(frag);
+        gitDiffBox.classList.add('open');
+      } catch (e) {
+        showToast('获取 Diff 失败: ' + (e?.message || e));
+      } finally {
+        gitBusy = false;
+      }
+    }
+
+    async function runGitPull() {
+      if (gitBusy) return;
+      gitBusy = true;
+      if (gitPullBtn) gitPullBtn.textContent = '⏳ 拉取中...';
+      try {
+        const res = await callGitApi('pull');
+        renderGitPopover(res);
+        if (res && res.ok) {
+          showToast('✅ Git Pull 完成，正在同步本地文件...');
+          await Promise.all([loadMeta(true, false), loadZh(false), loadProjectFiles(false)]);
+          if (isTexPaneVisible() && !texDirty) await loadTex(true, false);
+        } else {
+          showToast('Git Pull 失败: ' + (res?.error || '请检查冲突或网络'));
+        }
+      } catch (e) {
+        showToast('Git Pull 异常: ' + (e?.message || e));
+      } finally {
+        gitBusy = false;
+        if (gitPullBtn) gitPullBtn.textContent = '⬇ Pull 拉取';
+        if (gitStateData) renderGitPopover(gitStateData);
+      }
+    }
+
+    async function runGitPush() {
+      if (gitBusy) return;
+      if (texDirty) {
+        const savedOk = await saveTexContent(false);
+        if (!savedOk) return;
+      }
+      const msg = (gitCommitMsg?.value || '').trim() || 'Update manuscript via Chengmen Paper Viewer';
+      gitBusy = true;
+      if (gitPushBtn) gitPushBtn.textContent = '⏳ 推送中...';
+      try {
+        const res = await callGitApi('push', msg);
+        renderGitPopover(res);
+        if (res && res.ok) {
+          if (gitCommitMsg) gitCommitMsg.value = '';
+          if (gitDiffBox) gitDiffBox.classList.remove('open');
+          showToast(res.committed ? `✅ 已提交并推送至 ${res.branch || '远端'}` : `✅ 已推送至 ${res.branch || '远端'}`);
+        } else {
+          showToast('Git 推送失败: ' + (res?.error || '请检查远端权限或先 Pull'));
+        }
+      } catch (e) {
+        showToast('Git 推送异常: ' + (e?.message || e));
+      } finally {
+        gitBusy = false;
+        if (gitPushBtn) gitPushBtn.textContent = '⬆ 推送';
+        if (gitStateData) renderGitPopover(gitStateData);
+      }
     }
 
     function computePageWidth() {
@@ -5506,7 +9702,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             flashPdfBlock(hit.id);
           }
           jumpToZhItem(hit.id, true);
-          if (rightPaneMode === 'tex') {
+          if (isTexPaneVisible()) {
             jumpToTexItem(hit.id, false);
           }
           requestAnimationFrame(() => {
@@ -5519,6 +9715,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             }
           });
         }
+      });
+
+      card.addEventListener('dblclick', (e) => {
+        if (panMode || spaceHeld) return;
+        const rect = card.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        const pw = Number(card.dataset.pw) || 612;
+        const ph = Number(card.dataset.ph) || 792;
+        e.preventDefault();
+        runSynctexInverse(pageNum, nx * pw, ny * ph, nx, ny);
       });
     }
 
@@ -5900,6 +10108,616 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       document.title = `${meta.file} — 中英对照矢量预览`;
     }
 
+    // ---- In-Card Inline LaTeX Editor (edit heading & prose right inside Chinese card) ----
+    function parseLatexHeadingLine(line) {
+      if (typeof line !== 'string') return null;
+      const m = line.match(/^(\s*\\(?:icmltitle|title|chapter|section|subsection|subsubsection|paragraph)\*?)/);
+      if (!m) return null;
+      const cmdRaw = m[1];
+      const cmdName = cmdRaw.trim();
+      let i = m[0].length;
+      const n = line.length;
+      while (i < n && (line[i] === ' ' || line[i] === '\t')) i++;
+      // Optional balanced [short title]
+      if (i < n && line[i] === '[') {
+        let bDepth = 0;
+        let cDepth = 0;
+        while (i < n) {
+          if (line[i] === '\\') { i += 2; continue; }
+          if (line[i] === '{') cDepth++;
+          else if (line[i] === '}') cDepth = Math.max(0, cDepth - 1);
+          else if (line[i] === '[' && cDepth === 0) bDepth++;
+          else if (line[i] === ']' && cDepth === 0) {
+            bDepth--;
+            if (bDepth === 0) { i++; break; }
+          }
+          i++;
+        }
+        while (i < n && (line[i] === ' ' || line[i] === '\t')) i++;
+      }
+      if (i >= n || line[i] !== '{') return null;
+      const titleStart = i + 1;
+      let depth = 0;
+      let titleEnd = -1;
+      for (let j = i; j < n; j++) {
+        if (line[j] === '\\') { j++; continue; }
+        if (line[j] === '{') depth++;
+        else if (line[j] === '}') {
+          depth--;
+          if (depth === 0) {
+            titleEnd = j;
+            break;
+          }
+        }
+      }
+      if (titleEnd === -1) return null;
+      return {
+        cmdName,
+        prefix: line.slice(0, titleStart),
+        titleText: line.slice(titleStart, titleEnd),
+        suffix: line.slice(titleEnd),
+      };
+    }
+
+    function expandStartToAdjacentHeading(allLines, startLine, item) {
+      if (!Array.isArray(allLines) || startLine < 2) return startLine;
+      if (item && (item.kind === 'table' || item.kind === 'figure')) return startLine;
+      if (parseLatexHeadingLine(allLines[startLine - 1] || '')) return startLine;
+      const limit = Math.max(1, startLine - 5);
+      for (let ln = startLine - 1; ln >= limit; ln--) {
+        const s = (allLines[ln - 1] || '').trim();
+        if (!s || s.startsWith('%') || s.startsWith('\\label')) continue;
+        const hInfo = parseLatexHeadingLine(allLines[ln - 1] || '');
+        if (hInfo) {
+          return ln;
+        }
+        break;
+      }
+      return startLine;
+    }
+
+    function computeProseClipEndLine(allLines, startLine, endLine, item) {
+      if (!Array.isArray(allLines) || endLine <= startLine) return endLine;
+      if (item && (item.kind === 'table' || item.kind === 'figure')) return endLine;
+      let seenContent = false;
+      for (let ln = startLine; ln <= endLine; ln++) {
+        const s = (allLines[ln - 1] || '').trim();
+        if (seenContent && /^\\begin\{(?:table|figure|algorithm)\*?\}/.test(s)) {
+          let clip = ln - 1;
+          while (clip > startLine && !(allLines[clip - 1] || '').trim()) clip--;
+          return clip >= startLine ? clip : endLine;
+        }
+        if (s && !s.startsWith('%')) seenContent = true;
+      }
+      return endLine;
+    }
+
+    function splitInlineSliceFields(allLines, startLine, endLine) {
+      const slice = allLines.slice(startLine - 1, endLine);
+      const leadingBlanks = [];
+      let headingIdx = -1;
+      let headingInfo = null;
+      for (let i = 0; i < slice.length; i++) {
+        if (!slice[i].trim()) {
+          leadingBlanks.push(slice[i]);
+          continue;
+        }
+        const parsed = parseLatexHeadingLine(slice[i]);
+        if (parsed) {
+          headingIdx = i;
+          headingInfo = parsed;
+        }
+        break;
+      }
+      if (headingInfo) {
+        const restLines = slice.slice(headingIdx + 1);
+        const hasBody = restLines.some(l => l.trim().length > 0);
+        return {
+          leadingBlanks,
+          headingInfo,
+          headingVal: headingInfo.titleText,
+          hasBody,
+          bodyVal: restLines.join('\n'),
+        };
+      }
+      return {
+        leadingBlanks: [],
+        headingInfo: null,
+        headingVal: '',
+        hasBody: true,
+        bodyVal: slice.join('\n'),
+      };
+    }
+
+    function reconstructInlineFullContent(state) {
+      const lines = state.fullLines.slice();
+      let sliceLines;
+      if (state.headingInfo) {
+        const cleanTitle = (state.headingVal || '').replace(/[\r\n]+/g, ' ');
+        const rebuiltHeading = state.headingInfo.prefix + cleanTitle + state.headingInfo.suffix;
+        if (state.hasBody || (state.bodyVal && state.bodyVal.length > 0)) {
+          sliceLines = [...state.leadingBlanks, rebuiltHeading, ...(state.bodyVal || '').split('\n')];
+        } else {
+          sliceLines = [...state.leadingBlanks, rebuiltHeading];
+        }
+      } else {
+        sliceLines = (state.bodyVal || '').split('\n');
+      }
+      lines.splice(state.startLine - 1, state.endLine - state.startLine + 1, ...sliceLines);
+      return { fullContent: lines.join('\n'), newLines: lines, newEndLine: state.startLine + sliceLines.length - 1 };
+    }
+
+    async function fetchTexDataOnly(targetRel = null) {
+      if (IS_MCP_APP) {
+        if (!MCP_BRIDGE) return null;
+        let data = await MCP_BRIDGE.callTool(
+          'app_get_tex',
+          {
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+            zh_path: currentZhPath || undefined,
+            tex_rel: targetRel || undefined,
+          },
+          9,
+        );
+        if (data && data.encoding === 'json+gzip' && typeof data.tex_gz_b64 === 'string' && data.tex_gz_b64) {
+          data = JSON.parse(await decodeGzipBase64ToText(data.tex_gz_b64));
+        }
+        return data;
+      }
+      const qsParts = [];
+      if (currentFile) qsParts.push('file=' + encodeURIComponent(currentFile));
+      if (targetRel) qsParts.push('tex_rel=' + encodeURIComponent(targetRel));
+      const url = `/api/tex${qsParts.length ? '?' + qsParts.join('&') : ''}`;
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) return null;
+      return await res.json();
+    }
+
+    function closeInlineCardEditor(force = false) {
+      if (!inlineCardEdit) return;
+      if (inlineCardEdit.dirty && !force && !inlineCardEdit.discardPending) {
+        inlineCardEdit.discardPending = true;
+        renderZhPane(true);
+        showToast('卡片内有未保存修改，再次点击「✕ 放弃修改」关闭或按 Ctrl+S 保存');
+        return;
+      }
+      inlineCardEdit = null;
+      renderZhPane(true);
+    }
+
+    async function toggleInlineCardEditor(itemId) {
+      if (!itemId) return;
+      if (inlineCardEdit && inlineCardEdit.itemId === itemId) {
+        closeInlineCardEditor(false);
+        return;
+      }
+      if (inlineCardEdit && inlineCardEdit.dirty) {
+        showToast(`卡片 ${inlineCardEdit.itemId} 有未保存修改，请先保存或收起后再切换`);
+        return;
+      }
+      const item = itemById[itemId];
+      if (!item) return;
+
+      // Determine target .tex subfile quickly
+      let hintRel = currentTex && currentTex.item_files && currentTex.item_files[itemId]
+        ? currentTex.item_files[itemId].rel
+        : null;
+      if (!hintRel && typeof item.lines === 'string' && item.lines.includes(':')) {
+        const maybeFile = item.lines.split(':')[0].trim();
+        if (/\.tex$/i.test(maybeFile)) hintRel = maybeFile;
+      }
+
+      if (texDirty && currentTex && hintRel && (currentTex.tex_rel || currentTex.tex) === hintRel) {
+        showToast(`「LaTeX 源码」标签页对 ${hintRel} 有未保存修改，请先保存后再在卡片内就地编辑`);
+        return;
+      }
+
+      try {
+        let data = await fetchTexDataOnly(hintRel);
+        if (!data || !data.available) {
+          showToast(data?.error || '未找到对应的 .tex 源码文件');
+          return;
+        }
+        const mappedRel = data.item_files && data.item_files[itemId] ? data.item_files[itemId].rel : null;
+        if (mappedRel && mappedRel !== (data.tex_rel || data.tex)) {
+          if (texDirty && currentTex && (currentTex.tex_rel || currentTex.tex) === mappedRel) {
+            showToast(`「LaTeX 源码」标签页对 ${mappedRel} 有未保存修改，请先保存`);
+            return;
+          }
+          data = await fetchTexDataOnly(mappedRel);
+          if (!data || !data.available) {
+            showToast(`无法读取子文件 ${mappedRel}`);
+            return;
+          }
+        }
+        if (texDirty && currentTex && (currentTex.tex_rel || currentTex.tex) === (data.tex_rel || data.tex)) {
+          showToast(`「LaTeX 源码」标签页对 ${data.tex_rel || data.tex} 有未保存修改，请先保存`);
+          return;
+        }
+
+        const fullLines = (data.content || '').split('\n');
+        const total = Math.max(1, fullLines.length);
+        let sp = data.spans && Array.isArray(data.spans[itemId]) ? data.spans[itemId] : null;
+        if (!sp && item.lines) sp = parseLineRangeFallback(item.lines);
+        if (!sp) {
+          showToast(`未能在 ${data.tex_rel || data.tex} 中定位 ${itemId}，已为你切至全屏源码`);
+          setRightPaneMode('tex', itemId, true);
+          return;
+        }
+        let startLine = Math.max(1, Math.min(total, Number(sp[0]) || 1));
+        const fullEndLine = Math.max(startLine, Math.min(total, Number(sp[1]) || startLine));
+        startLine = expandStartToAdjacentHeading(fullLines, startLine, item);
+        const clipEndLine = computeProseClipEndLine(fullLines, startLine, fullEndLine, item);
+        const fields = splitInlineSliceFields(fullLines, startLine, clipEndLine);
+
+        inlineCardEdit = {
+          itemId,
+          texRel: data.tex_rel || data.tex || '',
+          origMtime: data.mtime || null,
+          fullLines,
+          startLine,
+          endLine: clipEndLine,
+          fullEndLine,
+          expandedFull: clipEndLine === fullEndLine,
+          leadingBlanks: fields.leadingBlanks,
+          headingInfo: fields.headingInfo,
+          headingVal: fields.headingVal,
+          hasBody: fields.hasBody,
+          bodyVal: fields.bodyVal,
+          dirty: false,
+          saving: false,
+          compiling: false,
+          conflictPending: false,
+          discardPending: false,
+          errorMsg: '',
+        };
+        selectedZhId = itemId;
+        renderZhPane(true);
+        requestAnimationFrame(() => {
+          const ed = zhList.querySelector('.inline-tex-editor');
+          if (ed) {
+            scrollChildIntoContainer(zhList, ed, 'center', 'smooth');
+            const firstInput = ed.querySelector('.inline-tex-title-input') || ed.querySelector('.inline-tex-area');
+            if (firstInput) firstInput.focus({ preventScroll: true });
+          }
+        });
+      } catch (e) {
+        console.error(e);
+        showToast('读取卡片对应源码失败: ' + (e?.message || e));
+      }
+    }
+
+    function toggleInlineExpandFull() {
+      const st = inlineCardEdit;
+      if (!st || st.fullEndLine <= st.endLine && st.expandedFull) return;
+      if (st.dirty) {
+        showToast('请先保存当前改动后再切换展开范围');
+        return;
+      }
+      const nextEnd = st.expandedFull
+        ? computeProseClipEndLine(st.fullLines, st.startLine, st.fullEndLine, itemById[st.itemId])
+        : st.fullEndLine;
+      const fields = splitInlineSliceFields(st.fullLines, st.startLine, nextEnd);
+      st.endLine = nextEnd;
+      st.expandedFull = (nextEnd === st.fullEndLine);
+      st.leadingBlanks = fields.leadingBlanks;
+      st.headingInfo = fields.headingInfo;
+      st.headingVal = fields.headingVal;
+      st.hasBody = fields.hasBody;
+      st.bodyVal = fields.bodyVal;
+      renderZhPane(true);
+    }
+
+    async function saveInlineCardEditor(compileAfter = false, forceOverride = false) {
+      const st = inlineCardEdit;
+      if (!st || st.saving || st.compiling) return;
+      const force = Boolean(forceOverride || st.conflictPending);
+      const { fullContent, newLines, newEndLine } = reconstructInlineFullContent(st);
+      const lineDelta = newEndLine - st.endLine;
+      const chosenEngine = (texEngineSelect && texEngineSelect.value) ? texEngineSelect.value : (texEngine || 'auto');
+
+      st.saving = !compileAfter;
+      st.compiling = compileAfter;
+      st.errorMsg = '';
+      st.discardPending = false;
+      renderZhPane(true);
+      if (compileAfter) {
+        liveDot.classList.add('updating');
+        showToast(`正在保存 ${st.texRel} 并编译刷新左侧 PDF...`);
+      }
+
+      try {
+        let res;
+        if (compileAfter) {
+          if (IS_MCP_APP) {
+            res = await MCP_BRIDGE.callTool(
+              'app_compile_tex',
+              {
+                content: fullContent,
+                tex_rel: st.texRel || undefined,
+                expected_mtime: st.origMtime || undefined,
+                force,
+                engine: chosenEngine,
+                run_bibtex: 'auto',
+                pdf_path: currentPdfPath || undefined,
+                file: currentFile || undefined,
+                zh_path: currentZhPath || undefined,
+              },
+              10,
+            );
+          } else {
+            const httpRes = await fetch('/api/compile', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+              body: JSON.stringify({
+                file: currentFile,
+                tex_rel: st.texRel || null,
+                content: fullContent,
+                expected_mtime: st.origMtime || null,
+                force,
+                engine: chosenEngine,
+                run_bibtex: 'auto',
+              }),
+            });
+            res = await httpRes.json();
+          }
+        } else {
+          if (IS_MCP_APP) {
+            res = await MCP_BRIDGE.callTool(
+              'app_save_tex',
+              {
+                content: fullContent,
+                tex_rel: st.texRel || undefined,
+                expected_mtime: st.origMtime || undefined,
+                force,
+                pdf_path: currentPdfPath || undefined,
+                file: currentFile || undefined,
+                zh_path: currentZhPath || undefined,
+              },
+              10,
+            );
+          } else {
+            const httpRes = await fetch('/api/tex', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+              body: JSON.stringify({
+                file: currentFile,
+                tex_rel: st.texRel || null,
+                content: fullContent,
+                expected_mtime: st.origMtime || null,
+                force,
+              }),
+            });
+            res = await httpRes.json();
+          }
+        }
+
+        if (res && res.conflict) {
+          st.conflictPending = true;
+          st.errorMsg = res.error || '磁盘文件已变动，再次点击「⚠ 确认覆盖」将强制写入';
+          showToast(st.errorMsg);
+          return;
+        }
+
+        const savedOk = compileAfter ? Boolean(res && res.saved) : Boolean(res && res.ok);
+        if (savedOk) {
+          st.origMtime = (compileAfter ? res.tex_mtime : res.mtime) || st.origMtime;
+          st.fullLines = newLines;
+          st.endLine = newEndLine;
+          st.fullEndLine = Math.max(newEndLine, st.fullEndLine + lineDelta);
+          st.dirty = false;
+          st.conflictPending = false;
+          // Keep full LaTeX tab synchronized if it holds the same file cleanly
+          if (currentTex && (currentTex.tex_rel || currentTex.tex) === st.texRel && !texDirty) {
+            currentTex.content = fullContent;
+            currentTex.mtime = st.origMtime;
+            if (res.spans) currentTex.spans = res.spans;
+            if (res.item_files) currentTex.item_files = res.item_files;
+            if (res.tex_files) currentTex.tex_files = res.tex_files;
+            if (texTextarea) texTextarea.value = fullContent;
+          }
+          if (currentMeta && st.origMtime) currentMeta.tex_mtime = st.origMtime;
+          loadGitStatus(true);
+        }
+
+        if (compileAfter) {
+          if (!res || !res.ok) {
+            const firstErr = (res && Array.isArray(res.errors) && res.errors[0]) ? res.errors[0] : null;
+            st.errorMsg = firstErr
+              ? `${firstErr.file ? firstErr.file + ':' : ''}${firstErr.line ? 'L' + firstErr.line + ' ' : ''}${firstErr.message}`
+              : (res?.error || '编译失败');
+            renderTexDiagnostics(res?.errors || [], res?.warnings || [], res?.diagnostics || null, res?.log_tail || '', true);
+            showToast(`编译存在错误：${st.errorMsg}`);
+            return;
+          }
+          renderTexDiagnostics([], res.warnings || [], res.diagnostics || [], res.log_tail || '', false);
+          await Promise.all([loadMeta(true, false), loadZh(false)]);
+          showToast(`✅ 已保存并编译 (${res.elapsed_sec}s)，左侧 PDF 已实时刷新`);
+        } else if (savedOk) {
+          showToast(`✅ 已保存 ${st.texRel}（按 Ctrl+Enter 可立即编译刷新 PDF）`);
+        } else {
+          st.errorMsg = res?.error || '保存失败';
+          showToast('保存失败: ' + st.errorMsg);
+        }
+      } catch (e) {
+        console.error(e);
+        st.errorMsg = String(e?.message || e);
+        showToast('请求失败: ' + st.errorMsg);
+      } finally {
+        if (inlineCardEdit === st) {
+          st.saving = false;
+          st.compiling = false;
+          renderZhPane(true);
+        }
+        if (compileAfter) setTimeout(() => liveDot.classList.remove('updating'), 350);
+      }
+    }
+
+    function buildInlineCardEditorDom(st) {
+      const box = document.createElement('div');
+      box.className = 'inline-tex-editor';
+      box.onclick = (e) => e.stopPropagation();
+      box.onmousedown = (e) => e.stopPropagation();
+
+      const head = document.createElement('div');
+      head.className = 'inline-tex-head';
+      const loc = document.createElement('span');
+      loc.className = 'inline-tex-loc';
+      const lkTag = lockedSet.has(st.itemId) ? ' · 🔒 已锁(人工改自动更新锁)' : '';
+      loc.textContent = `${st.texRel} · L${st.startLine}–${st.endLine}${lkTag}`;
+      head.appendChild(loc);
+
+      const hBtns = document.createElement('div');
+      hBtns.className = 'inline-tex-head-btns';
+      if (st.fullEndLine > st.endLine || (st.expandedFull && computeProseClipEndLine(st.fullLines, st.startLine, st.fullEndLine, itemById[st.itemId]) < st.fullEndLine)) {
+        const expBtn = document.createElement('button');
+        expBtn.type = 'button';
+        expBtn.textContent = st.expandedFull ? '仅看正文' : `展开全段 (L${st.startLine}–${st.fullEndLine})`;
+        expBtn.title = '切换是否包含紧随其后的表格/图表 LaTeX 代码';
+        expBtn.onclick = (e) => { e.stopPropagation(); toggleInlineExpandFull(); };
+        hBtns.appendChild(expBtn);
+      }
+      const fullBtn = document.createElement('button');
+      fullBtn.type = 'button';
+      fullBtn.textContent = '↗ 全屏源码';
+      fullBtn.title = '切换到右侧「LaTeX 源码」完整 IDE 标签页';
+      fullBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (st.dirty) {
+          showToast('当前卡片内有未保存修改，请先点保存后再切去全屏源码');
+          return;
+        }
+        const targetId = st.itemId;
+        inlineCardEdit = null;
+        setRightPaneMode('tex', targetId, true);
+      };
+      hBtns.appendChild(fullBtn);
+      head.appendChild(hBtns);
+      box.appendChild(head);
+
+      const handleShortcutKey = (e) => {
+        if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+          e.preventDefault();
+          saveInlineCardEditor(false);
+        } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          saveInlineCardEditor(true);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeInlineCardEditor(false);
+        }
+      };
+
+      if (st.headingInfo) {
+        const hField = document.createElement('div');
+        hField.className = 'inline-tex-field';
+        const hLbl = document.createElement('div');
+        hLbl.className = 'inline-tex-label';
+        hLbl.textContent = `标题 (${st.headingInfo.cmdName}) — 直接改文字，无需手写花括号`;
+        const hInput = document.createElement('input');
+        hInput.type = 'text';
+        hInput.className = 'inline-tex-title-input';
+        hInput.value = st.headingVal;
+        hInput.spellcheck = false;
+        hInput.oninput = () => {
+          st.headingVal = hInput.value;
+          st.dirty = true;
+          st.discardPending = false;
+          st.conflictPending = false;
+          const saveB = box.querySelector('.inline-save-btn');
+          if (saveB) { saveB.textContent = '💾 保存*'; saveB.classList.add('is-dirty'); }
+        };
+        hInput.onkeydown = handleShortcutKey;
+        hField.appendChild(hLbl);
+        hField.appendChild(hInput);
+        box.appendChild(hField);
+      }
+
+      if (st.hasBody || !st.headingInfo) {
+        const bField = document.createElement('div');
+        bField.className = 'inline-tex-field';
+        const bLbl = document.createElement('div');
+        bLbl.className = 'inline-tex-label';
+        bLbl.textContent = st.headingInfo ? '正文 LaTeX' : '对应 LaTeX 源码';
+        const area = document.createElement('textarea');
+        area.className = 'inline-tex-area';
+        area.value = st.bodyVal;
+        area.spellcheck = false;
+        const lineCnt = (st.bodyVal || '').split('\n').length;
+        area.rows = Math.max(4, Math.min(11, lineCnt + 1));
+        area.oninput = () => {
+          st.bodyVal = area.value;
+          st.dirty = true;
+          st.discardPending = false;
+          st.conflictPending = false;
+          const saveB = box.querySelector('.inline-save-btn');
+          if (saveB) { saveB.textContent = '💾 保存*'; saveB.classList.add('is-dirty'); }
+        };
+        area.onkeydown = handleShortcutKey;
+        bField.appendChild(bLbl);
+        bField.appendChild(area);
+        box.appendChild(bField);
+      }
+
+      if (st.errorMsg) {
+        const errBox = document.createElement('div');
+        errBox.className = 'inline-tex-err';
+        const errTxt = document.createElement('span');
+        errTxt.textContent = `❌ ${st.errorMsg}`;
+        errBox.appendChild(errTxt);
+        const goBtn = document.createElement('button');
+        goBtn.type = 'button';
+        goBtn.style.height = '20px';
+        goBtn.style.fontSize = '10px';
+        goBtn.textContent = '去排错';
+        goBtn.onclick = (e) => {
+          e.stopPropagation();
+          const targetId = st.itemId;
+          inlineCardEdit = null;
+          setRightPaneMode('tex', targetId, true);
+        };
+        errBox.appendChild(goBtn);
+        box.appendChild(errBox);
+      }
+
+      const actRow = document.createElement('div');
+      actRow.className = 'inline-tex-actions';
+      const leftAct = document.createElement('div');
+      leftAct.className = 'inline-tex-actions-left';
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'tex-save-btn inline-save-btn' + (st.dirty ? ' is-dirty' : '');
+      saveBtn.disabled = st.saving || st.compiling;
+      saveBtn.textContent = st.saving ? '保存中...' : (st.conflictPending ? '⚠ 确认覆盖' : (st.dirty ? '💾 保存*' : '💾 保存'));
+      saveBtn.title = '仅写入 .tex 文件，不重新编译 (Ctrl+S)';
+      saveBtn.onclick = (e) => { e.stopPropagation(); saveInlineCardEditor(false); };
+      leftAct.appendChild(saveBtn);
+
+      const compBtn = document.createElement('button');
+      compBtn.type = 'button';
+      compBtn.className = 'tex-compile-btn';
+      compBtn.disabled = st.saving || st.compiling;
+      compBtn.textContent = st.compiling ? '⏳ 编译中...' : '⚡ 保存并编译';
+      compBtn.title = '保存并立即编译刷新左侧 PDF，保持当前中文对照不动 (Ctrl+Enter)';
+      compBtn.onclick = (e) => { e.stopPropagation(); saveInlineCardEditor(true); };
+      leftAct.appendChild(compBtn);
+
+      const rightAct = document.createElement('div');
+      rightAct.className = 'inline-tex-actions-right';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = st.discardPending ? '✕ 放弃修改' : '✕ 收起';
+      closeBtn.onclick = (e) => { e.stopPropagation(); closeInlineCardEditor(Boolean(st.discardPending)); };
+      rightAct.appendChild(closeBtn);
+
+      actRow.appendChild(leftAct);
+      actRow.appendChild(rightAct);
+      box.appendChild(actRow);
+      return box;
+    }
+
     function renderZhPane(preserveScroll = true) {
       const prevScroll = zhList.scrollTop;
       filterAllBtn.classList.toggle('active', zhFilterMode === 'all');
@@ -5945,6 +10763,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return true;
       });
 
+      lastFilteredIds = filtered.map(it => it.id);
       zhCountPill.textContent = `${filtered.length}/${allItems.length} 段`;
       if (!filtered.length) {
         zhList.textContent = '';
@@ -5952,12 +10771,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         emptyDiv.className = 'zh-empty';
         emptyDiv.textContent = '当前筛选条件下无匹配段落。';
         zhList.appendChild(emptyDiv);
+        updateBatchReviewUi();
         return;
       }
 
       const frag = document.createDocumentFragment();
       filtered.forEach(item => {
         const isLocked = lockedSet.has(item.id);
+        const isPicked = pickedIds.has(item.id);
         const card = document.createElement('article');
         card.className = 'zh-card';
         card.dataset.id = item.id;
@@ -5966,9 +10787,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (item.id === selectedZhId) card.classList.add('is-selected');
         if (item.is_todo) card.classList.add('is-todo');
         if (isLocked) card.classList.add('is-locked');
+        if (isPicked) card.classList.add('is-picked');
 
         const metaRow = document.createElement('div');
         metaRow.className = 'zh-card-meta';
+
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.className = 'card-pick-btn' + (isPicked ? ' is-picked' : '');
+        pickBtn.textContent = isPicked ? '✓' : '';
+        pickBtn.title = '勾选加入多段联合审校（支持 Shift 连续多选，快捷键 X）';
+        pickBtn.setAttribute('aria-label', `勾选 ${item.id}`);
+        pickBtn.setAttribute('aria-pressed', isPicked ? 'true' : 'false');
+        pickBtn.onclick = (e) => {
+          e.stopPropagation();
+          togglePickItem(item.id, e.shiftKey);
+        };
+        metaRow.appendChild(pickBtn);
 
         const idBadge = document.createElement('span');
         idBadge.className = 'badge badge-id';
@@ -6009,13 +10844,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         };
         metaRow.appendChild(copyBtn);
 
+        const isInlineEditing = Boolean(inlineCardEdit && inlineCardEdit.itemId === item.id);
         const editTexBtn = document.createElement('button');
-        editTexBtn.className = 'edit-tex-card-btn';
-        editTexBtn.textContent = '📝 改英文';
-        editTexBtn.title = `在右侧切换至 LaTeX 源码并直接定位到 ${item.id} 对应行改写英文`;
+        editTexBtn.className = 'edit-tex-card-btn' + (isInlineEditing ? ' active' : '');
+        editTexBtn.textContent = isInlineEditing ? '📝 收起编辑' : '📝 改英文';
+        editTexBtn.title = `在当前中文卡片内直接展开标题/正文 LaTeX 编辑框，边看中文和 PDF 边改并一键编译（Shift+点击跳全屏源码）`;
         editTexBtn.onclick = (e) => {
           e.stopPropagation();
-          setRightPaneMode('tex', item.id, true);
+          if (e.shiftKey) {
+            setRightPaneMode('tex', item.id, true);
+          } else {
+            toggleInlineCardEditor(item.id);
+          }
         };
         metaRow.appendChild(editTexBtn);
 
@@ -6036,7 +10876,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           const ctxBtn = document.createElement('button');
           ctxBtn.className = 'mcp-action-btn mcp-ctx-btn' + (mcpCapabilities.updateModelContext ? '' : ' mcp-cap-hidden');
           ctxBtn.textContent = '📎 对话';
-          ctxBtn.title = '将该段落上下文附加到下一条 Agent 对话';
+          ctxBtn.title = '打开自定义提问浮层并直发左侧对话（已勾选多段时自动联合带入，快捷键 Alt+C）';
           ctxBtn.onclick = (e) => {
             e.stopPropagation();
             attachContextToAgent(item);
@@ -6046,10 +10886,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           const msgBtn = document.createElement('button');
           msgBtn.className = 'mcp-action-btn mcp-msg-btn' + (mcpCapabilities.message ? '' : ' mcp-cap-hidden');
           msgBtn.textContent = '✨ 审校';
-          msgBtn.title = '发送该段落给 Agent 进行学术审校或润色';
+          msgBtn.title = '打开审校提问浮层（支持选模板/自定义问题；Shift+点击跳过浮层直接秒发，快捷键 Alt+R）';
           msgBtn.onclick = (e) => {
             e.stopPropagation();
-            sendReviewToAgent(item);
+            sendReviewToAgent(item, '', { instant: e.shiftKey });
           };
           metaRow.appendChild(msgBtn);
         }
@@ -6125,6 +10965,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.appendChild(heading);
         if (item.en_preview || (sm && sm.en_sents && sm.en_sents.length)) card.appendChild(enPrev);
         card.appendChild(body);
+        if (isInlineEditing) {
+          card.appendChild(buildInlineCardEditorDom(inlineCardEdit));
+        }
 
         card.onclick = () => {
           const sel = window.getSelection();
@@ -6136,6 +10979,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           suppressAutoFollowBriefly(700);
           jumpToPdfItem(item.id, item.page);
           flashPdfBlock(item.id);
+          if (isTexPaneVisible()) {
+            jumpToTexItem(item.id, false);
+          }
           highlightZhCards(false);
           updateZhSentenceClasses();
         };
@@ -6146,6 +10992,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       zhList.innerHTML = '';
       zhList.appendChild(frag);
       updateZhSentenceClasses();
+      updateBatchReviewUi();
       if (preserveScroll) zhList.scrollTop = prevScroll;
     }
 
@@ -6199,6 +11046,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     zhList.addEventListener('mousedown', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.inline-tex-editor')) return;
       if (e.button === 0) isMouseDownInZh = true;
     });
     window.addEventListener('mouseup', () => {
@@ -6230,15 +11078,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (isPg && !firstForPage) firstForPage = card;
       });
       if (scrollToActive && autoFollow && !suppressNextAutoFollow && firstForPage) {
-        if (rightPaneMode === 'tex') {
-          if (document.activeElement !== texTextarea && currentTex && currentTex.available) {
-            jumpToTexItem(firstForPage.dataset.id, false);
-          }
-        } else {
+        if (isZhPaneVisible()) {
           const listRect = zhList.getBoundingClientRect();
           const cardRect = firstForPage.getBoundingClientRect();
           if (cardRect.top < listRect.top || cardRect.top > listRect.bottom - 80) {
             scrollChildIntoContainer(zhList, firstForPage, 'start', 'smooth');
+          }
+        }
+        if (isTexPaneVisible()) {
+          if (document.activeElement !== texTextarea && currentTex && currentTex.available) {
+            jumpToTexItem(firstForPage.dataset.id, false);
           }
         }
       }
@@ -6268,6 +11117,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         updatedAt.textContent = meta.mtime_str;
         buildPages(meta, preserveScroll, epoch);
         if (isAuto) showToast(`已自动刷新 ${meta.file} (${meta.mtime_str})`);
+        if (!isAuto) {
+          loadGitStatus(true);
+          if (isTexPaneVisible()) loadProjectFiles(false);
+        }
         setTimeout(() => liveDot.classList.remove('updating'), 400);
       } else {
         if (currentMeta && meta.tex_mtime) currentMeta.tex_mtime = meta.tex_mtime;
@@ -6300,7 +11153,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const textUpdated = currentZh && currentZh.mtime !== zh.mtime;
         currentZh = zh;
         indexZhData(zh);
-        renderZhPane(true);
+        const typingInCard = Boolean(
+          inlineCardEdit
+          && document.activeElement
+          && document.activeElement.closest
+          && document.activeElement.closest('.inline-tex-editor')
+        );
+        if (!(isAuto && typingInCard)) {
+          renderZhPane(true);
+        }
         rebuildTexJumpDropdown();
         scheduleRenderTexGutter(60);
         renderPdfOverlays();
@@ -6502,16 +11363,41 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     let isDragging = false;
+    let dragSplitterKind = null;
     splitter.addEventListener('mousedown', (e) => {
       e.preventDefault();
       isDragging = true;
+      dragSplitterKind = 'main';
       splitter.classList.add('dragging');
       document.body.style.userSelect = 'none';
     });
+    if (splitterTex) {
+      splitterTex.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        isDragging = true;
+        dragSplitterKind = 'tex';
+        splitterTex.classList.add('dragging');
+        document.body.style.userSelect = 'none';
+      });
+    }
     window.addEventListener('mousemove', (e) => {
       if (!isDragging) return;
       const rect = splitContainer.getBoundingClientRect();
-      if (splitDir === 'row') {
+      if (rightPaneMode === 'both' && zhVisible) {
+        const w = Math.max(1, rect.width);
+        if (dragSplitterKind === 'tex') {
+          const texPct = Math.max(18, Math.min(100 - triWidths[2] - 18, ((e.clientX - rect.left) / w) * 100));
+          const zhPct = Math.max(18, 100 - triWidths[2] - texPct);
+          triWidths = [texPct, zhPct, triWidths[2]];
+        } else {
+          const pdfPct = Math.max(18, Math.min(100 - triWidths[0] - 18, ((rect.right - e.clientX) / w) * 100));
+          const zhPct = Math.max(18, 100 - triWidths[0] - pdfPct);
+          triWidths = [triWidths[0], zhPct, pdfPct];
+        }
+        if (texPaneHost) texPaneHost.style.flex = `0 0 ${triWidths[0].toFixed(1)}%`;
+        zhPane.style.flex = `0 0 ${triWidths[1].toFixed(1)}%`;
+        viewer.style.flex = `1 1 ${triWidths[2].toFixed(1)}%`;
+      } else if (splitDir === 'row') {
         const rightPx = Math.max(250, Math.min(rect.width - 260, rect.right - e.clientX));
         const pct = (rightPx / rect.width) * 100;
         zhPane.style.flex = `0 0 ${pct.toFixed(1)}%`;
@@ -6523,15 +11409,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         viewer.style.flex = `1 1 ${(100 - pct).toFixed(1)}%`;
       }
       if (zoomMode === 'fit') applyZoom();
-      if (rightPaneMode === 'tex' && zhVisible && texWrap) {
-        scheduleRenderTexGutter(80);
+      if (isTexPaneVisible()) {
+        if (texWrap) scheduleRenderTexGutter(80);
+        scheduleRenderTexHighlight(60);
       }
     });
     window.addEventListener('mouseup', () => {
       if (!isDragging) return;
       isDragging = false;
+      dragSplitterKind = null;
       splitter.classList.remove('dragging');
+      if (splitterTex) splitterTex.classList.remove('dragging');
       document.body.style.userSelect = '';
+      if (rightPaneMode === 'both') {
+        safeStorageSet('paper_tri_widths', JSON.stringify(triWidths.map(v => Number(v.toFixed(1)))));
+      }
     });
 
     fileSelect.addEventListener('change', () => {
@@ -6550,6 +11442,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       currentMeta = null;
       currentZh = null;
       currentTex = null;
+      projectFilesData = null;
+      projectSymbols = { citations: [], labels: [], macros: [], figures: [] };
+      currentTexErrorLines = new Set();
+      lastCompileDiag = { diagnostics: [], logTail: '', tab: 'all', open: false };
+      closeAssetPreview();
+      closeTexAutocomplete();
       texDirty = false;
       texConflictPending = false;
       activeTexItemId = null;
@@ -6566,8 +11464,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       hoverPill.style.display = 'none';
       loadMeta(false, false);
       loadZh(false);
-      if (rightPaneMode === 'tex' && zhVisible) {
+      if (isTexPaneVisible()) {
         loadTex(false, false);
+        loadProjectFiles(false);
       }
     });
     if (openPaperPickerBtn) {
@@ -6631,8 +11530,34 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       selReviewBtn.onclick = (e) => {
         e.stopPropagation();
         if (!lastSelectionPayload) return;
-        sendReviewToAgent(lastSelectionPayload.item, lastSelectionPayload.snippet);
+        sendReviewToAgent(lastSelectionPayload.item, lastSelectionPayload.snippet, { instant: e.shiftKey });
       };
+    }
+    if (batchPickSecBtn) batchPickSecBtn.onclick = () => pickCurrentSection();
+    if (batchPickPageBtn) batchPickPageBtn.onclick = () => pickCurrentPage();
+    if (batchChatBtn) {
+      batchChatBtn.onclick = () => {
+        const picked = getOrderedPickedItems();
+        if (!picked.length) return;
+        attachContextToAgent(null, '', { items: picked });
+      };
+    }
+    if (batchReviewBtn) {
+      batchReviewBtn.onclick = (e) => {
+        const picked = getOrderedPickedItems();
+        if (!picked.length) return;
+        sendReviewToAgent(null, '', { items: picked, instant: e.shiftKey });
+      };
+    }
+    if (batchClearBtn) batchClearBtn.onclick = () => clearPickedItems(false);
+    if (reviewCloseBtn) reviewCloseBtn.onclick = closeReviewComposer;
+    if (reviewCancelBtn) reviewCancelBtn.onclick = closeReviewComposer;
+    if (reviewCopyBtn) reviewCopyBtn.onclick = () => copyReviewComposerPrompt();
+    if (reviewSendBtn) reviewSendBtn.onclick = () => submitReviewComposer();
+    if (reviewModalBackdrop) {
+      reviewModalBackdrop.addEventListener('mousedown', (e) => {
+        if (e.target === reviewModalBackdrop) closeReviewComposer();
+      });
     }
     document.addEventListener('mousedown', (e) => {
       if (selActionBar && selActionBar.classList.contains('open') && !selActionBar.contains(e.target)) {
@@ -6679,6 +11604,40 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const tag = el.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A' || !!el.isContentEditable;
     }
+    function stepZhCard(delta) {
+      if (!lastFilteredIds.length) return;
+      let idx = selectedZhId ? lastFilteredIds.indexOf(selectedZhId) : -1;
+      if (idx === -1) {
+        idx = delta > 0 ? 0 : lastFilteredIds.length - 1;
+      } else {
+        idx = Math.max(0, Math.min(lastFilteredIds.length - 1, idx + delta));
+      }
+      const nextId = lastFilteredIds[idx];
+      const it = itemById[nextId];
+      if (!it) return;
+      jumpToZhItem(nextId, true);
+      jumpToPdfItem(nextId, it.page || currentPage);
+      flashPdfBlock(nextId);
+      if (isTexPaneVisible()) {
+        jumpToTexItem(nextId, false);
+      }
+    }
+    function resolveActiveComposerContext() {
+      if (isTexPaneVisible() && texTextarea && (document.activeElement === texTextarea || rightPaneMode === 'tex')) {
+        syncCursorToTexSpan();
+        const cid = activeTexItemId || selectedZhId;
+        const it = cid ? itemById[cid] : null;
+        const selText = texTextarea.value.slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0).trim();
+        return { item: it || null, snippet: selText };
+      }
+      if (lastSelectionPayload && selActionBar && selActionBar.classList.contains('open')) {
+        return { item: lastSelectionPayload.item || null, snippet: lastSelectionPayload.snippet || '' };
+      }
+      const fallbackId = selectedZhId
+        || (currentZh && Array.isArray(currentZh.items) && (currentZh.items.find(it => itemMatchesPage(it, currentPage))?.id || currentZh.items[0]?.id))
+        || null;
+      return { item: fallbackId ? itemById[fallbackId] : null, snippet: '' };
+    }
     if (panModeBtn) {
       panModeBtn.onclick = () => {
         panMode = !panMode;
@@ -6687,18 +11646,141 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       };
     }
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !isInteractiveTarget(document.activeElement)) {
+      if (isReviewComposerOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeReviewComposer();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          submitReviewComposer();
+          return;
+        }
+        return;
+      }
+
+      const keyLower = (typeof e.key === 'string') ? e.key.toLowerCase() : '';
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          goBackJump();
+          return;
+        }
+        if (keyLower === 'c') {
+          e.preventDefault();
+          const ctx = resolveActiveComposerContext();
+          attachContextToAgent(ctx.item, ctx.snippet);
+          return;
+        }
+        if (keyLower === 'r') {
+          e.preventDefault();
+          const ctx = resolveActiveComposerContext();
+          sendReviewToAgent(ctx.item, ctx.snippet);
+          return;
+        }
+        if (keyLower === 'e') {
+          e.preventDefault();
+          const targetId = activeTexItemId || selectedZhId;
+          if (rightPaneMode === 'both') {
+            if (texTextarea) texTextarea.focus();
+            if (targetId) jumpToTexItem(targetId, true);
+          } else {
+            setRightPaneMode(rightPaneMode === 'tex' ? 'zh' : 'tex', targetId, rightPaneMode !== 'tex');
+          }
+          return;
+        }
+        if (keyLower === '3') {
+          e.preventDefault();
+          const targetId = activeTexItemId || selectedZhId;
+          if (zhVisible && rightPaneMode === 'both') {
+            setRightPaneMode(lastTwoColMode || 'zh', targetId, false);
+          } else {
+            setRightPaneMode('both', targetId, false);
+          }
+          return;
+        }
+        if (keyLower === 'l') {
+          e.preventDefault();
+          const picked = getOrderedPickedItems();
+          if (picked.length > 0) {
+            const ids = picked.map(it => it.id);
+            const allLocked = ids.every(id => lockedSet.has(id));
+            postLockAction(allLocked ? 'unlock' : 'lock', ids);
+          } else {
+            const cid = activeTexItemId || selectedZhId;
+            if (cid && itemById[cid]) {
+              postLockAction('toggle', [cid]);
+            } else {
+              showToast('请先选中一个段落再按 Alt+L 锁定/解锁');
+            }
+          }
+          return;
+        }
+      }
+
+      if (isInteractiveTarget(document.activeElement)) {
+        return;
+      }
+
+      if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         if (!spaceHeld) {
           spaceHeld = true;
           updatePanCursorMode();
         }
+        return;
       }
-      if (e.altKey && e.key === 'ArrowLeft') {
-        e.preventDefault();
-        goBackJump();
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (keyLower === 'j') {
+          e.preventDefault();
+          stepZhCard(1);
+          return;
+        }
+        if (keyLower === 'k') {
+          e.preventDefault();
+          stepZhCard(-1);
+          return;
+        }
+        if (keyLower === 'x') {
+          e.preventDefault();
+          const cid = selectedZhId || (lastFilteredIds.length ? lastFilteredIds[0] : null);
+          if (cid && itemById[cid]) {
+            togglePickItem(cid, e.shiftKey);
+          }
+          return;
+        }
+        if (e.key === '[') {
+          e.preventDefault();
+          jumpToPage(Number(pageInput.value) - 1);
+          return;
+        }
+        if (e.key === ']') {
+          e.preventDefault();
+          jumpToPage(Number(pageInput.value) + 1);
+          return;
+        }
+        if (e.key === '/' && zhFilterInput) {
+          e.preventDefault();
+          if (!isZhPaneVisible()) setRightPaneMode('zh');
+          zhFilterInput.focus();
+          zhFilterInput.select();
+          return;
+        }
+        if (e.key === 'Escape') {
+          if (selActionBar && selActionBar.classList.contains('open')) {
+            hideSelectionActionBar();
+          } else if (lockPopover && lockPopover.classList.contains('open')) {
+            lockPopover.classList.remove('open');
+          } else if (pickedIds.size > 0) {
+            clearPickedItems(false);
+          }
+        }
       }
-    });
+    }, true);
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Space') {
         spaceHeld = false;
@@ -6709,9 +11791,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       spaceHeld = false;
       isMouseDownInZh = false;
       isDragging = false;
+      dragSplitterKind = null;
       panState = null;
       viewer.classList.remove('panning');
       splitter.classList.remove('dragging');
+      if (splitterTex) splitterTex.classList.remove('dragging');
       document.body.style.userSelect = '';
       updatePanCursorMode();
     });
@@ -6763,9 +11847,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const selText = sel.toString().trim();
         const range = sel.getRangeAt(0);
         if (zhList && zhList.contains(range.commonAncestorContainer)) {
-          const cardEl = range.commonAncestorContainer.nodeType === 1
-            ? range.commonAncestorContainer.closest?.('.zh-card')
-            : range.commonAncestorContainer.parentElement?.closest?.('.zh-card');
+          const ancEl = range.commonAncestorContainer.nodeType === 1
+            ? range.commonAncestorContainer
+            : range.commonAncestorContainer.parentElement;
+          if (ancEl && ancEl.closest && ancEl.closest('.inline-tex-editor')) {
+            return;
+          }
+          if (document.activeElement && document.activeElement.closest && document.activeElement.closest('.inline-tex-editor')) {
+            return;
+          }
+          const cardEl = ancEl ? ancEl.closest?.('.zh-card') : null;
           const matchedItem = cardEl ? itemById[cardEl.dataset.id] : (selectedZhId ? itemById[selectedZhId] : null);
           showSelectionActionBar(range, { item: matchedItem || null, snippet: selText });
           return;
@@ -6852,12 +11943,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               }
               renderPdfActiveOverlays();
               updateZhSentenceClasses();
-              if (activeSent.zhIndices.length > 0 && rightPaneMode === 'zh') {
+              if (activeSent.zhIndices.length > 0 && isZhPaneVisible()) {
                 const targetSpan = zhList.querySelector(
                   `.zh-card[data-id="${CSS.escape(targetItem)}"] .zh-sent[data-sidx="${activeSent.zhIndices[0]}"]`
                 );
                 if (targetSpan) scrollChildIntoContainer(zhList, targetSpan, 'center', 'smooth');
-              } else if (rightPaneMode === 'tex') {
+              }
+              if (isTexPaneVisible()) {
                 jumpToTexItem(targetItem, false);
               }
             }
@@ -6887,19 +11979,182 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
       };
     }
+    if (triColBtn) {
+      triColBtn.onclick = () => {
+        if (!zhVisible || rightPaneMode !== 'both') {
+          setRightPaneMode('both', selectedZhId || activeTexItemId || null, false);
+        } else {
+          setRightPaneMode(lastTwoColMode || 'zh', activeTexItemId || selectedZhId || null, false);
+        }
+      };
+    }
+    if (exitTriColBtn) {
+      exitTriColBtn.onclick = () => {
+        setRightPaneMode(lastTwoColMode || 'zh', activeTexItemId || selectedZhId || null, false);
+      };
+    }
     if (paneTabZhBtn) {
       paneTabZhBtn.onclick = () => setRightPaneMode('zh', activeTexItemId || selectedZhId || null, false);
     }
     if (paneTabTexBtn) {
       paneTabTexBtn.onclick = () => setRightPaneMode('tex', selectedZhId || activeTexItemId || null, true);
     }
+    if (paneTabBothBtn) {
+      paneTabBothBtn.onclick = () => setRightPaneMode('both', selectedZhId || activeTexItemId || null, false);
+    }
+    if (texTreeToggleBtn) {
+      texTreeToggleBtn.onclick = () => {
+        texTreeVisible = !texTreeVisible;
+        applyLayoutState(true);
+        requestAnimationFrame(() => {
+          renderTexGutter();
+          renderTexHighlight();
+        });
+      };
+    }
+    if (texSyntaxBtn) {
+      texSyntaxBtn.onclick = () => {
+        texSyntaxOn = !texSyntaxOn;
+        applyLayoutState(true);
+        renderTexHighlight();
+        showToast(texSyntaxOn ? '已开启 LaTeX 语法高亮' : '已切换为纯文本模式');
+      };
+    }
+    if (texEngineSelect) {
+      texEngineSelect.onchange = () => {
+        texEngine = texEngineSelect.value || 'auto';
+        applyLayoutState(true);
+        showToast(`已将编译引擎设为：${texEngine === 'auto' ? 'Auto（自动识别）' : texEngine}`);
+      };
+    }
     if (texWrapBtn) {
       texWrapBtn.onclick = () => {
         texWrap = !texWrap;
         applyLayoutState(true);
         renderTexGutter();
+        renderTexHighlight();
         showToast(texWrap ? '已开启 LaTeX 自动换行' : '已切换为不换行模式');
       };
+    }
+    if (texFindBtn) {
+      texFindBtn.onclick = () => {
+        if (texFindBar && texFindBar.classList.contains('open')) closeTexFindBar();
+        else openTexFindBar(false);
+      };
+    }
+    if (texFindInput) {
+      texFindInput.addEventListener('input', () => recomputeTexFindMatches(true));
+      texFindInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          if (texFindMatches.length) jumpTexFindMatch(texFindCurIdx + (e.shiftKey ? -1 : 1), false);
+          else recomputeTexFindMatches(true);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeTexFindBar();
+        }
+      });
+    }
+    if (texReplaceInput) {
+      texReplaceInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          replaceTexCurrent();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeTexFindBar();
+        }
+      });
+    }
+    if (texFindPrevBtn) texFindPrevBtn.onclick = () => jumpTexFindMatch(texFindCurIdx - 1, false);
+    if (texFindNextBtn) texFindNextBtn.onclick = () => jumpTexFindMatch(texFindCurIdx + 1, false);
+    if (texFindCaseBtn) {
+      texFindCaseBtn.onclick = () => {
+        texFindCaseSensitive = !texFindCaseSensitive;
+        texFindCaseBtn.classList.toggle('active', texFindCaseSensitive);
+        recomputeTexFindMatches(true);
+      };
+    }
+    if (texReplaceOneBtn) texReplaceOneBtn.onclick = () => replaceTexCurrent();
+    if (texReplaceAllBtn) texReplaceAllBtn.onclick = () => replaceTexAll();
+    if (texFindCloseBtn) texFindCloseBtn.onclick = () => closeTexFindBar();
+
+    if (texNewFileBtn) texNewFileBtn.onclick = () => openTreePrompt('create', 'sections/new_section.tex', '');
+    if (texTreeRefreshBtn) texTreeRefreshBtn.onclick = () => loadProjectFiles(true);
+    if (texTreePromptOk) texTreePromptOk.onclick = () => submitTreePrompt();
+    if (texTreePromptCancel) texTreePromptCancel.onclick = () => closeTreePrompt();
+    if (texTreePromptInput) {
+      texTreePromptInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); submitTreePrompt(); }
+        else if (e.key === 'Escape') { e.preventDefault(); closeTreePrompt(); }
+      });
+    }
+    if (texUploadAssetBtn && texUploadInput) {
+      texUploadAssetBtn.onclick = () => {
+        texUploadInput.value = '';
+        texUploadInput.click();
+      };
+      texUploadInput.onchange = () => {
+        const f = texUploadInput.files && texUploadInput.files[0];
+        if (f) uploadProjectAssetFile(f);
+      };
+    }
+    if (texFileTree) {
+      texFileTree.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        texFileTree.classList.add('drop-hover');
+      });
+      texFileTree.addEventListener('dragleave', () => texFileTree.classList.remove('drop-hover'));
+      texFileTree.addEventListener('drop', (e) => {
+        e.preventDefault();
+        texFileTree.classList.remove('drop-hover');
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length) {
+          Array.from(files).slice(0, 5).forEach(f => uploadProjectAssetFile(f));
+        }
+      });
+    }
+    if (texAssetCloseBtn) texAssetCloseBtn.onclick = () => closeAssetPreview();
+    if (texAssetCopyBtn) {
+      texAssetCopyBtn.onclick = () => {
+        if (!currentAssetSnippet) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(currentAssetSnippet).then(() => showToast('已复制 \\includegraphics 代码')).catch(() => showToast(currentAssetSnippet));
+        } else {
+          showToast(currentAssetSnippet);
+        }
+      };
+    }
+    if (texAssetInsertBtn) {
+      texAssetInsertBtn.onclick = () => {
+        if (!currentAssetSnippet || !texTextarea || !currentTex || !currentTex.available) return;
+        const start = texTextarea.selectionStart || 0;
+        const end = texTextarea.selectionEnd || 0;
+        texTextarea.focus({ preventScroll: true });
+        texTextarea.setRangeText(currentAssetSnippet, start, end, 'end');
+        texDirty = true;
+        texConflictPending = false;
+        updateTexStatusHeader();
+        scheduleRenderTexGutter(100);
+        scheduleRenderTexHighlight(20);
+        showToast('已在光标处插入图片代码');
+      };
+    }
+    if (texDiagToggleBtn) {
+      texDiagToggleBtn.onclick = () => {
+        const nextOpen = !lastCompileDiag.open;
+        renderTexDiagnostics([], [], lastCompileDiag.diagnostics, lastCompileDiag.logTail, nextOpen);
+      };
+    }
+    if (texGutter) {
+      texGutter.addEventListener('dblclick', (e) => {
+        const row = e.target && e.target.closest ? e.target.closest('.tex-gutter-ln') : null;
+        if (!row) return;
+        const ln = Number(row.dataset.line);
+        if (Number.isInteger(ln) && ln >= 1) {
+          runSynctexForward(ln);
+        }
+      });
     }
     if (texFileSelect) {
       texFileSelect.onchange = async () => {
@@ -6934,26 +12189,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       };
     }
     if (texReviewBtn) {
-      texReviewBtn.onclick = () => {
+      texReviewBtn.onclick = (e) => {
         syncCursorToTexSpan();
         const cid = activeTexItemId || selectedZhId;
         const it = cid ? itemById[cid] : null;
         const selText = texTextarea ? texTextarea.value.slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0).trim() : '';
-        sendReviewToAgent(it || null, selText);
+        sendReviewToAgent(it || null, selText, { instant: e.shiftKey });
       };
     }
     if (texJumpPdfBtn) {
-      texJumpPdfBtn.onclick = () => {
-        syncCursorToTexSpan();
-        const cid = activeTexItemId || selectedZhId;
-        if (cid && itemById[cid]) {
-          selectedZhId = cid;
-          jumpToPdfItem(cid, itemById[cid].page || currentPage);
-          flashPdfBlock(cid);
-        } else {
-          showToast('请先将光标置于某个正文段落或图表源码内');
-        }
-      };
+      texJumpPdfBtn.onclick = () => runSynctexForward();
     }
     if (texReloadDiskBtn) {
       texReloadDiskBtn.onclick = () => loadTex(true, false);
@@ -6978,20 +12223,63 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (texTextarea) {
       texTextarea.addEventListener('scroll', () => {
         if (texGutter) texGutter.scrollTop = texTextarea.scrollTop;
+        syncTexHighlightScroll();
+        if (texAcState) closeTexAutocomplete();
       }, { passive: true });
       texTextarea.addEventListener('input', () => {
         texDirty = true;
         texConflictPending = false;
         updateTexStatusHeader();
         scheduleRenderTexGutter(120);
+        scheduleRenderTexHighlight(25);
+        updateTexAutocomplete(false);
+        if (texFindBar && texFindBar.classList.contains('open')) recomputeTexFindMatches(false);
       });
-      texTextarea.addEventListener('click', () => syncCursorToTexSpan());
+      texTextarea.addEventListener('click', () => {
+        closeTexAutocomplete();
+        syncCursorToTexSpan();
+      });
+      texTextarea.addEventListener('blur', () => {
+        setTimeout(() => closeTexAutocomplete(), 160);
+      });
       texTextarea.addEventListener('keyup', (e) => {
         if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Enter') {
           syncCursorToTexSpan();
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+            closeTexAutocomplete();
+          }
         }
       });
       texTextarea.addEventListener('keydown', (e) => {
+        if (texAcState && texAcState.items.length) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            texAcState.activeIdx = (texAcState.activeIdx + 1) % texAcState.items.length;
+            renderTexAcPopup();
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            texAcState.activeIdx = (texAcState.activeIdx - 1 + texAcState.items.length) % texAcState.items.length;
+            renderTexAcPopup();
+            return;
+          }
+          if (e.key === 'Enter' || e.key === 'Tab') {
+            e.preventDefault();
+            acceptTexAutocomplete();
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            closeTexAutocomplete();
+            return;
+          }
+        }
+        if (e.ctrlKey && e.code === 'Space') {
+          e.preventDefault();
+          updateTexAutocomplete(true);
+          return;
+        }
         if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
           e.preventDefault();
           saveTexContent(false);
@@ -7002,16 +12290,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           saveAndCompileTex();
           return;
         }
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'j' || e.key === 'J')) {
+          e.preventDefault();
+          runSynctexForward();
+          return;
+        }
         if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
-          if (texSearchInput) {
-            e.preventDefault();
-            const sel = texTextarea.value.slice(texTextarea.selectionStart || 0, texTextarea.selectionEnd || 0).trim();
-            if (sel && !sel.includes('\n') && sel.length <= 64) {
-              texSearchInput.value = sel;
-            }
-            texSearchInput.focus();
-            texSearchInput.select();
-          }
+          e.preventDefault();
+          openTexFindBar(false);
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'h' || e.key === 'H')) {
+          e.preventDefault();
+          openTexFindBar(true);
           return;
         }
         if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -7023,7 +12314,45 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           texConflictPending = false;
           updateTexStatusHeader();
           scheduleRenderTexGutter(120);
+          scheduleRenderTexHighlight(20);
         }
+      });
+    }
+    function positionPopoverBelow(btn, pop) {
+      if (!btn || !pop) return;
+      const rect = btn.getBoundingClientRect();
+      const vw = window.innerWidth || document.documentElement.clientWidth || 800;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+      const popW = Math.min(pop.offsetWidth || 356, vw - 16);
+      let left = rect.left;
+      if (left + popW > vw - 8) left = rect.right - popW;
+      left = Math.max(8, Math.min(vw - popW - 8, left));
+      const top = Math.max(8, Math.min(vh - 90, rect.bottom + 6));
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      pop.style.right = 'auto';
+    }
+    if (gitMenuBtn && gitPopover) {
+      gitMenuBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (lockPopover) lockPopover.classList.remove('open');
+        const opening = !gitPopover.classList.contains('open');
+        gitPopover.classList.toggle('open', opening);
+        if (opening) {
+          positionPopoverBelow(gitMenuBtn, gitPopover);
+          loadGitStatus(false);
+        }
+      };
+      gitPopover.onclick = (e) => e.stopPropagation();
+      document.addEventListener('click', () => gitPopover.classList.remove('open'));
+    }
+    if (gitRefreshBtn) gitRefreshBtn.onclick = () => loadGitStatus(false);
+    if (gitPullBtn) gitPullBtn.onclick = () => runGitPull();
+    if (gitDiffBtn) gitDiffBtn.onclick = () => runGitDiff();
+    if (gitPushBtn) gitPushBtn.onclick = () => runGitPush();
+    if (gitCommitMsg) {
+      gitCommitMsg.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); runGitPush(); }
       });
     }
     splitDirBtn.onclick = () => {
@@ -7055,8 +12384,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (lockMenuBtn && lockPopover) {
       lockMenuBtn.onclick = (e) => {
         e.stopPropagation();
+        if (gitPopover) gitPopover.classList.remove('open');
         lockPopover.classList.toggle('open');
-        if (lockPopover.classList.contains('open')) renderLockControls();
+        if (lockPopover.classList.contains('open')) {
+          renderLockControls();
+          positionPopoverBelow(lockMenuBtn, lockPopover);
+        }
       };
       lockPopover.onclick = (e) => e.stopPropagation();
       document.addEventListener('click', () => lockPopover.classList.remove('open'));
@@ -7084,7 +12417,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       currentZh = null;
       loadMeta(true, false);
       loadZh(false);
-      if (rightPaneMode === 'tex' && !texDirty) {
+      if (isTexPaneVisible() && !texDirty) {
         loadTex(false, false);
       }
       showToast('已刷新 PDF 与右侧面板');
@@ -7097,9 +12430,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     viewer.addEventListener('scroll', updateCurrentPageOnScroll, { passive: true });
     window.addEventListener('resize', () => {
       if (zoomMode === 'fit') applyZoom();
-      if (rightPaneMode === 'tex' && zhVisible && texWrap) {
-        scheduleRenderTexGutter(100);
+      if (isTexPaneVisible()) {
+        if (texWrap) scheduleRenderTexGutter(100);
+        scheduleRenderTexHighlight(80);
       }
+      if (gitPopover && gitPopover.classList.contains('open')) positionPopoverBelow(gitMenuBtn, gitPopover);
+      if (lockPopover && lockPopover.classList.contains('open')) positionPopoverBelow(lockMenuBtn, lockPopover);
     });
 
     function scheduleNextPoll() {
@@ -7315,6 +12651,48 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 tex_rel_param = qs.get("tex_rel", [None])[0]
                 data = get_tex(file_param, tex_rel=tex_rel_param)
                 self._send_json(200, data)
+            elif parsed.path == "/api/files":
+                pdf_path = resolve_pdf(file_param)
+                data = list_project_files_for(pdf_path, explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None)
+                self._send_json(200, data)
+            elif parsed.path == "/api/asset":
+                rel_param = qs.get("rel", [""])[0]
+                pdf_path = resolve_pdf(file_param)
+                data = manage_project_file_for(
+                    pdf_path, action="preview_asset", rel_path=rel_param,
+                    explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, data)
+            elif parsed.path == "/api/synctex":
+                pdf_path = resolve_pdf(file_param)
+                direction = (qs.get("dir", ["forward"])[0] or "forward").strip().lower()
+                if direction == "inverse":
+                    pg = int(qs.get("page", ["1"])[0])
+                    x_pt = float(qs.get("x", ["72"])[0])
+                    y_pt = float(qs.get("y", ["100"])[0])
+                    data = synctex_inverse_for(
+                        pdf_path, pg, x_pt, y_pt,
+                        explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None,
+                    )
+                else:
+                    trel = qs.get("tex_rel", [None])[0]
+                    ln = int(qs.get("line", ["1"])[0])
+                    col = int(qs.get("col", ["1"])[0])
+                    data = synctex_forward_for(
+                        pdf_path, trel, ln, col,
+                        explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None,
+                    )
+                self._send_json(200, data)
+            elif parsed.path == "/api/git":
+                pdf_path = resolve_pdf(file_param)
+                act = qs.get("action", ["status"])[0]
+                if act not in ("status", "diff"):
+                    raise ValueError("GET /api/git only supports status or diff")
+                data = git_sync_for(
+                    pdf_path, action=act,
+                    explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, data)
             elif parsed.path == "/api/locks":
                 pdf_path = resolve_pdf(file_param)
                 ldata = _call_load_locks(pdf_path)
@@ -7361,7 +12739,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -7437,6 +12815,34 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(409 if out.get("conflict") else 200, out)
                 return
 
+            if parsed.path == "/api/files":
+                pdf_path = resolve_pdf(file_param)
+                out = manage_project_file_for(
+                    pdf_path,
+                    action=str(payload.get("action") or ""),
+                    rel_path=str(payload.get("rel_path") or ""),
+                    new_rel_path=payload.get("new_rel_path"),
+                    content_b64=payload.get("content_b64"),
+                    text_content=payload.get("text_content"),
+                    overwrite=bool(payload.get("overwrite")),
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/git":
+                pdf_path = resolve_pdf(file_param)
+                out = git_sync_for(
+                    pdf_path,
+                    action=str(payload.get("action") or "status"),
+                    message=payload.get("message"),
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
             if parsed.path == "/api/compile":
                 pdf_path = resolve_pdf(file_param)
                 content = payload.get("content")
@@ -7465,11 +12871,13 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(engine, str):
                     self._send_json(400, {"error": "'engine' must be a string"})
                     return
+                run_bibtex = payload.get("run_bibtex", "auto")
                 comp = compile_tex_for(
                     pdf_path,
                     explicit_zh=EXPLICIT_ZH_PATH,
                     default_file=DEFAULT_FILE or None,
                     engine=engine,
+                    run_bibtex=run_bibtex,
                 )
                 if save_res:
                     comp["saved"] = True
