@@ -3479,6 +3479,28 @@ def manage_lan_room_for(
     )
 
 
+_HTTP_SCAN_ROOTS: list[str] = []
+
+
+def list_projects_for(
+    *,
+    workspace_uris: list[str] | None = None,
+    recent_papers: list[dict[str, Any]] | None = None,
+    project_last_paper: dict[str, dict[str, Any]] | None = None,
+    scan_roots: list[str] | None = None,
+    current_pdf: Path | str | None = None,
+    include_all_pdfs: bool = False,
+) -> dict[str, Any]:
+    return _require_collab().list_projects_catalog(
+        workspace_uris=workspace_uris,
+        recent_papers=recent_papers,
+        project_last_paper=project_last_paper,
+        scan_roots=scan_roots,
+        current_pdf=current_pdf,
+        include_all_pdfs=include_all_pdfs,
+    )
+
+
 def collab_http_proxy_for(
     target_url: str,
     *,
@@ -4701,15 +4723,221 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .empty-guide.open { display: flex; }
     .empty-guide-card {
       width: 100%;
-      max-width: 520px;
+      max-width: 780px;
+      max-height: min(88vh, 720px);
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 20px 22px;
+      padding: 16px 18px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
       box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+      overflow: hidden;
+    }
+    .empty-guide-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .proj-picker-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+    }
+    .proj-picker-controls input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      height: 28px;
+      font-size: 12px;
+      padding: 0 10px;
+    }
+    .proj-chk-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+    .proj-picker-grid {
+      display: grid;
+      grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
+      gap: 10px;
+      min-height: 220px;
+      max-height: 340px;
+      flex: 1;
+      overflow: hidden;
+    }
+    @media (max-width: 620px) {
+      .proj-picker-grid {
+        grid-template-columns: 1fr;
+        max-height: 380px;
+      }
+    }
+    .proj-sidebar-list, .proj-papers-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      overflow-y: auto;
+      padding: 4px;
+      border-radius: 7px;
+      background: var(--panel);
+      border: 1px solid var(--border-subtle);
+    }
+    .proj-item-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      height: auto;
+      line-height: 1.35;
+    }
+    .proj-item-btn:hover {
+      background: var(--card-hover);
+      border-color: var(--border);
+    }
+    .proj-item-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .proj-item-name {
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .proj-item-cnt {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--btn-bg);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .proj-paper-card {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--card);
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      height: auto;
+      line-height: 1.4;
+    }
+    .proj-paper-card:hover {
+      border-color: var(--accent);
+      background: var(--card-hover);
+    }
+    .proj-paper-card.is-active {
+      border-color: var(--accent);
+      background: var(--card-active);
+    }
+    .proj-paper-top {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .proj-paper-file {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .proj-tag {
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-weight: 600;
+      line-height: 1.5;
+      background: var(--btn-bg);
+      color: var(--muted);
+    }
+    .proj-tag.primary { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .proj-tag.active { background: var(--accent-soft); color: var(--accent); }
+    .proj-tag.last { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    [data-theme="light"] .proj-tag.primary { color: #047857; }
+    [data-theme="light"] .proj-tag.last { color: #b45309; }
+    .proj-paper-title {
+      font-size: 11.5px;
+      color: var(--zh-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .proj-paper-rel {
+      font-size: 10.5px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .proj-roots-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border-subtle);
+      font-size: 11px;
+    }
+    .proj-root-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 99px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 10.5px;
+    }
+    .proj-root-chip button {
+      height: 15px;
+      width: 15px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .proj-manual-details {
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .proj-manual-details summary {
+      cursor: pointer;
+      user-select: none;
+      margin-bottom: 6px;
+    }
+    .diff-pdf-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
     }
     .empty-guide-title {
       font-size: 16px;
@@ -6243,20 +6471,49 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="body-wrap">
       <div id="emptyGuide" class="empty-guide">
         <div class="empty-guide-card">
-          <div class="empty-guide-title">Chengmen Paper Viewer — 打开本地论文</div>
-          <div id="emptyGuideSub" class="empty-guide-sub">输入本地 PDF 文件路径（或含 PDF 的论文目录），或从下方最近打开列表中一键恢复。</div>
-          <div class="empty-guide-form">
-            <input id="guidePdfInput" type="text" placeholder="本地 PDF 路径或目录（例如 paper/main.pdf）" />
-            <input id="guideZhInput" type="text" placeholder="可选：中文对照 JSON 路径（留空自动查找 *_zh.json）" />
-            <div class="empty-guide-actions">
-              <button id="guideOpenBtn" class="primary">打开论文</button>
-              <button id="guideCloseBtn" style="display:none;">返回当前论文</button>
+          <div class="empty-guide-head">
+            <div class="empty-guide-title">📁 按项目切换论文 — Chengmen Paper Viewer</div>
+            <button id="guideCloseBtn" type="button" style="display:none;height:25px;font-size:11.5px;padding:0 10px;">✕ 返回当前论文</button>
+          </div>
+          <div id="emptyGuideSub" class="empty-guide-sub">按项目自动发现主稿 PDF，切换 Antigravity 项目窗口时自动记住各自上次阅读的论文。</div>
+          <div class="proj-picker-controls">
+            <input id="projectSearchInput" type="text" placeholder="搜索项目名、PDF 文件名或中文标题..." />
+            <label class="proj-chk-label" title="开启后，在 Antigravity 中切换不同项目工作区时自动切换至该项目的论文">
+              <input id="autoSwitchWorkspaceChk" type="checkbox" checked />
+              <span>随工作区自动切换</span>
+            </label>
+            <label class="proj-chk-label" title="默认仅显示主稿与有源码/中文对照的论文 PDF，勾选后显示项目内全部 PDF">
+              <input id="projectShowAllPdfsChk" type="checkbox" />
+              <span>显示全部 PDF</span>
+            </label>
+            <button id="projectRefreshBtn" type="button" style="height:28px;font-size:11.5px;padding:0 9px;" title="重新扫描项目目录">↻ 刷新</button>
+          </div>
+          <div id="projectPickerWrap" class="proj-picker-grid">
+            <div id="projectSidebarList" class="proj-sidebar-list" aria-label="科研项目列表"></div>
+            <div id="projectPapersList" class="proj-papers-list" aria-label="当前项目论文列表"></div>
+          </div>
+          <div id="projectRootsBar" class="proj-roots-bar">
+            <span class="muted">扫描根目录:</span>
+            <div id="projectRootsChips" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;"></div>
+            <div style="display:flex;align-items:center;gap:4px;margin-left:auto;">
+              <input id="projectAddRootInput" type="text" placeholder="添加其他项目根目录（如 D:\Papers）..." style="height:23px;font-size:11px;width:185px;padding:0 7px;" />
+              <button id="projectAddRootBtn" type="button" style="height:23px;font-size:11px;padding:0 8px;">+ 添加</button>
             </div>
           </div>
-          <div id="recentSection" style="display:none;">
-            <div class="muted" style="margin-bottom:6px;">最近打开的论文</div>
-            <div id="recentList" class="recent-list"></div>
-          </div>
+          <details id="manualPathDetails" class="proj-manual-details">
+            <summary>手动指定本地 PDF / 中文对照路径（或从最近列表恢复）</summary>
+            <div class="empty-guide-form">
+              <input id="guidePdfInput" type="text" placeholder="本地 PDF 路径或目录（例如 paper/main.pdf）" />
+              <input id="guideZhInput" type="text" placeholder="可选：中文对照 JSON 路径（留空自动查找 *_zh.json）" />
+              <div class="empty-guide-actions">
+                <button id="guideOpenBtn" type="button" class="primary">打开论文</button>
+              </div>
+            </div>
+            <div id="recentSection" style="display:none;margin-top:8px;">
+              <div class="muted" style="margin-bottom:5px;">最近打开的论文</div>
+              <div id="recentList" class="recent-list"></div>
+            </div>
+          </details>
         </div>
       </div>
       <aside id="searchDrawer" class="search-drawer"></aside>
@@ -6279,7 +6536,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <main id="viewer" class="viewer">
           <div id="diffPdfBanner" class="diff-pdf-banner">
             <span id="diffPdfBannerText">📑 正在审阅修订对比 PDF</span>
-            <button id="exitDiffPdfBtn" type="button">✕ 返回原论文 PDF</button>
+            <div class="diff-pdf-banner-actions">
+              <button id="publishSharedPdfBtn" type="button" style="display:none;" title="将你当前验证通过的个人独立编译 PDF 原子发布到公共主稿">📤 发布为公共 PDF</button>
+              <button id="cleanCacheRecompileBtn" type="button" style="display:none;" title="清空你个人独立构建目录的 .aux/.bbl 缓存并重新全量编译">🧹 清缓存重编</button>
+              <button id="exitDiffPdfBtn" type="button">✕ 返回原论文 PDF</button>
+            </div>
           </div>
           <div id="viewerInner" class="viewer-inner"></div>
         </main>
@@ -6709,6 +6970,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     const fileSelect = document.getElementById('fileSelect');
     const openPaperPickerBtn = document.getElementById('openPaperPickerBtn');
+    const projectSearchInput = document.getElementById('projectSearchInput');
+    const autoSwitchWorkspaceChk = document.getElementById('autoSwitchWorkspaceChk');
+    const projectShowAllPdfsChk = document.getElementById('projectShowAllPdfsChk');
+    const projectRefreshBtn = document.getElementById('projectRefreshBtn');
+    const projectSidebarList = document.getElementById('projectSidebarList');
+    const projectPapersList = document.getElementById('projectPapersList');
+    const projectRootsChips = document.getElementById('projectRootsChips');
+    const projectAddRootInput = document.getElementById('projectAddRootInput');
+    const projectAddRootBtn = document.getElementById('projectAddRootBtn');
+    const manualPathDetails = document.getElementById('manualPathDetails');
     const openTexBtn = document.getElementById('openTexBtn');
     const emptyGuide = document.getElementById('emptyGuide');
     const emptyGuideSub = document.getElementById('emptyGuideSub');
@@ -6850,6 +7121,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const diffPdfBanner = document.getElementById('diffPdfBanner');
     const diffPdfBannerText = document.getElementById('diffPdfBannerText');
     const exitDiffPdfBtn = document.getElementById('exitDiffPdfBtn');
+    const publishSharedPdfBtn = document.getElementById('publishSharedPdfBtn');
+    const cleanCacheRecompileBtn = document.getElementById('cleanCacheRecompileBtn');
     const paneTabCommentsBtn = document.getElementById('paneTabCommentsBtn');
     const commentsCountPill = document.getElementById('commentsCountPill');
     const paneTabHistoryBtn = document.getElementById('paneTabHistoryBtn');
@@ -7473,6 +7746,271 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       openReviewComposer({ items: targets, extraSnippet, mode: 'review', presetKey: opts.presetKey || '' });
     }
 
+    const projectPickerState = {
+      activeProjectName: '',
+      activeProjectRoot: '',
+      workspaceUris: [],
+      autoSwitchByWorkspace: safeStorageGet('paper_auto_ws_switch') !== '0',
+      includeAllPdfs: false,
+      catalog: null,
+      selectedProjectId: '',
+      loading: false,
+      lastAutoSwitchedWsKey: '',
+    };
+
+    function updateProjectSwitchBtnLabel() {
+      if (!openPaperPickerBtn) return;
+      const pname = String(projectPickerState.activeProjectName || '').trim();
+      if (pname) {
+        const shortName = pname.length > 18 ? pname.slice(0, 17) + '…' : pname;
+        openPaperPickerBtn.textContent = `📁 ${shortName} ▾`;
+        openPaperPickerBtn.title = `按项目切换论文（当前项目：${pname}）`;
+      } else {
+        openPaperPickerBtn.textContent = '📂 换论文';
+        openPaperPickerBtn.title = '按项目切换论文或打开本地 PDF';
+      }
+    }
+
+    function renderProjectRootsBar() {
+      if (!projectRootsChips) return;
+      projectRootsChips.textContent = '';
+      const roots = Array.isArray(projectPickerState.catalog?.scan_roots) ? projectPickerState.catalog.scan_roots : [];
+      if (!roots.length) {
+        const hint = document.createElement('span');
+        hint.className = 'muted';
+        hint.textContent = '未设置（可添加项目总目录）';
+        projectRootsChips.appendChild(hint);
+        return;
+      }
+      roots.forEach(r => {
+        const chip = document.createElement('span');
+        chip.className = 'proj-root-chip';
+        const txt = document.createElement('span');
+        txt.textContent = r.auto ? `${r.path} (自动)` : r.path;
+        chip.appendChild(txt);
+        if (!r.auto) {
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.textContent = '×';
+          rmBtn.title = `移除扫描目录 ${r.path}`;
+          rmBtn.addEventListener('click', () => loadProjectCatalog({ removeRoot: r.path }));
+          chip.appendChild(rmBtn);
+        }
+        projectRootsChips.appendChild(chip);
+      });
+    }
+
+    function renderProjectPickerLists() {
+      if (!projectSidebarList || !projectPapersList) return;
+      const q = String(projectSearchInput?.value || '').trim().toLowerCase();
+      const allProjects = Array.isArray(projectPickerState.catalog?.projects) ? projectPickerState.catalog.projects : [];
+      const filteredProjects = allProjects.filter(p => {
+        if (!q) return true;
+        if (String(p.name || '').toLowerCase().includes(q) || String(p.root || '').toLowerCase().includes(q)) return true;
+        return (p.papers || []).some(f =>
+          String(f.file || '').toLowerCase().includes(q)
+          || String(f.rel_path || '').toLowerCase().includes(q)
+          || String(f.title_zh || '').toLowerCase().includes(q)
+        );
+      });
+
+      projectSidebarList.textContent = '';
+      projectPapersList.textContent = '';
+      renderProjectRootsBar();
+
+      if (!filteredProjects.length) {
+        const emptyP = document.createElement('div');
+        emptyP.className = 'zh-empty';
+        emptyP.textContent = projectPickerState.loading ? '正在扫描项目目录…' : '未匹配到项目（可添加扫描根目录或在下方手动指定路径）';
+        projectSidebarList.appendChild(emptyP);
+        if (manualPathDetails && !allProjects.length && !projectPickerState.loading) {
+          manualPathDetails.open = true;
+        }
+        return;
+      }
+
+      let selected = filteredProjects.find(p => p.id === projectPickerState.selectedProjectId)
+        || filteredProjects.find(p => p.is_current_workspace)
+        || filteredProjects.find(p => p.is_active)
+        || filteredProjects[0];
+      projectPickerState.selectedProjectId = selected ? selected.id : '';
+
+      filteredProjects.forEach(p => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'proj-item-btn' + (selected && p.id === selected.id ? ' active' : '');
+        btn.title = p.root;
+        const nm = document.createElement('span');
+        nm.className = 'proj-item-name';
+        const prefix = p.is_current_workspace ? '📍 ' : (p.is_active ? '● ' : '📁 ');
+        nm.textContent = prefix + p.name;
+        const cnt = document.createElement('span');
+        cnt.className = 'proj-item-cnt';
+        cnt.textContent = String(p.paper_count || 0);
+        btn.appendChild(nm);
+        btn.appendChild(cnt);
+        btn.addEventListener('click', () => {
+          projectPickerState.selectedProjectId = p.id;
+          renderProjectPickerLists();
+        });
+        projectSidebarList.appendChild(btn);
+      });
+
+      if (!selected) return;
+      const papers = (selected.papers || []).filter(f => {
+        if (!q || String(selected.name || '').toLowerCase().includes(q)) return true;
+        return String(f.file || '').toLowerCase().includes(q)
+          || String(f.rel_path || '').toLowerCase().includes(q)
+          || String(f.title_zh || '').toLowerCase().includes(q);
+      });
+      if (!papers.length) {
+        const emptyF = document.createElement('div');
+        emptyF.className = 'zh-empty';
+        emptyF.textContent = '该项目下暂未发现编译好的论文 PDF（可勾选「显示全部 PDF」或先编译 .tex）';
+        projectPapersList.appendChild(emptyF);
+        return;
+      }
+
+      papers.forEach(f => {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'proj-paper-card' + (f.is_active ? ' is-active' : '');
+        const top = document.createElement('div');
+        top.className = 'proj-paper-top';
+        const fn = document.createElement('span');
+        fn.className = 'proj-paper-file';
+        fn.textContent = f.file || f.pdf_path;
+        top.appendChild(fn);
+
+        if (f.is_active) {
+          const t = document.createElement('span');
+          t.className = 'proj-tag active';
+          t.textContent = '正在阅读';
+          top.appendChild(t);
+        } else if (f.is_last) {
+          const t = document.createElement('span');
+          t.className = 'proj-tag last';
+          t.textContent = '上次阅读';
+          top.appendChild(t);
+        }
+        if (f.is_primary) {
+          const t = document.createElement('span');
+          t.className = 'proj-tag primary';
+          t.textContent = '主稿';
+          top.appendChild(t);
+        }
+        if (f.has_tex) {
+          const t = document.createElement('span');
+          t.className = 'proj-tag';
+          t.textContent = '.tex';
+          top.appendChild(t);
+        }
+        if (f.has_zh) {
+          const t = document.createElement('span');
+          t.className = 'proj-tag';
+          t.textContent = '中文对照';
+          top.appendChild(t);
+        }
+        card.appendChild(top);
+
+        if (f.title_zh) {
+          const tz = document.createElement('div');
+          tz.className = 'proj-paper-title';
+          tz.textContent = f.title_zh;
+          card.appendChild(tz);
+        }
+        const rel = document.createElement('div');
+        rel.className = 'proj-paper-rel';
+        rel.textContent = `${f.rel_path || f.file}${f.mtime_str ? ' · ' + f.mtime_str : ''}`;
+        card.appendChild(rel);
+
+        card.addEventListener('click', () => {
+          if (typeof collabState !== 'undefined' && collabState.remoteRpcUrl) {
+            if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true);
+            if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+          }
+          projectPickerState.activeProjectName = selected.name;
+          projectPickerState.activeProjectRoot = selected.root;
+          updateProjectSwitchBtnLabel();
+          selectPaperViaMcp({
+            pdf_path: f.pdf_path,
+            paper_dir: f.paper_dir || undefined,
+            zh_path: f.zh_path || undefined,
+            workspace_uris: projectPickerState.workspaceUris.length ? projectPickerState.workspaceUris : undefined,
+          });
+        });
+        projectPapersList.appendChild(card);
+      });
+    }
+
+    async function loadProjectCatalog({ addRoot = '', removeRoot = '', silent = false } = {}) {
+      if (!IS_MCP_APP || !MCP_BRIDGE) return null;
+      projectPickerState.loading = true;
+      if (!silent) renderProjectPickerLists();
+      try {
+        const res = await MCP_BRIDGE.callTool(
+          'app_list_projects',
+          {
+            workspace_uris: projectPickerState.workspaceUris.length ? projectPickerState.workspaceUris : undefined,
+            add_root: addRoot || undefined,
+            remove_root: removeRoot || undefined,
+            include_all_pdfs: Boolean(projectPickerState.includeAllPdfs),
+            current_pdf: currentPdfPath || undefined,
+          },
+          9,
+        );
+        if (res && res.ok) {
+          projectPickerState.catalog = res;
+          if (res.active_project_name) {
+            projectPickerState.activeProjectName = res.active_project_name;
+            projectPickerState.activeProjectRoot = res.active_project_root || '';
+            updateProjectSwitchBtnLabel();
+          }
+        }
+        return res;
+      } catch (e) {
+        if (!silent) showToast('扫描项目目录失败: ' + (e?.message || e));
+        return null;
+      } finally {
+        projectPickerState.loading = false;
+        if (!silent) renderProjectPickerLists();
+      }
+    }
+
+    async function handleWorkspaceUrisChanged(uris, isInitial = false) {
+      const clean = Array.isArray(uris) ? uris.filter(u => typeof u === 'string' && u.trim()) : [];
+      projectPickerState.workspaceUris = clean;
+      if (!clean.length || !IS_MCP_APP || !MCP_BRIDGE) return;
+      const wsKey = clean.join('|');
+      const catalog = await loadProjectCatalog({ silent: true });
+      if (!catalog || !catalog.ok) return;
+      const wsProj = (catalog.projects || []).find(p => p.is_current_workspace);
+      const rec = catalog.recommended_paper;
+      if (!projectPickerState.autoSwitchByWorkspace) return;
+      if (typeof collabState !== 'undefined' && (collabState.connected || collabState.remoteRpcUrl)) return;
+      if (texDirty) return;
+      if (!rec || !rec.pdf_path) return;
+      if (wsProj && wsProj.is_active) {
+        projectPickerState.lastAutoSwitchedWsKey = wsKey;
+        return;
+      }
+      if (isInitial && projectPickerState.lastAutoSwitchedWsKey === wsKey) return;
+      if (currentPdfPath && currentPdfPath.toLowerCase() === String(rec.pdf_path).toLowerCase()) {
+        projectPickerState.lastAutoSwitchedWsKey = wsKey;
+        return;
+      }
+      projectPickerState.lastAutoSwitchedWsKey = wsKey;
+      await selectPaperViaMcp({
+        pdf_path: rec.pdf_path,
+        paper_dir: rec.paper_dir || undefined,
+        zh_path: rec.zh_path || undefined,
+        workspace_uris: clean,
+      });
+      if (wsProj) {
+        showToast(`📁 已随工作区自动切换至「${wsProj.name}」的 ${rec.file}`);
+      }
+    }
+
     function renderRecentPapers() {
       if (!recentSection || !recentList) return;
       recentList.textContent = '';
@@ -7506,7 +8044,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function showEmptyGuide(note = '') {
       if (!emptyGuide) return;
       if (emptyGuideSub) {
-        emptyGuideSub.textContent = note || '输入本地 PDF 文件路径（或含 PDF 的论文目录），或从下方最近打开列表中一键恢复。';
+        emptyGuideSub.textContent = note || '按项目自动发现主稿 PDF，切换 Antigravity 项目窗口时自动记住各自上次阅读的论文。';
       }
       if (guidePdfInput && !guidePdfInput.value && (currentPdfPath || currentPaperDir)) {
         guidePdfInput.value = currentPdfPath || currentPaperDir;
@@ -7517,8 +8055,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (guideCloseBtn) {
         guideCloseBtn.style.display = currentMeta ? 'inline-flex' : 'none';
       }
+      if (autoSwitchWorkspaceChk) {
+        autoSwitchWorkspaceChk.checked = Boolean(projectPickerState.autoSwitchByWorkspace);
+      }
+      if (projectShowAllPdfsChk) {
+        projectShowAllPdfsChk.checked = Boolean(projectPickerState.includeAllPdfs);
+      }
       renderRecentPapers();
       emptyGuide.classList.add('open');
+      loadProjectCatalog({ silent: false });
     }
 
     function hideEmptyGuide() {
@@ -7544,6 +8089,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const payloadSeq = ++openPayloadSeq;
       if (Array.isArray(sc.recent_papers)) {
         recentPapers = sc.recent_papers;
+      }
+      if (typeof sc.active_project_name === 'string' && sc.active_project_name) {
+        projectPickerState.activeProjectName = sc.active_project_name;
+        projectPickerState.activeProjectRoot = sc.active_project_root || '';
+        updateProjectSwitchBtnLabel();
       }
       if (sc.ui_state) {
         hydrateUiState(sc.ui_state);
@@ -9737,6 +10287,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function saveAndCompileTex() {
       if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
+      if (typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase) {
+        await collabIsolatedCompile({ cleanCache: false });
+        return;
+      }
       if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
         await collabCompileDraftPreview();
         return;
@@ -10563,7 +11117,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const activeRel = currentTex.tex_rel || currentTex.tex || '';
       try {
         let res;
-        if (IS_MCP_APP) {
+        if (diffPdfState && diffPdfState.active && diffPdfState.isUserBuild && typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase) {
+          res = await collabProxyRequest(collabState.apiBase + '/user_synctex', {
+            method: 'POST',
+            payload: { user: collabState.user, direction: 'forward', tex_rel: activeRel || undefined, line: lineNo, col: 1 },
+            timeout: 15,
+          });
+        } else if (IS_MCP_APP) {
           res = await MCP_BRIDGE.callTool(
             'app_synctex',
             {
@@ -10603,7 +11163,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     async function runSynctexInverse(pageNum, xPt, yPt, nx, ny) {
       try {
         let res;
-        if (IS_MCP_APP) {
+        if (diffPdfState && diffPdfState.active && diffPdfState.isUserBuild && typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase) {
+          res = await collabProxyRequest(collabState.apiBase + '/user_synctex', {
+            method: 'POST',
+            payload: { user: collabState.user, direction: 'inverse', page: pageNum, x: xPt, y: yPt },
+            timeout: 15,
+          });
+        } else if (IS_MCP_APP) {
           res = await MCP_BRIDGE.callTool(
             'app_synctex',
             {
@@ -11374,15 +11940,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function exitDiffPdfMode() {
       if (!diffPdfState || !diffPdfState.active) return;
       const restorePg = diffPdfState.prevPage || 1;
+      const wasUserBuild = Boolean(diffPdfState.isUserBuild);
       diffPdfState = null;
       if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+      if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+      if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+      if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
       if (currentMeta) {
         pageCountEl.textContent = currentMeta.page_count;
         pageInput.max = currentMeta.page_count;
         buildPages(currentMeta, false, fileSwitchEpoch);
         requestAnimationFrame(() => jumpToPage(restorePg));
+        if (wasUserBuild) {
+          loadMeta(true, true);
+          loadZh(true);
+        }
       }
-      showToast('已返回原论文 PDF 视图');
+      showToast(wasUserBuild ? '已切回公共论文 PDF 视图' : '已返回原论文 PDF 视图');
     }
 
     async function runBuildDiffPdf(multiAuthor = false) {
@@ -12609,8 +13183,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             return;
           }
           renderTexDiagnostics([], res.warnings || [], res.diagnostics || [], res.log_tail || '', false);
-          await Promise.all([loadMeta(true, false), loadZh(false)]);
-          showToast(`✅ 已保存并编译 (${res.elapsed_sec}s)，左侧 PDF 已实时刷新`);
+          if (res.isolated && Array.isArray(res.pages) && res.pages.length && typeof enterUserBuildPdfMode === 'function') {
+            enterUserBuildPdfMode(res);
+            showToast(`👤 已独立编译 (${res.elapsed_sec || 0}s，不影响其他协作者)`);
+          } else {
+            await Promise.all([loadMeta(true, false), loadZh(false)]);
+            showToast(`✅ 已保存并编译 (${res.elapsed_sec}s)，左侧 PDF 已实时刷新`);
+          }
         } else if (savedOk) {
           showToast(`✅ 已保存 ${st.texRel}（按 Ctrl+Enter 可立即编译刷新 PDF）`);
         } else {
@@ -13617,6 +14196,48 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     });
     if (openPaperPickerBtn) {
       openPaperPickerBtn.onclick = () => showEmptyGuide();
+    }
+    if (projectSearchInput) {
+      projectSearchInput.addEventListener('input', () => renderProjectPickerLists());
+    }
+    if (autoSwitchWorkspaceChk) {
+      autoSwitchWorkspaceChk.checked = Boolean(projectPickerState.autoSwitchByWorkspace);
+      autoSwitchWorkspaceChk.addEventListener('change', () => {
+        projectPickerState.autoSwitchByWorkspace = Boolean(autoSwitchWorkspaceChk.checked);
+        safeStorageSet('paper_auto_ws_switch', projectPickerState.autoSwitchByWorkspace ? '1' : '0');
+        showToast(projectPickerState.autoSwitchByWorkspace ? '📁 已开启随工作区自动切换论文' : '已关闭随工作区自动切换论文');
+      });
+    }
+    if (projectShowAllPdfsChk) {
+      projectShowAllPdfsChk.addEventListener('change', () => {
+        projectPickerState.includeAllPdfs = Boolean(projectShowAllPdfsChk.checked);
+        loadProjectCatalog({ silent: false });
+      });
+    }
+    if (projectRefreshBtn) {
+      projectRefreshBtn.onclick = () => loadProjectCatalog({ silent: false });
+    }
+    if (projectAddRootBtn && projectAddRootInput) {
+      const doAddRoot = async () => {
+        const raw = projectAddRootInput.value.trim();
+        if (!raw) return;
+        const res = await loadProjectCatalog({ addRoot: raw, silent: false });
+        if (res && res.ok) {
+          projectAddRootInput.value = '';
+          showToast(`✅ 已添加项目根目录：${raw}`);
+        }
+      };
+      projectAddRootBtn.onclick = doAddRoot;
+      projectAddRootInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); doAddRoot(); }
+      });
+    }
+    if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
+      let firstWs = true;
+      window.sidecar.onWorkspaceChange((uris) => {
+        handleWorkspaceUrisChanged(uris, firstWs);
+        firstWs = false;
+      });
     }
     if (guideCloseBtn) {
       guideCloseBtn.onclick = () => hideEmptyGuide();
@@ -15523,6 +16144,166 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    async function collabIsolatedCompile({ cleanCache = false } = {}) {
+      if (!texTextarea || texCompiling) return;
+      if (!collabState.connected || !collabState.apiBase) return;
+      const isDraft = typeof collabIsDraftMode === 'function' && collabIsDraftMode();
+      if (isDraft) {
+        await collabSaveDraftNow(true);
+      } else if (typeof collabFlushNow === 'function') {
+        collabFlushNow();
+      }
+      const activeRel = (currentTex && (currentTex.tex_rel || currentTex.tex)) || undefined;
+      const chosenEngine = (texEngineSelect && texEngineSelect.value) ? texEngineSelect.value : (texEngine || 'auto');
+      texCompiling = true;
+      liveDot.classList.add('updating');
+      updateTexStatusHeader();
+      showToast(`👤 正在个人隔离沙箱中${cleanCache ? '清缓存重编' : '增量独立编译'}（不影响其他协作者）...`);
+      try {
+        const res = await collabProxyRequest(collabState.apiBase + '/compile', {
+          method: 'POST',
+          payload: {
+            action: 'compile',
+            user: collabState.user,
+            tex_rel: activeRel,
+            content: !isDraft && texDirty ? texTextarea.value : undefined,
+            expected_mtime: currentTex ? (currentTex.mtime || undefined) : undefined,
+            force: Boolean(texConflictPending),
+            engine: chosenEngine,
+            run_bibtex: 'auto',
+            clean_cache: Boolean(cleanCache),
+            use_draft_overlay: isDraft,
+          },
+          timeout: 115,
+        });
+        if (res && res.busy) {
+          showToast(res.error || '⏳ 你的上一次独立编译仍在进行中，请稍候…');
+          return;
+        }
+        if (res && res.conflict) {
+          texConflictPending = true;
+          updateTexStatusHeader();
+          showToast(res.error || '磁盘文件已变动，请先确认覆盖或重读');
+          return;
+        }
+        if (!res || !res.ok) {
+          renderTexDiagnostics(res?.errors || [{ line: null, message: res?.error || '独立编译失败' }], [], null, res?.log_tail || '', true);
+          showToast('个人独立编译失败: ' + (res?.error || '请查看日志（不影响其他协作者）'));
+          return;
+        }
+        texDirty = false;
+        texConflictPending = false;
+        renderTexDiagnostics([], [], [], res.log_tail || '', false);
+        if (Array.isArray(res.pages) && res.pages.length) {
+          enterUserBuildPdfMode(res);
+        }
+        const cacheTag = res.cache_hit ? '增量缓存' : '首次构建';
+        const pubTag = res.published_shared ? '已同步公共稿' : '不影响他人';
+        showToast(`✅ 个人独立编译完成 (${res.elapsed_sec || 0}s · ${cacheTag} · ${pubTag})`);
+      } catch (e) {
+        showToast('个人独立编译异常: ' + (e?.message || e));
+      } finally {
+        texCompiling = false;
+        setTimeout(() => liveDot.classList.remove('updating'), 350);
+        updateTexStatusHeader();
+      }
+    }
+
+    function enterUserBuildPdfMode(info) {
+      if (!info || !Array.isArray(info.pages) || !info.pages.length) return;
+      const keepPg = Math.max(1, Math.min(info.pages.length, currentPage || 1));
+      const prevPg = (diffPdfState && diffPdfState.prevPage) ? diffPdfState.prevPage : keepPg;
+      diffPdfState = { ...info, active: true, isUserBuild: true, prevPage: prevPg };
+      if (diffPdfBanner && diffPdfBannerText) {
+        const modeTag = info.published_shared ? '已同步公共 PDF' : '独立视图（不影响他人）';
+        const cacheTag = info.cache_hit ? '增量' : '全量';
+        diffPdfBannerText.textContent = `👤 个人独立编译 (${info.user || collabState.user} · ${info.pages.length} 页 · ${info.elapsed_sec || 0}s · ${cacheTag} · ${modeTag})`;
+        diffPdfBanner.classList.add('open');
+      }
+      if (publishSharedPdfBtn) {
+        publishSharedPdfBtn.style.display = info.published_shared ? 'none' : 'inline-flex';
+      }
+      if (cleanCacheRecompileBtn) {
+        cleanCacheRecompileBtn.style.display = 'inline-flex';
+      }
+      if (exitDiffPdfBtn) {
+        exitDiffPdfBtn.textContent = '📄 切回公共 PDF';
+      }
+
+      const w = computePageWidth();
+      if (IS_MCP_APP) revokeAllBlobUrls();
+      viewerInner.textContent = '';
+      pageCountEl.textContent = info.pages.length;
+      pageInput.max = info.pages.length;
+      const uName = info.user || collabState.user || 'Collaborator';
+      info.pages.forEach((p, i) => {
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        card.dataset.page = String(i + 1);
+        card.dataset.pw = String(p.w || 612);
+        card.dataset.ph = String(p.h || 792);
+        card.style.width = w + 'px';
+        card.style.setProperty('--page-scale', (w / (p.w || 612)).toFixed(5));
+        card.style.aspectRatio = `${p.w || 612} / ${p.h || 792}`;
+        const img = document.createElement('img');
+        img.draggable = false;
+        img.alt = `User Build Page ${i + 1}`;
+        const badge = document.createElement('div');
+        badge.className = 'page-badge';
+        badge.textContent = `MY BUILD ${i + 1} / ${info.pages.length}`;
+        card.appendChild(img);
+        card.appendChild(badge);
+        card.addEventListener('dblclick', (ev) => {
+          const rect = card.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+          const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+          runSynctexInverse(i + 1, nx * (p.w || 612), ny * (p.h || 792), nx, ny);
+        });
+        viewerInner.appendChild(card);
+
+        const svgUrl = `${collabState.apiBase}/user_pdf/page/${i}.svg?user=${encodeURIComponent(uName)}&v=${encodeURIComponent(info.pdf_mtime || Date.now())}`;
+        collabProxyRequest(svgUrl, { method: 'GET', timeout: 30 })
+          .then(async (sc) => {
+            let svgText = sc && sc.svg ? sc.svg : '';
+            if (!svgText && sc && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
+              svgText = await decodeGzipBase64ToText(sc.svg_gz_b64);
+            }
+            if (svgText) {
+              const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+              const u = URL.createObjectURL(blob);
+              if (typeof activeBlobUrls !== 'undefined') activeBlobUrls.add(u);
+              img.src = u;
+            }
+          })
+          .catch(() => {});
+      });
+      requestAnimationFrame(() => jumpToPage(keepPg));
+    }
+
+    async function collabPublishSharedPdf() {
+      if (!collabState.connected || !collabState.apiBase) return;
+      try {
+        const res = await collabProxyRequest(collabState.apiBase + '/compile', {
+          method: 'POST',
+          payload: { action: 'publish_shared', user: collabState.user },
+          timeout: 15,
+        });
+        if (res && res.ok) {
+          if (diffPdfState && diffPdfState.isUserBuild) diffPdfState.published_shared = true;
+          if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+          showToast('📤 已将你的独立编译 PDF 发布为房间公共 PDF');
+        } else {
+          showToast('发布公共 PDF 失败: ' + (res?.error || 'unknown error'));
+        }
+      } catch (e) {
+        showToast('发布公共 PDF 异常: ' + (e?.message || e));
+      }
+    }
+
+    if (publishSharedPdfBtn) publishSharedPdfBtn.onclick = () => collabPublishSharedPdf();
+    if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.onclick = () => collabIsolatedCompile({ cleanCache: true });
+
     async function collabCompileDraftPreview() {
       if (!texTextarea || texCompiling) return;
       texCompiling = true;
@@ -15783,10 +16564,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           applyAuthorEditsPayload(msg.edits);
         }
       } else if (type === 'pdf_updated') {
-        if (!diffPdfState || !diffPdfState.active) {
+        if (diffPdfState && diffPdfState.active && diffPdfState.isUserBuild) {
+          if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '🔔 切回公共 PDF（已更新）';
+          showToast(`🔔 ${msg.by || '协作者'} 已发布最新公共 PDF（你当前在个人独立编译视图，不受打断）`);
+        } else if (!diffPdfState || !diffPdfState.active) {
           loadMeta(true, true);
           loadZh(true);
-          showToast('📄 协作者已完成重新编译，左侧 PDF 已自动刷新');
+          showToast(`📄 ${msg.by || '协作者'} 已更新公共 PDF，左侧画面已自动刷新`);
         }
       } else if (type === 'error' && msg.message) {
         showToast('协同提示: ' + msg.message);
@@ -16016,7 +16800,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     // to automatically load the host's PDF, Chinese companion, .tex tree & compile
     // directly inside the Sidecar with ZERO git clone!
     let _origLocalCallTool = null;
-    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state']);
+    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_list_projects']);
 
     function uninstallRemoteRoomRpcProxy() {
       if (MCP_BRIDGE && _origLocalCallTool) {
@@ -16578,6 +17362,20 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     default_file=DEFAULT_FILE or None,
                 )
                 self._send_json(200, data)
+            elif parsed.path == "/api/projects":
+                try:
+                    cur_pdf = resolve_pdf(file_param)
+                except Exception:
+                    cur_pdf = None
+                inc_all = qs.get("include_all", ["0"])[0] in ("1", "true", "yes")
+                ws_list = [w for w in qs.get("workspace", []) if w.strip()]
+                data = list_projects_for(
+                    workspace_uris=ws_list or None,
+                    scan_roots=list(_HTTP_SCAN_ROOTS),
+                    current_pdf=cur_pdf,
+                    include_all_pdfs=inc_all,
+                )
+                self._send_json(200, data)
             elif parsed.path == "/api/lan_room":
                 try:
                     pdf_path = resolve_pdf(file_param)
@@ -16640,7 +17438,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/lan_room"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -16801,6 +17599,35 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     rel_path=payload.get("rel_path"),
                     explicit_zh=EXPLICIT_ZH_PATH,
                     default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/projects":
+                add_r = str(payload.get("add_root") or "").strip()
+                rem_r = str(payload.get("remove_root") or "").strip()
+                collab = _require_collab()
+                if add_r:
+                    rp = collab.uri_to_local_path(add_r)
+                    if rp is None or not rp.is_dir():
+                        self._send_json(400, {"ok": False, "error": f"目录不存在: {add_r}"})
+                        return
+                    rk = collab.norm_path_key(rp)
+                    if all(collab.norm_path_key(x) != rk for x in _HTTP_SCAN_ROOTS):
+                        _HTTP_SCAN_ROOTS.append(str(rp))
+                if rem_r:
+                    rk = collab.norm_path_key(rem_r)
+                    _HTTP_SCAN_ROOTS[:] = [x for x in _HTTP_SCAN_ROOTS if collab.norm_path_key(x) != rk]
+                try:
+                    cur_pdf = resolve_pdf(file_param)
+                except Exception:
+                    cur_pdf = None
+                ws_uris = payload.get("workspace_uris") if isinstance(payload.get("workspace_uris"), list) else None
+                out = list_projects_for(
+                    workspace_uris=ws_uris,
+                    scan_roots=list(_HTTP_SCAN_ROOTS),
+                    current_pdf=cur_pdf,
+                    include_all_pdfs=bool(payload.get("include_all_pdfs")),
                 )
                 self._send_json(200, out)
                 return

@@ -1913,7 +1913,7 @@ def manage_lan_room(
 
 
 _COLLAB_PROXY_PATH_RE = re.compile(
-    r"^/r/[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|edits|draft_preview/page/\d+\.svg))$"
+    r"^/r/[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|edits|compile|user_synctex|(?:draft_preview|user_pdf)/page/\d+\.svg))$"
 )
 
 
@@ -2117,3 +2117,568 @@ def collab_http_proxy(
         return {"ok": False, "status": exc.code, "data": data, "error": str(data.get("error") or exc)}
     except Exception as exc:
         return {"ok": False, "status": 0, "data": {}, "error": f"无法连接协同房间: {exc}"}
+
+
+# =============================================================================
+# 5. Project-Based Paper Discovery & Workspace Catalog (v0.8.0)
+# =============================================================================
+
+_ALWAYS_SKIP_SCAN_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".conda",
+    ".paper_viewer", ".harness", ".cache", "dist", "build_cache", "datasets", "data",
+    "checkpoints", "weights", "wandb", "logs", "results", "raw-results", "snapshot",
+    "outputs", "runs", ".idea", ".vscode", ".mypy_cache", ".pytest_cache",
+})
+_NON_MANUSCRIPT_DIR_HINTS = (
+    "ref_papers", "references", "refs", "literature", "related_papers", "related", "realted",
+    "figures", "figs", "fig", "images", "img", "plots", "assets", "samples", "templates",
+    "archive", "archives", "backup", "backups", "old", "tmp", "temp",
+    "icml中稿版参考", "绘图", "历史归档", "参考论文",
+)
+_SAMPLE_PDF_NAME_RE = re.compile(
+    r"(?:bare_jrnl|how-to|sample\d*|template|instructions|readme)",
+    re.IGNORECASE,
+)
+_PAPER_SUBDIR_NAMES = frozenset({
+    "paper", "papers", "manuscript", "manuscripts", "latex", "tex",
+    "doc", "docs", "output", "build", "submission", "draft", "drafts",
+})
+_FIG_PDF_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(fig(?:ure)?\d*|architecture|overview|pipeline|diagram|plot|chart|banner|logo)(?:[_\-\s.]|$)",
+    re.IGNORECASE,
+)
+
+
+def uri_to_local_path(raw: str | Path | None) -> Path | None:
+    """Convert a local filesystem path or `file://` URI (including percent-encoded UTF-8) into a resolved Path."""
+    if raw is None:
+        return None
+    if isinstance(raw, Path):
+        try:
+            return raw.expanduser().resolve()
+        except OSError:
+            return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.lower().startswith("file://"):
+        import urllib.parse
+        parsed = urllib.parse.urlparse(s)
+        p_str = urllib.parse.unquote(parsed.path or "")
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            # UNC path or file://c:/... quirk
+            if len(parsed.netloc) == 2 and parsed.netloc[1] == ":":
+                p_str = f"{parsed.netloc}{p_str}"
+            else:
+                p_str = f"//{parsed.netloc}{p_str}"
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", p_str):
+            p_str = p_str[1:]
+        s = p_str
+    try:
+        return Path(s).expanduser().resolve()
+    except OSError:
+        return None
+
+
+def norm_path_key(p: Path | str) -> str:
+    try:
+        s = str(Path(p).resolve())
+    except OSError:
+        s = str(p)
+    return os.path.normcase(s).rstrip("\\/")
+
+
+def _is_path_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _is_safe_auto_parent_root(parent: Path) -> bool:
+    """Only auto-infer a parent folder as a multi-project container if it is neither root/home nor huge."""
+    try:
+        rp = parent.resolve()
+        if rp == rp.parent:
+            return False
+        home = Path.home().resolve()
+        if rp == home or _is_path_within(home, rp):
+            return False
+        if not rp.is_dir():
+            return False
+        subdirs = [d for d in rp.iterdir() if d.is_dir() and not d.name.startswith(".")]
+        return 2 <= len(subdirs) <= 60
+    except OSError:
+        return False
+
+
+def infer_project_root_for_pdf(
+    pdf_path: Path | str,
+    *,
+    workspace_paths: list[Path] | None = None,
+    scan_roots: list[Path] | None = None,
+) -> Path:
+    """Infer the canonical project root directory owning a given manuscript PDF."""
+    p = Path(pdf_path).resolve()
+    start_dir = p.parent if p.suffix.lower() == ".pdf" or p.is_file() else p
+
+    # 1. Deepest matching active workspace
+    ws_matches = [w.resolve() for w in (workspace_paths or []) if w.is_dir() and _is_path_within(start_dir, w)]
+    if ws_matches:
+        ws_matches.sort(key=lambda w: len(w.parts), reverse=True)
+        return ws_matches[0]
+
+    # 2. Immediate child folder under any known multi-project scan root (e.g. G:\科研项目\<Project>)
+    for root in (scan_roots or []):
+        try:
+            rr = root.resolve()
+            rel = start_dir.relative_to(rr)
+            if rel.parts:
+                cand = rr / rel.parts[0]
+                if cand.is_dir():
+                    return cand
+        except ValueError:
+            continue
+
+    # 3. Walk up looking for project markers (.harness, AGENTS.md, monitor.toml, .git)
+    cur = start_dir
+    home = None
+    try:
+        home = Path.home().resolve()
+    except OSError:
+        home = None
+    for _ in range(7):
+        if cur == cur.parent or (home is not None and cur == home):
+            break
+        if any((cur / marker).exists() for marker in (".harness", "AGENTS.md", "monitor.toml", ".git")):
+            return cur
+        cur = cur.parent
+
+    # 4. Peel common paper subdirectory names (paper/, manuscript/, *_tex/, etc.)
+    cur = start_dir
+    for _ in range(3):
+        nm = cur.name.lower()
+        if cur.parent != cur and (nm in _PAPER_SUBDIR_NAMES or nm.endswith("_tex") or nm.endswith("-tex")):
+            cur = cur.parent
+        else:
+            break
+    return cur
+
+
+def _read_companion_title_quick(pdf_path: Path) -> tuple[str, str]:
+    """Quickly check for a companion *_zh.json and extract (zh_path, title_zh) without heavy parsing."""
+    candidates = [
+        pdf_path.parent / ".paper_viewer" / f"{pdf_path.stem}_zh.json",
+        pdf_path.parent / f"{pdf_path.stem}_zh.json",
+    ]
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            if cand.stat().st_size > 8 * 1024 * 1024:
+                return str(cand.resolve()), ""
+            raw = json.loads(cand.read_text(encoding="utf-8-sig"))
+            title = str(raw.get("title_zh") or "").strip() if isinstance(raw, dict) else ""
+            return str(cand.resolve()), title
+        except Exception:
+            return str(cand.resolve()), ""
+    return "", ""
+
+
+def discover_project_papers(
+    project_root: Path | str,
+    *,
+    include_all_pdfs: bool = False,
+    max_depth: int = 6,
+    max_dirs: int = 110,
+    max_pdfs: int = 40,
+) -> list[dict[str, Any]]:
+    """Fast, bounded scan of manuscript PDFs inside a single project folder, ranking primary drafts first."""
+    root = Path(project_root).resolve()
+    if not root.is_dir():
+        return []
+
+    found: list[dict[str, Any]] = []
+    dirs_visited = 0
+    root_depth = len(root.parts)
+
+    for dirpath, dirnames, filenames in os.walk(str(root)):
+        dirs_visited += 1
+        if dirs_visited > max_dirs:
+            break
+        cur = Path(dirpath)
+        depth = len(cur.parts) - root_depth
+
+        # Prune subdirectories in-place
+        kept_dirs: list[str] = []
+        if depth < max_depth:
+            for d in sorted(dirnames):
+                dl = d.lower()
+                if dl.startswith(".") or dl in _ALWAYS_SKIP_SCAN_DIRS:
+                    continue
+                if not include_all_pdfs:
+                    if dl.startswith("99_") or any(h in dl for h in _NON_MANUSCRIPT_DIR_HINTS):
+                        continue
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        tex_stems = {Path(fn).stem.lower() for fn in filenames if fn.lower().endswith(".tex")}
+        has_any_tex_in_dir = bool(tex_stems)
+
+        for fn in sorted(filenames):
+            if not fn.lower().endswith(".pdf"):
+                continue
+            fl = fn.lower()
+            if not include_all_pdfs:
+                if fl.endswith("_diff.pdf") or fl in ("preview.pdf", "diff_build.pdf"):
+                    continue
+            fp = cur / fn
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if st.st_size < 1024:
+                continue
+
+            stem_l = fp.stem.lower()
+            has_same_tex = stem_l in tex_stems
+            zh_path, title_zh = _read_companion_title_quick(fp)
+            has_zh = bool(zh_path)
+            rel_posix = fp.relative_to(root).as_posix()
+            parent_l = cur.name.lower()
+            in_paper_dir = (
+                depth == 0
+                or parent_l in _PAPER_SUBDIR_NAMES
+                or parent_l.endswith("_tex")
+                or parent_l.endswith("-tex")
+                or "/paper/" in f"/{rel_posix.lower()}"
+                or "/manuscript/" in f"/{rel_posix.lower()}"
+            )
+            looks_like_fig = bool(_FIG_PDF_NAME_RE.search(fp.name)) and not has_same_tex and not has_zh
+            if looks_like_fig and not include_all_pdfs:
+                continue
+            looks_like_sample = bool(_SAMPLE_PDF_NAME_RE.search(fp.name)) and not has_zh
+
+            is_primary = bool((has_same_tex or has_zh or (has_any_tex_in_dir and in_paper_dir)) and not looks_like_sample)
+            found.append({
+                "pdf_path": str(fp.resolve()),
+                "file": fp.name,
+                "rel_path": rel_posix,
+                "paper_dir": str(cur.resolve()),
+                "zh_path": zh_path,
+                "title_zh": title_zh,
+                "has_tex": has_same_tex or has_any_tex_in_dir,
+                "has_same_tex": has_same_tex,
+                "has_zh": has_zh,
+                "is_primary": is_primary,
+                "depth": depth,
+                "mtime": st.st_mtime,
+                "mtime_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+            })
+            if len(found) >= max_pdfs * 2:
+                break
+
+    found.sort(
+        key=lambda x: (
+            not x["has_same_tex"],
+            not x["has_zh"],
+            not x["is_primary"],
+            x["depth"],
+            -x["mtime"],
+            x["rel_path"].lower(),
+        )
+    )
+    if not include_all_pdfs and any(x["is_primary"] for x in found):
+        # Keep all primary manuscripts + up to 5 recent secondary PDFs
+        prim = [x for x in found if x["is_primary"]]
+        sec = [x for x in found if not x["is_primary"]][:5]
+        found = prim + sec
+    return found[:max_pdfs]
+
+
+def list_projects_catalog(
+    *,
+    workspace_uris: list[str] | None = None,
+    recent_papers: list[dict[str, Any]] | None = None,
+    project_last_paper: dict[str, dict[str, Any]] | None = None,
+    scan_roots: list[str] | None = None,
+    current_pdf: str | Path | None = None,
+    include_all_pdfs: bool = False,
+) -> dict[str, Any]:
+    """Aggregate research projects and their papers from active workspaces, history, and sibling project roots."""
+    workspace_dirs: list[Path] = []
+    seen_ws: set[str] = set()
+    for raw in (workspace_uris or []):
+        lp = uri_to_local_path(raw)
+        if lp is not None and lp.is_dir():
+            k = norm_path_key(lp)
+            if k not in seen_ws:
+                seen_ws.add(k)
+                workspace_dirs.append(lp)
+
+    user_scan_roots: list[Path] = []
+    seen_sr: set[str] = set()
+    for raw in (scan_roots or []):
+        lp = uri_to_local_path(raw)
+        if lp is not None and lp.is_dir():
+            k = norm_path_key(lp)
+            if k not in seen_sr:
+                seen_sr.add(k)
+                user_scan_roots.append(lp)
+
+    auto_scan_roots: list[Path] = []
+    def _maybe_add_auto_parent(proj_dir: Path) -> None:
+        parent = proj_dir.parent
+        if _is_safe_auto_parent_root(parent):
+            pk = norm_path_key(parent)
+            if pk not in seen_sr:
+                seen_sr.add(pk)
+                auto_scan_roots.append(parent)
+
+    for wd in workspace_dirs:
+        _maybe_add_auto_parent(wd)
+
+    all_scan_roots = user_scan_roots + auto_scan_roots
+
+    cur_pdf_path = uri_to_local_path(current_pdf)
+    cur_pdf_key = norm_path_key(cur_pdf_path) if cur_pdf_path else ""
+    if cur_pdf_path and not workspace_dirs:
+        cur_proj_guess = infer_project_root_for_pdf(cur_pdf_path, scan_roots=all_scan_roots)
+        _maybe_add_auto_parent(cur_proj_guess)
+        all_scan_roots = user_scan_roots + auto_scan_roots
+
+    # Index history records by normalized pdf_path and project_root
+    recent_by_pdf: dict[str, dict[str, Any]] = {}
+    for rp in (recent_papers or []):
+        if isinstance(rp, dict) and rp.get("pdf_path"):
+            recent_by_pdf[norm_path_key(rp["pdf_path"])] = rp
+
+    last_by_proj: dict[str, dict[str, Any]] = {}
+    for pk_raw, entry in (project_last_paper or {}).items():
+        if isinstance(entry, dict) and entry.get("pdf_path"):
+            last_by_proj[norm_path_key(pk_raw)] = entry
+
+    # Collect candidate projects (key -> metadata)
+    proj_map: dict[str, dict[str, Any]] = {}
+
+    def _register_project(root_dir: Path, *, is_ws: bool = False, from_history: bool = False) -> dict[str, Any]:
+        rk = norm_path_key(root_dir)
+        rec = proj_map.get(rk)
+        if rec is None:
+            rec = {
+                "key": rk,
+                "name": root_dir.name or str(root_dir),
+                "root": str(root_dir.resolve()),
+                "is_current_workspace": is_ws,
+                "is_active": False,
+                "from_history": from_history,
+                "last_opened_at": "",
+                "last_pdf": "",
+                "papers_by_key": {},
+            }
+            proj_map[rk] = rec
+        else:
+            if is_ws:
+                rec["is_current_workspace"] = True
+            if from_history:
+                rec["from_history"] = True
+        return rec
+
+    for wd in workspace_dirs:
+        _register_project(wd, is_ws=True)
+
+    # Register projects from current PDF + history
+    if cur_pdf_path and cur_pdf_path.is_file():
+        cp_root = infer_project_root_for_pdf(cur_pdf_path, workspace_paths=workspace_dirs, scan_roots=all_scan_roots)
+        _maybe_add_auto_parent(cp_root)
+        all_scan_roots = user_scan_roots + auto_scan_roots
+        prec = _register_project(cp_root, from_history=True)
+        prec["is_active"] = True
+
+    for rp in (recent_papers or []):
+        if not isinstance(rp, dict) or not rp.get("pdf_path"):
+            continue
+        pp = uri_to_local_path(rp["pdf_path"])
+        if pp is None or not pp.is_file():
+            continue
+        pr = infer_project_root_for_pdf(pp, workspace_paths=workspace_dirs, scan_roots=all_scan_roots)
+        _maybe_add_auto_parent(pr)
+        all_scan_roots = user_scan_roots + auto_scan_roots
+        prec = _register_project(pr, from_history=True)
+        op_at = str(rp.get("opened_at") or "")
+        if op_at > prec["last_opened_at"]:
+            prec["last_opened_at"] = op_at
+        if not prec["last_pdf"]:
+            prec["last_pdf"] = str(pp)
+
+    for pk_raw, entry in (project_last_paper or {}).items():
+        if not isinstance(entry, dict) or not entry.get("pdf_path"):
+            continue
+        pr_path = uri_to_local_path(pk_raw)
+        pp = uri_to_local_path(entry["pdf_path"])
+        if pp is None or not pp.is_file():
+            continue
+        pr = pr_path if (pr_path is not None and pr_path.is_dir()) else infer_project_root_for_pdf(
+            pp, workspace_paths=workspace_dirs, scan_roots=all_scan_roots
+        )
+        prec = _register_project(pr, from_history=True)
+        prec["last_pdf"] = str(pp)
+        op_at = str(entry.get("opened_at") or "")
+        if op_at > prec["last_opened_at"]:
+            prec["last_opened_at"] = op_at
+
+    # Discover sibling projects under all scan roots
+    for sr in all_scan_roots:
+        try:
+            children = sorted(sr.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            cl = child.name.lower()
+            if cl in _ALWAYS_SKIP_SCAN_DIRS or cl.startswith("99_") or any(h in cl for h in ("archive", "归档", "backup")):
+                continue
+            _register_project(child)
+
+    # Scan papers for every candidate project and merge remembered metadata
+    projects_out: list[dict[str, Any]] = []
+    for prec in proj_map.values():
+        root_p = Path(prec["root"])
+        discovered = discover_project_papers(root_p, include_all_pdfs=include_all_pdfs)
+        papers_by_key: dict[str, dict[str, Any]] = {}
+        for item in discovered:
+            pk = norm_path_key(item["pdf_path"])
+            papers_by_key[pk] = item
+
+        # Ensure any remembered/recent/current PDF belonging to this project is always present & enriched
+        for rp in (recent_papers or []):
+            if not isinstance(rp, dict) or not rp.get("pdf_path"):
+                continue
+            pp = uri_to_local_path(rp["pdf_path"])
+            if pp is None or not pp.is_file():
+                continue
+            if norm_path_key(infer_project_root_for_pdf(pp, workspace_paths=workspace_dirs, scan_roots=all_scan_roots)) != prec["key"]:
+                continue
+            pk = norm_path_key(pp)
+            if pk not in papers_by_key:
+                rel = pp.relative_to(root_p).as_posix() if _is_path_within(pp, root_p) else pp.name
+                papers_by_key[pk] = {
+                    "pdf_path": str(pp),
+                    "file": pp.name,
+                    "rel_path": rel,
+                    "paper_dir": str(pp.parent),
+                    "zh_path": str(rp.get("zh_path") or ""),
+                    "title_zh": str(rp.get("title_zh") or ""),
+                    "has_tex": pp.with_suffix(".tex").is_file(),
+                    "has_same_tex": pp.with_suffix(".tex").is_file(),
+                    "has_zh": bool(rp.get("zh_path")),
+                    "is_primary": True,
+                    "depth": rel.count("/"),
+                    "mtime": pp.stat().st_mtime,
+                    "mtime_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(pp.stat().st_mtime)),
+                }
+
+        saved_last = last_by_proj.get(prec["key"])
+        saved_last_key = norm_path_key(saved_last["pdf_path"]) if saved_last else ""
+        if saved_last and saved_last_key:
+            prec["last_pdf"] = str(saved_last["pdf_path"])
+
+        merged_papers: list[dict[str, Any]] = []
+        for pk, item in papers_by_key.items():
+            rp = recent_by_pdf.get(pk)
+            if rp:
+                if rp.get("zh_path") and Path(rp["zh_path"]).is_file():
+                    item["zh_path"] = str(rp["zh_path"])
+                    item["has_zh"] = True
+                if rp.get("title_zh") and not item.get("title_zh"):
+                    item["title_zh"] = str(rp["title_zh"])
+                item["opened_at"] = str(rp.get("opened_at") or "")
+            else:
+                item["opened_at"] = ""
+            if saved_last and pk == saved_last_key:
+                if saved_last.get("zh_path") and Path(saved_last["zh_path"]).is_file():
+                    item["zh_path"] = str(saved_last["zh_path"])
+                    item["has_zh"] = True
+                if saved_last.get("title_zh") and not item.get("title_zh"):
+                    item["title_zh"] = str(saved_last["title_zh"])
+                if saved_last.get("opened_at") and not item.get("opened_at"):
+                    item["opened_at"] = str(saved_last["opened_at"])
+            item["is_last"] = bool(saved_last_key and pk == saved_last_key)
+            item["is_active"] = bool(cur_pdf_key and pk == cur_pdf_key)
+            if item["is_active"]:
+                prec["is_active"] = True
+            merged_papers.append(item)
+
+        # Keep empty folder ONLY if it is the current active workspace or active project
+        if not merged_papers and not prec["is_current_workspace"] and not prec["is_active"]:
+            continue
+
+        merged_papers.sort(
+            key=lambda x: (
+                not x["is_active"],
+                not x["is_last"],
+                not bool(x.get("opened_at")),
+                not x["has_same_tex"],
+                not x["has_zh"],
+                not x["is_primary"],
+                x["depth"],
+                -x["mtime"],
+            )
+        )
+        projects_out.append({
+            "id": prec["key"],
+            "name": prec["name"],
+            "root": prec["root"],
+            "is_current_workspace": prec["is_current_workspace"],
+            "is_active": prec["is_active"],
+            "last_opened_at": prec["last_opened_at"],
+            "last_pdf": prec["last_pdf"],
+            "paper_count": len(merged_papers),
+            "papers": merged_papers,
+        })
+
+    projects_out.sort(
+        key=lambda p: (
+            not p["is_current_workspace"],
+            not p["is_active"],
+            not bool(p["last_opened_at"]),
+            "" if not p["last_opened_at"] else "",
+            -p["paper_count"],
+            p["name"].lower(),
+        )
+    )
+    # Secondary stable sort for recently-opened projects by descending timestamp
+    ws_or_act = [p for p in projects_out if p["is_current_workspace"] or p["is_active"]]
+    recent_projs = sorted(
+        [p for p in projects_out if not (p["is_current_workspace"] or p["is_active"]) and p["last_opened_at"]],
+        key=lambda p: p["last_opened_at"],
+        reverse=True,
+    )
+    other_projs = [
+        p for p in projects_out
+        if not (p["is_current_workspace"] or p["is_active"]) and not p["last_opened_at"]
+    ]
+    projects_out = ws_or_act + recent_projs + other_projs
+
+    # Determine recommended paper for the active workspace (for workspace-change auto-switch)
+    recommended_paper: dict[str, Any] | None = None
+    active_ws_proj = next((p for p in projects_out if p["is_current_workspace"]), None)
+    if active_ws_proj and active_ws_proj["papers"]:
+        recommended_paper = active_ws_proj["papers"][0]
+
+    active_proj = next((p for p in projects_out if p["is_active"]), None) or active_ws_proj
+    return {
+        "ok": True,
+        "workspace_roots": [str(w) for w in workspace_dirs],
+        "scan_roots": [
+            {"path": str(r), "auto": False} for r in user_scan_roots
+        ] + [
+            {"path": str(r), "auto": True} for r in auto_scan_roots
+        ],
+        "active_project_root": active_proj["root"] if active_proj else "",
+        "active_project_name": active_proj["name"] if active_proj else "",
+        "recommended_paper": recommended_paper,
+        "projects": projects_out,
+    }

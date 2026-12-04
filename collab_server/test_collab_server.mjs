@@ -21,7 +21,7 @@ import {
   updateLineAttributionForOp,
 } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
-import { buildSandboxCommand } from './sandbox_compiler.mjs';
+import { buildSandboxCommand, CompileScheduler, safeUserSlug } from './sandbox_compiler.mjs';
 import { startCollabServer } from './server.mjs';
 import { attachWebSocketServer, connectWebSocket } from './ws_lite.mjs';
 
@@ -314,6 +314,39 @@ test('rooms & sandbox_compiler: enforces strict RBAC, path confinement, and sand
   }
 });
 
+test('sandbox_compiler: safeUserSlug isolates Unicode names and CompileScheduler enforces single-flight & concurrency cap', async () => {
+  const s1 = safeUserSlug('张三');
+  const s2 = safeUserSlug('李四');
+  assert.notEqual(s1, s2, 'Distinct Chinese collaborator names must never collide to the same build dir');
+  assert.match(s1, /^[a-z0-9._-]+$/);
+
+  const sched = new CompileScheduler({ maxConcurrent: 2 });
+  let activeNow = 0;
+  let maxSeen = 0;
+  const makeJob = (ms, tag) => async () => {
+    activeNow += 1;
+    maxSeen = Math.max(maxSeen, activeNow);
+    await new Promise((r) => setTimeout(r, ms));
+    activeNow -= 1;
+    return { ok: true, tag };
+  };
+
+  // Same user concurrent burst -> second call gets busy:true immediately
+  const pAlice1 = sched.schedule('r1', 'Alice', makeJob(80, 'a1'));
+  const pAliceDup = sched.schedule('r1', 'Alice', makeJob(10, 'a2'));
+  const pBob = sched.schedule('r1', 'Bob', makeJob(80, 'b1'));
+  const pCarol = sched.schedule('r1', 'Carol', makeJob(40, 'c1'));
+
+  const [rA1, rADup, rB, rC] = await Promise.all([pAlice1, pAliceDup, pBob, pCarol]);
+  assert.equal(rA1.ok, true);
+  assert.equal(rADup.ok, false);
+  assert.equal(rADup.busy, true);
+  assert.equal(rB.ok, true);
+  assert.equal(rC.ok, true);
+  assert.equal(maxSeen, 2, 'Global concurrency cap must never exceed maxConcurrent=2');
+  assert.ok(rC.queued_ms >= 30, 'Third parallel user should queue cleanly until a slot frees up');
+});
+
 // ============================================================================
 // 5. Live End-to-End 2-User Concurrent OT + Async Draft + Personal Preview PDF
 // ============================================================================
@@ -346,7 +379,7 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.7.0');
+    assert.equal(health.version, '0.8.0');
     assert.ok(Array.isArray(health.lanIps));
 
     const corsResp = await fetch(`${base}/r/demo/api/draft`, {
@@ -626,6 +659,85 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     const clearedJson = await editorClearResp.json();
     assert.equal((clearedJson.authors || []).length, 0);
     await clearedBroadcastP;
+
+    // 9. v0.8.0 Overleaf-Style Per-User Concurrent Isolated Incremental Compilation + Publish + SyncTeX
+    const viewerCompileResp = await fetch(`${base}/r/demo/api/compile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.viewer },
+      body: JSON.stringify({ action: 'compile', user: 'Reviewer' }),
+    });
+    assert.equal(viewerCompileResp.status, 403);
+
+    if (hasPdflatex) {
+      const sharedBeforeIso = statSync(pdfPath).mtimeMs;
+      // Alice and Bob compile concurrently at the EXACT same instant -> zero file-lock collision!
+      const [aliceBuild, bobBuild] = await Promise.all([
+        fetch(`${base}/r/demo/api/compile`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+          body: JSON.stringify({ action: 'compile', user: 'Alice', engine: 'auto' }),
+        }).then((r) => r.json()),
+        fetch(`${base}/r/demo/api/compile`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+          body: JSON.stringify({ action: 'compile', user: 'Bob', engine: 'auto' }),
+        }).then((r) => r.json()),
+      ]);
+      assert.equal(aliceBuild.ok, true, `Alice isolated build failed: ${aliceBuild.error}`);
+      assert.equal(bobBuild.ok, true, `Bob isolated build failed: ${bobBuild.error}`);
+      assert.equal(aliceBuild.isolated, true);
+      assert.equal(bobBuild.isolated, true);
+      assert.equal(aliceBuild.published_shared, false);
+      assert.equal(bobBuild.published_shared, false);
+      assert.ok(aliceBuild.page_count >= 1);
+      assert.ok(bobBuild.page_count >= 1);
+      // Shared PDF must remain completely untouched until explicitly published!
+      assert.equal(statSync(pdfPath).mtimeMs, sharedBeforeIso);
+      assert.ok(existsSync(join(paperDir, '.paper_viewer', 'collab_builds', 'alice', 'paper.aux')));
+      assert.ok(existsSync(join(paperDir, '.paper_viewer', 'collab_builds', 'bob', 'paper.aux')));
+
+      // Alice 2nd compile reuses warm incremental cache (cache_hit === true)
+      const aliceBuild2 = await fetch(`${base}/r/demo/api/compile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+        body: JSON.stringify({ action: 'compile', user: 'Alice', engine: 'auto' }),
+      }).then((r) => r.json());
+      assert.equal(aliceBuild2.ok, true);
+      assert.equal(aliceBuild2.cache_hit, true);
+
+      // Isolated SVG page render for Alice
+      const uSvg = await fetch(`${base}/r/demo/api/user_pdf/page/0.svg?user=Alice`, {
+        headers: { 'X-Collab-Token': room.tokens.editor },
+      }).then((r) => r.json());
+      assert.ok(uSvg.svg || uSvg.svg_gz_b64);
+
+      // Isolated SyncTeX endpoint works against Alice's build
+      const uSyncResp = await fetch(`${base}/r/demo/api/user_synctex`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+        body: JSON.stringify({ user: 'Alice', direction: 'forward', tex_rel: 'paper.tex', line: 6, col: 1 }),
+      });
+      assert.equal(uSyncResp.status, 200);
+
+      // Clear Alice cache removes .aux/.log cleanly
+      const clrCache = await fetch(`${base}/r/demo/api/compile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+        body: JSON.stringify({ action: 'clear_cache', user: 'Alice' }),
+      }).then((r) => r.json());
+      assert.equal(clrCache.ok, true);
+      assert.ok(clrCache.cleared >= 1);
+
+      // Publish Alice's verified isolated PDF to shared room PDF & broadcast pdf_updated to Bob
+      const pubBroadcastP = waitForWsMessage(wsBob, (m) => m.type === 'pdf_updated' && m.by === 'Alice' && m.shared === true);
+      const pubRes = await fetch(`${base}/r/demo/api/compile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+        body: JSON.stringify({ action: 'publish_shared', user: 'Alice' }),
+      }).then((r) => r.json());
+      assert.equal(pubRes.ok, true);
+      await pubBroadcastP;
+    }
   } finally {
     try { wsAlice?.close(); } catch {}
     try { wsBob?.close(); } catch {}

@@ -25,7 +25,16 @@ import { fileURLToPath } from 'node:url';
 
 import { RoomCollabEngine } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, roleAtLeast, RoomRegistry, safeTokenEqual } from './rooms.mjs';
-import { compileDraftPreviewInSandbox, compileSharedInSandbox } from './sandbox_compiler.mjs';
+import {
+  clearUserCompileCache,
+  compileDraftPreviewInSandbox,
+  CompileScheduler,
+  compileSharedInSandbox,
+  compileUserIsolatedInSandbox,
+  publishUserBuildToShared,
+  safeUserSlug,
+  userBuildDirFor,
+} from './sandbox_compiler.mjs';
 import { attachWebSocketServer } from './ws_lite.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -304,6 +313,7 @@ export async function startCollabServer({
   dataDir = process.env.CHENGMEN_COLLAB_DATA_DIR || join(homedir(), '.chengmen_collab_server'),
   sandboxMode = (process.env.CHENGMEN_COMPILE_SANDBOX || 'local').toLowerCase(),
   dockerImage = process.env.CHENGMEN_TEX_DOCKER_IMAGE || 'chengmen-texlive:latest',
+  maxConcurrentCompiles = parseInt(process.env.CHENGMEN_MAX_CONCURRENT_COMPILES || '2', 10),
   adminToken = process.env.CHENGMEN_ADMIN_TOKEN || randomBytes(20).toString('hex'),
   pythonExe = resolvePythonExe(),
   heartbeatMs = 25000,
@@ -315,6 +325,7 @@ export async function startCollabServer({
   const registry = new RoomRegistry(absDataDir);
   const engines = new Map(); // roomId -> RoomCollabEngine
   const relayClients = new Map(); // clientId -> { room, role, engine, client, ws, queue, lastSeen }
+  const compileScheduler = new CompileScheduler({ maxConcurrent: maxConcurrentCompiles });
   const worker = new PythonMcpWorker({ pythonExe, dataDir: join(absDataDir, 'worker_data') });
 
   const relayReaper = setInterval(() => {
@@ -517,7 +528,7 @@ export async function startCollabServer({
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Collab-Token, X-Admin-Token, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Collab-Token, X-Collab-User, X-Admin-Token, Authorization');
       if (req.method === 'OPTIONS') {
         res.writeHead(204);
         res.end();
@@ -531,7 +542,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.7.0',
+        version: '0.8.0',
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',
@@ -889,7 +900,7 @@ export async function startCollabServer({
         }
         const pageIdx = parseInt(draftSvgMatch[1], 10);
         const user = String(reqUrl.searchParams.get('user') || 'Collaborator').trim();
-        const safeSlug = user.toLowerCase().replace(/[^a-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'anon';
+        const safeSlug = safeUserSlug(user);
         const previewPdf = join(room.paperDir, '.paper_viewer', 'collab_drafts', safeSlug, 'preview.pdf');
         if (!existsSync(previewPdf)) {
           sendJson(res, 404, { ok: false, error: 'Personal draft preview PDF not built yet' });
@@ -901,6 +912,209 @@ export async function startCollabServer({
             arguments: { pdf_path: previewPdf, page_idx: pageIdx },
           }, 30000);
           sendJson(res, 200, svgResp?.result?.structuredContent || {});
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+
+      // 4b. Overleaf-Style Per-User Independent Incremental Compile API (/r/<roomId>/api/compile)
+      if (subPath === '/api/compile') {
+        const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
+        const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
+        const rootStem = basename(room.pdfPath, '.pdf');
+        if (req.method === 'GET') {
+          const user = String(reqUrl.searchParams.get('user') || headerUser || role || 'Collaborator').trim();
+          const uPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
+          const hasPdf = existsSync(uPdf);
+          sendJson(res, 200, {
+            ok: true,
+            user,
+            user_slug: safeUserSlug(user),
+            has_user_pdf: hasPdf,
+            user_pdf_mtime: hasPdf ? statSync(uPdf).mtimeMs / 1000 : null,
+            scheduler: compileScheduler.getStatus(),
+          });
+          return;
+        }
+        if (req.method === 'POST') {
+          if (!roleAtLeast(role, 'editor')) {
+            sendJson(res, 403, { ok: false, error: `Role '${role}' cannot compile (requires 'editor').` });
+            return;
+          }
+          try {
+            const raw = await readBody(req);
+            const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+            const action = String(data.action || 'compile').trim().toLowerCase();
+            const user = String(data.user || headerUser || role || 'Collaborator').trim() || 'Collaborator';
+
+            if (action === 'status') {
+              const uPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
+              const hasPdf = existsSync(uPdf);
+              sendJson(res, 200, {
+                ok: true,
+                user,
+                has_user_pdf: hasPdf,
+                user_pdf_mtime: hasPdf ? statSync(uPdf).mtimeMs / 1000 : null,
+                scheduler: compileScheduler.getStatus(),
+              });
+              return;
+            }
+            if (action === 'clear_cache') {
+              const clr = clearUserCompileCache({ paperDir: room.paperDir, userKey: user });
+              sendJson(res, 200, { ...clr, user });
+              return;
+            }
+            if (action === 'publish_shared') {
+              const pub = publishUserBuildToShared({ paperDir: room.paperDir, rootTexName, userKey: user });
+              if (pub.ok) {
+                engine.broadcast({ type: 'pdf_updated', by: user, role, shared: true, ts: Date.now() });
+              }
+              sendJson(res, pub.ok ? 200 : 400, pub);
+              return;
+            }
+            if (action === 'compile') {
+              // Optionally persist live inline edit before flushing shared OT tree
+              if (typeof data.content === 'string' && !data.use_draft_overlay) {
+                const saveResp = await worker.call('tools/call', {
+                  name: 'app_save_tex',
+                  arguments: {
+                    pdf_path: room.pdfPath,
+                    tex_rel: data.tex_rel || undefined,
+                    content: data.content,
+                    expected_mtime: data.expected_mtime,
+                    force: Boolean(data.force),
+                  },
+                }, 20000);
+                const saveSc = saveResp?.result?.structuredContent;
+                if (saveSc && saveSc.conflict) {
+                  sendJson(res, 409, saveSc);
+                  return;
+                }
+                if (saveSc && saveSc.ok) {
+                  const rel = data.tex_rel || rootTexName;
+                  try {
+                    const synced = engine.syncDocFromDisk(rel, { user });
+                    if (synced) {
+                      engine.broadcast({ type: 'doc_sync', file: rel, rev: synced.rev, content: synced.content, reason: `${user} 保存了源文件` });
+                      engine.broadcast({ type: 'edits_updated', file: rel, edits: engine.getEditsSummary() });
+                    }
+                  } catch {}
+                }
+              }
+              engine.flushAll();
+              const overlay = data.use_draft_overlay ? engine.collectDraftOverlay(user) : new Map();
+              const buildRes = await compileScheduler.schedule(room.roomId, user, () =>
+                compileUserIsolatedInSandbox({
+                  paperDir: room.paperDir,
+                  rootTexName,
+                  userKey: user,
+                  overlayMap: overlay,
+                  engine: String(data.engine || 'auto'),
+                  runBibtex: data.run_bibtex === true || data.run_bibtex === 'true',
+                  cleanCache: Boolean(data.clean_cache),
+                  sandboxMode,
+                  dockerImage,
+                }),
+              );
+              if (buildRes.busy) {
+                sendJson(res, 429, buildRes);
+                return;
+              }
+              if (buildRes.ok && buildRes.pdf_path) {
+                try {
+                  const metaResp = await worker.call('tools/call', {
+                    name: 'app_get_meta',
+                    arguments: { pdf_path: buildRes.pdf_path },
+                  }, 20000);
+                  const metaSc = metaResp?.result?.structuredContent;
+                  if (metaSc && Array.isArray(metaSc.pages)) {
+                    buildRes.pages = metaSc.pages;
+                    buildRes.page_count = metaSc.pages.length;
+                  }
+                } catch {}
+                const shouldPublish = data.publish_shared === true || (role === 'owner' && data.publish_shared !== false && !data.use_draft_overlay);
+                if (shouldPublish) {
+                  const pub = publishUserBuildToShared({ paperDir: room.paperDir, rootTexName, userKey: user });
+                  buildRes.published_shared = Boolean(pub.ok);
+                  if (pub.ok) {
+                    engine.broadcast({ type: 'pdf_updated', by: user, role, shared: true, ts: Date.now() });
+                  }
+                } else {
+                  buildRes.published_shared = false;
+                }
+              }
+              sendJson(res, 200, buildRes);
+              return;
+            }
+            sendJson(res, 400, { ok: false, error: `Unknown compile action: ${action}` });
+          } catch (err) {
+            sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+          }
+          return;
+        }
+      }
+
+      // 4c. Per-User Isolated Compiled PDF SVG Page Endpoint (/r/<roomId>/api/user_pdf/page/<idx>.svg)
+      const userPdfSvgMatch = subPath.match(/^\/api\/user_pdf\/page\/(\d+)\.svg$/);
+      if (req.method === 'GET' && userPdfSvgMatch) {
+        if (!roleAtLeast(role, 'editor')) {
+          sendJson(res, 403, { ok: false, error: 'Forbidden' });
+          return;
+        }
+        const pageIdx = parseInt(userPdfSvgMatch[1], 10);
+        const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
+        const user = String(reqUrl.searchParams.get('user') || headerUser || role || 'Collaborator').trim();
+        const rootStem = basename(room.pdfPath, '.pdf');
+        const userPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
+        if (!existsSync(userPdf)) {
+          sendJson(res, 404, { ok: false, error: 'Personal isolated build PDF not built yet' });
+          return;
+        }
+        try {
+          const svgResp = await worker.call('tools/call', {
+            name: 'app_get_page_svg',
+            arguments: { pdf_path: userPdf, page_idx: pageIdx },
+          }, 30000);
+          sendJson(res, 200, svgResp?.result?.structuredContent || {});
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+
+      // 4d. Per-User Isolated SyncTeX Endpoint (/r/<roomId>/api/user_synctex)
+      if (req.method === 'POST' && subPath === '/api/user_synctex') {
+        if (!roleAtLeast(role, 'editor')) {
+          sendJson(res, 403, { ok: false, error: 'Forbidden' });
+          return;
+        }
+        try {
+          const raw = await readBody(req);
+          const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+          const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
+          const user = String(data.user || headerUser || role || 'Collaborator').trim();
+          const rootStem = basename(room.pdfPath, '.pdf');
+          const userPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
+          if (!existsSync(userPdf)) {
+            sendJson(res, 404, { ok: false, error: 'Personal isolated build PDF not built yet' });
+            return;
+          }
+          const stArgs = {
+            direction: String(data.direction || 'inverse'),
+            pdf_path: userPdf,
+          };
+          if (data.page !== undefined) stArgs.page = data.page;
+          if (data.x !== undefined) stArgs.x = data.x;
+          if (data.y !== undefined) stArgs.y = data.y;
+          if (data.tex_rel !== undefined) stArgs.tex_rel = data.tex_rel;
+          if (data.line !== undefined) stArgs.line = data.line;
+          if (data.col !== undefined) stArgs.col = data.col;
+          const stResp = await worker.call('tools/call', {
+            name: 'app_synctex',
+            arguments: stArgs,
+          }, 15000);
+          sendJson(res, 200, stResp?.result?.structuredContent || { ok: false, error: 'SyncTeX failed' });
         } catch (err) {
           sendJson(res, 500, { ok: false, error: String(err?.message || err) });
         }
@@ -949,10 +1163,12 @@ export async function startCollabServer({
             engine.flushAll();
           }
 
-          // Hardened Docker sandbox compile when sandboxMode === 'docker'
-          if (toolName === 'app_compile_tex' && sandboxMode === 'docker') {
+          // Overleaf-style per-user isolated incremental compile for ALL room `app_compile_tex` calls
+          if (toolName === 'app_compile_tex') {
+            const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
+            const actor = String(body.user || body.author || headerUser || role || 'Collaborator').trim();
             if (typeof check.scopedArgs.content === 'string') {
-              await worker.call('tools/call', {
+              const saveResp = await worker.call('tools/call', {
                 name: 'app_save_tex',
                 arguments: {
                   pdf_path: room.pdfPath,
@@ -962,18 +1178,56 @@ export async function startCollabServer({
                   force: Boolean(check.scopedArgs.force),
                 },
               }, 20000);
+              const saveSc = saveResp?.result?.structuredContent;
+              if (saveSc && saveSc.conflict) {
+                sendJson(res, 200, { jsonrpc: '2.0', result: { structuredContent: saveSc } });
+                return;
+              }
+              if (saveSc && saveSc.ok) {
+                const rel = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
+                try {
+                  const synced = engine.syncDocFromDisk(rel, { user: actor });
+                  if (synced) {
+                    engine.broadcast({ type: 'doc_sync', file: rel, rev: synced.rev, content: synced.content, reason: `${actor} 保存了源文件` });
+                    engine.broadcast({ type: 'edits_updated', file: rel, edits: engine.getEditsSummary() });
+                  }
+                } catch {}
+              }
             }
+            engine.flushAll();
             const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
-            const compiled = await compileSharedInSandbox({
-              paperDir: room.paperDir,
-              rootTexName,
-              engine: String(check.scopedArgs.engine || 'pdflatex'),
-              runBibtex: check.scopedArgs.run_bibtex === true || check.scopedArgs.run_bibtex === 'true',
-              sandboxMode: 'docker',
-              dockerImage,
-            });
-            if (compiled.ok) {
-              engine.broadcast({ type: 'pdf_updated', by: role, ts: Date.now() });
+            const compiled = await compileScheduler.schedule(room.roomId, actor, () =>
+              compileUserIsolatedInSandbox({
+                paperDir: room.paperDir,
+                rootTexName,
+                userKey: actor,
+                engine: String(check.scopedArgs.engine || 'auto'),
+                runBibtex: check.scopedArgs.run_bibtex === true || check.scopedArgs.run_bibtex === 'true',
+                sandboxMode,
+                dockerImage,
+              }),
+            );
+            if (compiled.ok && compiled.pdf_path) {
+              try {
+                const metaResp = await worker.call('tools/call', {
+                  name: 'app_get_meta',
+                  arguments: { pdf_path: compiled.pdf_path },
+                }, 20000);
+                const metaSc = metaResp?.result?.structuredContent;
+                if (metaSc && Array.isArray(metaSc.pages)) {
+                  compiled.pages = metaSc.pages;
+                  compiled.page_count = metaSc.pages.length;
+                }
+              } catch {}
+              if (role === 'owner' && body.arguments?.publish_shared !== false) {
+                const pub = publishUserBuildToShared({ paperDir: room.paperDir, rootTexName, userKey: actor });
+                compiled.published_shared = Boolean(pub.ok);
+                if (pub.ok) {
+                  engine.broadcast({ type: 'pdf_updated', by: actor, role, shared: true, ts: Date.now() });
+                }
+              } else {
+                compiled.published_shared = false;
+              }
             }
             sendJson(res, 200, { jsonrpc: '2.0', result: { structuredContent: compiled } });
             return;

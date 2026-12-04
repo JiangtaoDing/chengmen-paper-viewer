@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.7.0")
+        self.assertEqual(pj["version"], "0.8.0")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -187,7 +187,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             tools = {t["name"]: t for t in tlist["result"]["tools"]}
             expected_names = {
                 "open_paper", "list_paper_locks", "sync_paper_companion",
-                "app_select_paper", "app_get_meta", "app_get_zh",
+                "app_select_paper", "app_list_projects", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
                 "app_comments", "app_git_history", "app_build_diff_pdf", "app_edits", "app_get_diff_page_svg", "app_lan_room", "app_collab_proxy",
@@ -1334,6 +1334,103 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 self.assertEqual(dsc["diff_engine"], "python-multi-author-diff")
                 self.assertTrue(any(a["user"] == "Bob" for a in dsc["authors"]))
                 self.assertGreaterEqual(dsc["page_count"], 1)
+
+    def test_v080_project_catalog_workspace_auto_switch_and_per_project_memory(self) -> None:
+        """Verify v0.8.0 app_list_projects, noise filtering, per-project last paper memory & scan roots."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws_container = root / "科研项目"
+            proj_a = ws_container / "ProjA"
+            proj_b = ws_container / "ProjB"
+            empty_tool = ws_container / "ToolOnly"
+            extra_container = root / "ExtraPapers"
+            proj_c = extra_container / "ProjC"
+
+            for d in (
+                proj_a / "paper",
+                proj_a / "ref_papers",
+                proj_a / "figures",
+                proj_b / "manuscript",
+                proj_b / "alt_tex",
+                empty_tool,
+                proj_c / "paper",
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            pdf_a = proj_a / "paper" / "main_a.pdf"
+            _make_sample_pdf(pdf_a)
+            (proj_a / "paper" / "main_a.tex").write_text("\\documentclass{article}\\begin{document}A\\end{document}\n", encoding="utf-8")
+            _make_sample_pdf(proj_a / "ref_papers" / "noise_ref.pdf")
+            _make_sample_pdf(proj_a / "figures" / "fig1_architecture.pdf")
+
+            pdf_b1 = proj_b / "manuscript" / "main_b.pdf"
+            pdf_b2 = proj_b / "alt_tex" / "v2.pdf"
+            _make_sample_pdf(pdf_b1)
+            (proj_b / "manuscript" / "main_b.tex").write_text("\\documentclass{article}\\begin{document}B1\\end{document}\n", encoding="utf-8")
+            _make_sample_pdf(pdf_b2)
+            (proj_b / "alt_tex" / "v2.tex").write_text("\\documentclass{article}\\begin{document}B2\\end{document}\n", encoding="utf-8")
+
+            pdf_c = proj_c / "paper" / "main_c.pdf"
+            _make_sample_pdf(pdf_c)
+            (proj_c / "paper" / "main_c.tex").write_text("\\documentclass{article}\\begin{document}C\\end{document}\n", encoding="utf-8")
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            # 1. Open ProjA main_a.pdf then ProjB alt_tex/v2.pdf (each remembers its own last paper)
+            r_open_a = srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "app_select_paper", "arguments": {"pdf_path": str(pdf_a), "workspace_uris": [proj_a.as_uri()]}},
+            })
+            assert r_open_a is not None and not r_open_a["result"]["isError"]
+            self.assertEqual(r_open_a["result"]["structuredContent"]["active_project_name"], "ProjA")
+
+            r_open_b = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "app_select_paper", "arguments": {"pdf_path": str(pdf_b2), "workspace_uris": [proj_b.as_uri()]}},
+            })
+            assert r_open_b is not None and not r_open_b["result"]["isError"]
+            self.assertEqual(r_open_b["result"]["structuredContent"]["active_project_name"], "ProjB")
+
+            # 2. Switch workspace back to ProjA -> ProjA pinned first, noise PDFs filtered, EmptyTool excluded, recommended=main_a.pdf
+            r_cat_a = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "app_list_projects", "arguments": {"workspace_uris": [proj_a.as_uri()], "current_pdf": str(pdf_b2)}},
+            })
+            assert r_cat_a is not None and not r_cat_a["result"]["isError"]
+            cat_a = r_cat_a["result"]["structuredContent"]
+            self.assertTrue(cat_a["ok"])
+            self.assertEqual(cat_a["projects"][0]["name"], "ProjA")
+            self.assertTrue(cat_a["projects"][0]["is_current_workspace"])
+            proj_names = [p["name"] for p in cat_a["projects"]]
+            self.assertIn("ProjB", proj_names)
+            self.assertNotIn("ToolOnly", proj_names)
+            a_files = [f["file"] for f in cat_a["projects"][0]["papers"]]
+            self.assertEqual(a_files, ["main_a.pdf"])
+            self.assertEqual(Path(cat_a["recommended_paper"]["pdf_path"]).resolve(), pdf_a.resolve())
+
+            # 3. Switch workspace to ProjB -> recommended restores remembered v2.pdf (is_last=True)!
+            r_cat_b = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "app_list_projects", "arguments": {"workspace_uris": [proj_b.as_uri()], "current_pdf": str(pdf_a)}},
+            })
+            assert r_cat_b is not None
+            cat_b = r_cat_b["result"]["structuredContent"]
+            self.assertEqual(Path(cat_b["recommended_paper"]["pdf_path"]).resolve(), pdf_b2.resolve())
+            self.assertTrue(cat_b["recommended_paper"]["is_last"])
+
+            # 4. Add & remove custom scan root
+            r_add = srv.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "app_list_projects", "arguments": {"workspace_uris": [proj_a.as_uri()], "add_root": str(extra_container)}},
+            })
+            assert r_add is not None and not r_add["result"]["isError"]
+            self.assertIn("ProjC", [p["name"] for p in r_add["result"]["structuredContent"]["projects"]])
+
+            r_rem = srv.handle_message({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "app_list_projects", "arguments": {"workspace_uris": [proj_a.as_uri()], "remove_root": str(extra_container)}},
+            })
+            assert r_rem is not None and not r_rem["result"]["isError"]
+            self.assertNotIn("ProjC", [p["name"] for p in r_rem["result"]["structuredContent"]["projects"]])
 
 
 if __name__ == "__main__":

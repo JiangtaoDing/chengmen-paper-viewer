@@ -2965,6 +2965,89 @@ globalThis.WebSocket = FakeWebSocket;
         ):
             self.assertIn(marker, html)
 
+    def test_v080_http_projects_api_uri_decoding_and_frontend_markers(self):
+        import paper_collab
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "科研项目"
+            pa = root / "ProjAlpha" / "paper"
+            pb = root / "ProjBeta" / "paper"
+            pa.mkdir(parents=True)
+            pb.mkdir(parents=True)
+            pdf_a = pa / "alpha.pdf"
+            pdf_b = pb / "beta.pdf"
+            make_test_pdf(pdf_a)
+            make_test_pdf(pdf_b)
+            (pa / "alpha.tex").write_text("\\documentclass{article}\\begin{document}A\\end{document}\n", encoding="utf-8")
+            (pb / "beta.tex").write_text("\\documentclass{article}\\begin{document}B\\end{document}\n", encoding="utf-8")
+
+            # Verify percent-encoded file:// URI decoding with Chinese folder names
+            decoded = paper_collab.uri_to_local_path((root / "ProjAlpha").as_uri())
+            self.assertEqual(decoded, (root / "ProjAlpha").resolve())
+
+            orig_dir = paper_viewer.PAPER_DIR
+            orig_def = paper_viewer.DEFAULT_FILE
+            orig_zh = paper_viewer.EXPLICIT_ZH_PATH
+            orig_roots = list(paper_viewer._HTTP_SCAN_ROOTS)
+            paper_viewer.PAPER_DIR = pa
+            paper_viewer.DEFAULT_FILE = pdf_a.name
+            paper_viewer.EXPLICIT_ZH_PATH = None
+            paper_viewer._HTTP_SCAN_ROOTS[:] = []
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), paper_viewer.ViewerHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            def _req(method, path, body=None, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+                hdrs = dict(headers or {})
+                if body is not None and "Content-Type" not in hdrs:
+                    hdrs["Content-Type"] = "application/json"
+                conn.request(method, path, body=body, headers=hdrs)
+                r = conn.getresponse()
+                raw = r.read()
+                conn.close()
+                return r.status, raw
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+                st, raw = _req("GET", f"/api/projects?file={pdf_a.name}")
+                self.assertEqual(st, 200)
+                cat = json.loads(raw.decode("utf-8"))
+                self.assertTrue(cat["ok"])
+                names = [p["name"] for p in cat["projects"]]
+                self.assertIn("ProjAlpha", names)
+                self.assertIn("ProjBeta", names)
+
+                # POST /api/projects without CSRF token must return 403
+                st_no_tok, _ = _req("POST", "/api/projects", json.dumps({"add_root": str(root)}), headers={"Origin": base})
+                self.assertEqual(st_no_tok, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                paper_viewer.PAPER_DIR = orig_dir
+                paper_viewer.DEFAULT_FILE = orig_def
+                paper_viewer.EXPLICIT_ZH_PATH = orig_zh
+                paper_viewer._HTTP_SCAN_ROOTS[:] = orig_roots
+
+        # Frontend v0.8.0 markers (Project switcher + Overleaf-style isolated compile)
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            'id="projectSearchInput"',
+            'id="autoSwitchWorkspaceChk"',
+            'id="projectSidebarList"',
+            'id="projectPapersList"',
+            'id="publishSharedPdfBtn"',
+            'id="cleanCacheRecompileBtn"',
+            "async function loadProjectCatalog(",
+            "async function handleWorkspaceUrisChanged(",
+            "onWorkspaceChange",
+            "async function collabIsolatedCompile(",
+            "function enterUserBuildPdfMode(",
+            "async function collabPublishSharedPdf(",
+        ):
+            self.assertIn(marker, html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -38,7 +38,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.7.0"
+SERVER_VERSION = "0.8.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -92,6 +92,8 @@ class StateStore:
             "last_paper_dir": "",
             "last_zh": "",
             "recent_papers": [],
+            "project_last_paper": {},
+            "project_roots": [],
             "ui_state": {},
         }
 
@@ -112,6 +114,14 @@ class StateStore:
                     out["recent_papers"] = [
                         r for r in raw["recent_papers"] if isinstance(r, dict) and isinstance(r.get("pdf_path"), str)
                     ][:MAX_RECENT_PAPERS]
+                if isinstance(raw.get("project_last_paper"), dict):
+                    out["project_last_paper"] = {
+                        str(k): dict(v)
+                        for k, v in raw["project_last_paper"].items()
+                        if isinstance(v, dict) and isinstance(v.get("pdf_path"), str)
+                    }
+                if isinstance(raw.get("project_roots"), list):
+                    out["project_roots"] = [str(r) for r in raw["project_roots"] if isinstance(r, str) and r.strip()][:20]
                 if isinstance(raw.get("ui_state"), dict):
                     out["ui_state"] = dict(raw["ui_state"])
                 return out
@@ -162,6 +172,7 @@ class StateStore:
         paper_dir: Path,
         zh_path: Path | None,
         title_zh: str = "",
+        workspace_uris: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             st = self.load()
@@ -183,6 +194,39 @@ class StateStore:
             recent = [r for r in st["recent_papers"] if r.get("pdf_path") != pdf_s]
             recent.insert(0, entry)
             st["recent_papers"] = recent[:MAX_RECENT_PAPERS]
+
+            # Persist per-project last opened paper so switching workspaces restores each project's own manuscript
+            try:
+                collab = paper_viewer._require_collab()
+                ws_paths = [p for p in (collab.uri_to_local_path(u) for u in (workspace_uris or [])) if p is not None]
+                sr_paths = [p for p in (collab.uri_to_local_path(r) for r in (st.get("project_roots") or [])) if p is not None]
+                proj_root = collab.infer_project_root_for_pdf(pdf_path, workspace_paths=ws_paths, scan_roots=sr_paths)
+                proj_key = collab.norm_path_key(proj_root)
+                plp = dict(st.get("project_last_paper") or {})
+                plp[proj_key] = {**entry, "project_root": str(proj_root)}
+                st["project_last_paper"] = plp
+            except Exception:
+                pass
+
+            self._write_unlocked(st)
+            return st
+
+    def update_project_roots(self, *, add_root: str | None = None, remove_root: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            st = self.load()
+            collab = paper_viewer._require_collab()
+            roots = list(st.get("project_roots") or [])
+            if add_root:
+                rp = collab.uri_to_local_path(add_root)
+                if rp is None or not rp.is_dir():
+                    raise FileNotFoundError(f"Project root directory not found: {add_root}")
+                rk = collab.norm_path_key(rp)
+                if all(collab.norm_path_key(x) != rk for x in roots):
+                    roots.append(str(rp))
+            if remove_root:
+                rk = collab.norm_path_key(remove_root)
+                roots = [x for x in roots if collab.norm_path_key(x) != rk]
+            st["project_roots"] = roots[:20]
             self._write_unlocked(st)
             return st
 
@@ -312,6 +356,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "zh_path": {"type": "string"},
                 "jump_id": {"type": "string"},
                 "page": {"type": "integer", "minimum": 1},
+                "workspace_uris": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_list_projects",
+        "title": "List Research Projects & Papers (App)",
+        "description": "Discover research projects and their manuscript PDFs grouped by project root (active Antigravity workspaces, remembered history, and configured/inferred project roots).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_uris": {"type": "array", "items": {"type": "string"}},
+                "add_root": {"type": "string"},
+                "remove_root": {"type": "string"},
+                "include_all_pdfs": {"type": "boolean"},
+                "current_pdf": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -939,12 +1001,25 @@ class ChengmenMcpServer:
         resolved_zh = paper_viewer.resolve_zh_path_for(
             pdf_path, explicit_zh=explicit_zh, default_file=zh_default
         )
+        ws_uris_arg = args.get("workspace_uris") if isinstance(args.get("workspace_uris"), list) else None
         st = self.store.record_open(
             pdf_path=pdf_path,
             paper_dir=paper_dir,
             zh_path=explicit_zh,
             title_zh=str(zh.get("title_zh") or ""),
+            workspace_uris=ws_uris_arg,
         )
+        active_proj_root = ""
+        active_proj_name = ""
+        try:
+            collab = paper_viewer._require_collab()
+            ws_paths = [p for p in (collab.uri_to_local_path(u) for u in (ws_uris_arg or [])) if p is not None]
+            sr_paths = [p for p in (collab.uri_to_local_path(r) for r in (st.get("project_roots") or [])) if p is not None]
+            pr = collab.infer_project_root_for_pdf(pdf_path, workspace_paths=ws_paths, scan_roots=sr_paths)
+            active_proj_root = str(pr)
+            active_proj_name = pr.name or str(pr)
+        except Exception:
+            pass
 
         jump_id = str(args.get("jump_id") or "").strip() or None
         page_arg = args.get("page")
@@ -967,6 +1042,8 @@ class ChengmenMcpServer:
             "jump_id": jump_id,
             "page": jump_page,
             "recent_papers": st["recent_papers"],
+            "active_project_root": active_proj_root,
+            "active_project_name": active_proj_name,
             "ui_state": st["ui_state"],
         }
 
@@ -1032,6 +1109,25 @@ class ChengmenMcpServer:
 
     def _tool_app_select_paper(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._build_open_result(args, allow_empty=False)
+
+    def _tool_app_list_projects(self, args: dict[str, Any]) -> dict[str, Any]:
+        add_r = str(args.get("add_root") or "").strip() or None
+        rem_r = str(args.get("remove_root") or "").strip() or None
+        st = self.store.update_project_roots(add_root=add_r, remove_root=rem_r) if (add_r or rem_r) else self.store.load()
+        ws_uris = args.get("workspace_uris") if isinstance(args.get("workspace_uris"), list) else None
+        cur_pdf = str(args.get("current_pdf") or st.get("last_pdf") or "").strip() or None
+        catalog = paper_viewer.list_projects_for(
+            workspace_uris=ws_uris,
+            recent_papers=st.get("recent_papers") or [],
+            project_last_paper=st.get("project_last_paper") or {},
+            scan_roots=st.get("project_roots") or [],
+            current_pdf=cur_pdf,
+            include_all_pdfs=bool(args.get("include_all_pdfs")),
+        )
+        return self._tool_ok(
+            f"Listed {len(catalog.get('projects') or [])} research projects",
+            catalog,
+        )
 
     def _tool_list_paper_locks(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_pdf = str(args.get("pdf_path") or "").strip()
@@ -1859,6 +1955,7 @@ class ChengmenMcpServer:
                     "list_paper_locks": self._tool_list_paper_locks,
                     "sync_paper_companion": self._tool_sync_paper_companion,
                     "app_select_paper": self._tool_app_select_paper,
+                    "app_list_projects": self._tool_app_list_projects,
                     "app_get_meta": self._tool_app_get_meta,
                     "app_get_zh": self._tool_app_get_zh,
                     "app_get_tex": self._tool_app_get_tex,

@@ -10,7 +10,11 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Key Features / 核心特性
 
-1. **Per-Author Color-Coded Edit Attribution & Multi-Author Diff PDF (New in v0.7.0)**
+1. **Project-Based Paper Switcher & Overleaf-Style Per-User Isolated Incremental Compilation (New in v0.8.0)**
+   - **Project-Grouped Paper Switcher (`📁 项目 · 换论文`)**: Automatically discovers research projects and primary manuscript PDFs across your active Antigravity workspace, open history, and sibling project roots (e.g. `G:\科研项目`), filtering out `ref_papers/`, `figures/`, and `_diff.pdf` noise while ranking `.tex`-backed & `*_zh.json`-paired manuscripts first.
+   - **Per-Project Memory & Workspace Auto-Switch (`window.sidecar.onWorkspaceChange`)**: Remembers each project's last opened manuscript independently (`project_last_paper` in `state.json`) and automatically switches to that project's manuscript whenever you switch Antigravity workspaces (with a 1-click toggle and toolbar project badge).
+   - **Overleaf-Style Per-User Independent Incremental Compilation (`.paper_viewer/collab_builds/<user>/`)**: In multi-user collaboration rooms, every collaborator compiles in their own persistent incremental build cache (reusing `.aux`/`.bbl` for fast rebuilds, Unicode-safe user slugs, per-user single-flight lock + global concurrency cap). Each user gets their own isolated PDF preview, diagnostics, and pixel-accurate SyncTeX without ever colliding on file locks or interrupting teammates' reading; includes **`🧹 清缓存重编`** (*Clear cached files*) and atomic **`📤 发布为公共 PDF`** (auto-published for `Owner`, opt-in for `Editor`, with non-intrusive notifications).
+2. **Per-Author Color-Coded Edit Attribution & Multi-Author Diff PDF (v0.7.0)**
    - **Real-Time Per-Author Highlighting Across All 3 Views (`🎨 改动着色`)**: Automatically assigns each collaborator a distinct color across the **left vector PDF** (crisp margin bars + subtle highlight wash + hover details + multi-author gradient stripes), **right Chinese companion cards** (author-colored left border + `● Alice 改了 3 行` pill), and **LaTeX source editor** (3px gutter color bar + soft row tint + hover author tooltip) — with zero `.tex` pollution (`.paper_viewer/<stem>.edits.json`).
    - **Automatic Line-Shift Drift Prevention & Click-to-Jump Author Legend**: Top author legend bar (`● Alice (12行) · ● Bob (5行)`) lets you click any collaborator pill to cycle smoothly through their edited hunks across PDF, Chinese cards, and `.tex` sub-files; line numbers automatically shift when insertions/deletions happen above attributed lines so colors never drift.
    - **Offline `⎇ 按Git作者` Mode & Multi-Author Track-Changes Diff PDF (`🎨 多人分色 PDF`)**: Works even in solo or Git-based workflows via `git blame --line-porcelain`; compiles print-readable multi-author Diff PDFs (`\CMaddA`, `\CMaddB`, ...) with an automatic `[Revision Colors]` author legend (including per-line attribution when multiple authors edit the same paragraph), plus one-click `🧹 清空本轮` to reset for a new review round.
@@ -81,7 +85,7 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
   - `open_paper` — open or jump to a paper/paragraph (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, all optional).
   - `list_paper_locks` — inspect locked sections and lock mode.
   - `sync_paper_companion` — audit PDF region & `.tex` span alignment for `*_zh.json`.
-  - App-only tools (`app_select_paper`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_edits`, `app_get_diff_page_svg`, `app_lan_room`, `app_collab_proxy`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
+  - App-only tools (`app_select_paper`, `app_list_projects`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_edits`, `app_get_diff_page_svg`, `app_lan_room`, `app_collab_proxy`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
 - **Built-in `PreToolUse` Lock Guard** (`hooks.json`), **Workspace Rules** (`rules/AGENTS.md`), and **Agent Skill** (`skills/chengmen-paper-viewer/SKILL.md`).
 
 > **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the MCP server. To rebuild `mcp_app/dist/mcp_bridge.js` after editing `mcp_app/bridge.mjs`, run `cd mcp_app && npm install && npm run build`.
@@ -92,7 +96,7 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
 
 | Path | Description |
 |---|---|
-| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.7.0) |
+| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.8.0) |
 | `mcp_config.json` | MCP server registration (`chengmen_viewer` over stdio) |
 | `hooks.json` | Bundled Antigravity `PreToolUse` paragraph-lock hook |
 | `sidecars/paper_viewer/` | Native Antigravity UI Sidecar (`sidecar.json`, `server.mjs`, `sidecar_bridge.js`) |

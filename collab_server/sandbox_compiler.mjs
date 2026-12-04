@@ -13,6 +13,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -22,6 +23,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -29,11 +31,32 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 const ALLOWED_ENGINES = new Set(['pdflatex', 'xelatex', 'lualatex']);
 const SKIP_COPY_DIRS = new Set(['.git', '.paper_viewer', 'node_modules', '__pycache__']);
 const SKIP_COPY_EXTS = new Set(['.aux', '.log', '.out', '.toc', '.fls', '.fdb_latexmk', '.synctex', '.gz', '.blg']);
+const PERSISTENT_CACHE_EXTS = new Set(['.aux', '.bbl', '.blg', '.toc', '.out', '.fls', '.fdb_latexmk', '.log', '.lof', '.lot', '.nav', '.snm', '.synctex']);
 
-export function normalizeEngine(engine) {
+export function detectAutoEngine(workDir, rootTexName) {
+  try {
+    const texPath = join(resolve(workDir), basename(String(rootTexName || 'main.tex')));
+    if (existsSync(texPath)) {
+      const head = readFileSync(texPath, 'utf-8').split(/\r?\n/).slice(0, 120)
+        .filter((ln) => !ln.trimStart().startsWith('%'))
+        .join('\n');
+      if (/\\usepackage(?:\[[^\]]*\])?\{(?:xeCJK|fontspec)\}/.test(head)) {
+        return 'xelatex';
+      }
+    }
+  } catch {
+    // fallback to pdflatex
+  }
+  return 'pdflatex';
+}
+
+export function normalizeEngine(engine, workDir = '', rootTexName = '') {
   const e = String(engine || 'pdflatex').trim().toLowerCase();
+  if (e === 'auto') {
+    return workDir && rootTexName ? detectAutoEngine(workDir, rootTexName) : 'pdflatex';
+  }
   if (!ALLOWED_ENGINES.has(e)) {
-    throw new Error(`Unsupported LaTeX engine '${e}' (allowed: pdflatex, xelatex, lualatex)`);
+    throw new Error(`Unsupported LaTeX engine '${e}' (allowed: auto, pdflatex, xelatex, lualatex)`);
   }
   return e;
 }
@@ -165,9 +188,13 @@ async function runMultiPassBuild({
   timeoutMs = 60000,
 }) {
   const t0 = Date.now();
-  const safeEngine = normalizeEngine(engine);
+  const safeEngine = normalizeEngine(engine, workDir, rootTexName);
   const stem = basename(rootTexName).replace(/\.tex$/i, '');
   const outPdf = join(workDir, `${stem}.pdf`);
+  const auxFile = join(workDir, `${stem}.aux`);
+  const bblFile = join(workDir, `${stem}.bbl`);
+  const synctexGz = join(workDir, `${stem}.synctex.gz`);
+  const hadWarmAux = existsSync(auxFile);
 
   const pass1 = await runCommandSafe(
     buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
@@ -175,7 +202,15 @@ async function runMultiPassBuild({
   );
   let combinedLog = pass1.stdout + (pass1.stderr ? `\n${pass1.stderr}` : '');
 
-  if (runBibtex && !pass1.timedOut) {
+  let needBib = Boolean(runBibtex);
+  if (!needBib && !pass1.timedOut && !existsSync(bblFile) && existsSync(auxFile)) {
+    try {
+      const auxTxt = readFileSync(auxFile, 'utf-8');
+      if (auxTxt.includes('\\bibdata{')) needBib = true;
+    } catch {}
+  }
+
+  if (needBib && !pass1.timedOut) {
     const bibRes = await runCommandSafe(
       buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'bibtex' }),
       Math.min(timeoutMs, 30000),
@@ -193,12 +228,16 @@ async function runMultiPassBuild({
   const errors = parseLatexLogErrors(fullLog, basename(rootTexName));
   const pdfExists = existsSync(outPdf);
   const ok = pdfExists && !pass1.timedOut && (pass1.ok || errors.length === 0);
+  const elapsedMs = Date.now() - t0;
 
   return {
     ok,
     engine: safeEngine,
     sandbox_mode: sandboxMode,
-    elapsed_ms: Date.now() - t0,
+    cache_hit: hadWarmAux,
+    synctex_available: existsSync(synctexGz),
+    elapsed_ms: elapsedMs,
+    elapsed_sec: Math.round(elapsedMs / 100) / 10,
     pdf_path: pdfExists ? outPdf : '',
     pdf_mtime: pdfExists ? statSync(outPdf).mtimeMs / 1000 : null,
     errors,
@@ -243,19 +282,279 @@ function copyManuscriptTree(srcDir, dstDir) {
   }
 }
 
-function safeUserSlug(userKey) {
-  const cleaned = String(userKey || 'anon')
-    .trim()
+export function safeUserSlug(userKey) {
+  const raw = String(userKey || 'anon').trim();
+  if (!raw) return 'anon';
+  const ascii = raw
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '_')
     .replace(/^_+|_+$/g, '')
-    .slice(0, 48);
-  return cleaned || 'anon';
+    .slice(0, 36);
+  const hasNonAscii = /[^\x20-\x7e]/.test(raw);
+  if (!ascii || hasNonAscii) {
+    const hash = createHash('sha256').update(raw, 'utf-8').digest('hex').slice(0, 10);
+    return ascii ? `${ascii}_${hash}` : `u_${hash}`;
+  }
+  return ascii;
+}
+
+export function userBuildDirFor(paperDir, userKey) {
+  return join(resolve(paperDir), '.paper_viewer', 'collab_builds', safeUserSlug(userKey));
+}
+
+function isPersistentCacheFile(name, rootStem) {
+  const low = name.toLowerCase();
+  if (low === `${rootStem.toLowerCase()}.pdf` || low === `${rootStem.toLowerCase()}.synctex.gz`) {
+    return true;
+  }
+  const ext = extname(low);
+  return PERSISTENT_CACHE_EXTS.has(ext);
+}
+
+/**
+ * Overleaf-CLSI-style incremental sync from shared paperDir -> persistent per-user buildDir.
+ * Copies only new or modified source/asset files while preserving `.aux` / `.bbl` / `.toc` caches!
+ */
+export function syncWorkspaceIncremental(srcDir, dstDir, rootStem, overlayMap = new Map()) {
+  const absSrc = resolve(srcDir);
+  const absDst = resolve(dstDir);
+  mkdirSync(absDst, { recursive: true });
+  let copiedCount = 0;
+
+  const walkSync = (curSrc, curDst, isRootLevel) => {
+    mkdirSync(curDst, { recursive: true });
+    const srcEntries = readdirSync(curSrc, { withFileTypes: true });
+    const srcNames = new Set();
+
+    for (const ent of srcEntries) {
+      if (SKIP_COPY_DIRS.has(ent.name)) continue;
+      const sp = join(curSrc, ent.name);
+      const dp = join(curDst, ent.name);
+      if (ent.isDirectory()) {
+        srcNames.add(ent.name);
+        walkSync(sp, dp, false);
+      } else if (ent.isFile()) {
+        const low = ent.name.toLowerCase();
+        const ext = extname(low);
+        if (SKIP_COPY_EXTS.has(ext) || low.endsWith('_diff.pdf')) continue;
+        if (isRootLevel && low === `${rootStem.toLowerCase()}.pdf`) continue;
+        // For prebuilt root .bbl, copy only if destination has no .bbl yet (warm citations on 1st pass)
+        if (isRootLevel && low === `${rootStem.toLowerCase()}.bbl` && existsSync(dp)) {
+          srcNames.add(ent.name);
+          continue;
+        }
+        srcNames.add(ent.name);
+        let needCopy = true;
+        if (existsSync(dp)) {
+          try {
+            const sst = statSync(sp);
+            const dst = statSync(dp);
+            if (sst.size === dst.size && sst.mtimeMs <= dst.mtimeMs + 1) {
+              needCopy = false;
+            }
+          } catch {
+            needCopy = true;
+          }
+        }
+        if (needCopy) {
+          copyFileSync(sp, dp);
+          copiedCount += 1;
+        }
+      }
+    }
+
+    // Remove deleted source files from buildDir while preserving persistent LaTeX cache files
+    for (const dent of readdirSync(curDst, { withFileTypes: true })) {
+      if (srcNames.has(dent.name)) continue;
+      const dp = join(curDst, dent.name);
+      if (dent.isDirectory()) {
+        try {
+          rmSync(dp, { recursive: true, force: true });
+        } catch {}
+      } else if (dent.isFile()) {
+        if (isRootLevel && isPersistentCacheFile(dent.name, rootStem)) continue;
+        try {
+          unlinkSync(dp);
+        } catch {}
+      }
+    }
+  };
+
+  walkSync(absSrc, absDst, true);
+
+  // Apply per-user draft overlays without rewriting identical content (preserving mtime)
+  if (overlayMap && typeof overlayMap.entries === 'function') {
+    for (const [relPath, content] of overlayMap.entries()) {
+      const dst = resolve(absDst, relPath);
+      const rel = relative(absDst, dst);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+      mkdirSync(dirname(dst), { recursive: true });
+      const nextText = String(content ?? '');
+      let same = false;
+      if (existsSync(dst)) {
+        try {
+          same = readFileSync(dst, 'utf-8') === nextText;
+        } catch {
+          same = false;
+        }
+      }
+      if (!same) {
+        writeFileSync(dst, nextText, 'utf-8');
+        copiedCount += 1;
+      }
+    }
+  }
+  return { copiedCount };
+}
+
+export function clearUserCompileCache({ paperDir, userKey }) {
+  const buildDir = userBuildDirFor(paperDir, userKey);
+  if (!existsSync(buildDir)) return { ok: true, cleared: 0 };
+  let cleared = 0;
+  for (const ent of readdirSync(buildDir, { withFileTypes: true })) {
+    if (!ent.isFile()) continue;
+    const low = ent.name.toLowerCase();
+    const ext = extname(low);
+    if (PERSISTENT_CACHE_EXTS.has(ext) || low.endsWith('.synctex.gz')) {
+      try {
+        unlinkSync(join(buildDir, ent.name));
+        cleared += 1;
+      } catch {}
+    }
+  }
+  return { ok: true, cleared };
+}
+
+/**
+ * Overleaf-style Compile Scheduler:
+ *   - Per-user single-flight (prevents one user from spawning colliding builds in the same cache dir)
+ *   - Global room/server concurrency cap (e.g. max 2 parallel pdflatex processes so host CPU never melts)
+ */
+export class CompileScheduler {
+  constructor({ maxConcurrent = 2 } = {}) {
+    this.maxConcurrent = Math.max(1, Math.min(6, Number(maxConcurrent) || 2));
+    this.running = 0;
+    this.activeUsers = new Set();
+    this.waitQueue = [];
+  }
+
+  getStatus() {
+    return {
+      running: this.running,
+      maxConcurrent: this.maxConcurrent,
+      queued: this.waitQueue.length,
+      activeUsers: Array.from(this.activeUsers),
+    };
+  }
+
+  async schedule(roomId, userKey, taskFn) {
+    const slotKey = `${roomId}:${safeUserSlug(userKey)}`;
+    if (this.activeUsers.has(slotKey)) {
+      return {
+        ok: false,
+        busy: true,
+        error: '你的上一次独立编译正在进行中，请等待当前编译完成…',
+        scheduler: this.getStatus(),
+      };
+    }
+    this.activeUsers.add(slotKey);
+    const queuedAt = Date.now();
+    if (this.running >= this.maxConcurrent) {
+      await new Promise((resolveWait) => this.waitQueue.push(resolveWait));
+    }
+    const queuedMs = Date.now() - queuedAt;
+    this.running += 1;
+    try {
+      const res = await taskFn();
+      return {
+        ...(res || {}),
+        queued_ms: queuedMs,
+      };
+    } finally {
+      this.running = Math.max(0, this.running - 1);
+      this.activeUsers.delete(slotKey);
+      const next = this.waitQueue.shift();
+      if (next) next();
+    }
+  }
+}
+
+/**
+ * Overleaf-style per-user isolated incremental compilation into `.paper_viewer/collab_builds/<user>/`.
+ * Never mutates the shared paper PDF unless explicitly published via `publishUserBuildToShared`.
+ */
+export async function compileUserIsolatedInSandbox({
+  paperDir,
+  rootTexName,
+  userKey,
+  overlayMap = new Map(),
+  engine = 'auto',
+  runBibtex = false,
+  cleanCache = false,
+  sandboxMode = 'local',
+  dockerImage = 'chengmen-texlive:latest',
+  timeoutMs = 60000,
+}) {
+  const absPaper = resolve(paperDir);
+  const slug = safeUserSlug(userKey);
+  const buildDir = userBuildDirFor(absPaper, userKey);
+  const stem = basename(String(rootTexName || 'main.tex')).replace(/\.tex$/i, '');
+
+  if (cleanCache) {
+    clearUserCompileCache({ paperDir: absPaper, userKey });
+  }
+  const syncInfo = syncWorkspaceIncremental(absPaper, buildDir, stem, overlayMap);
+  const res = await runMultiPassBuild({
+    workDir: buildDir,
+    rootTexName,
+    engine,
+    runBibtex,
+    sandboxMode,
+    dockerImage,
+    timeoutMs,
+  });
+
+  return {
+    ...res,
+    isolated: true,
+    user: String(userKey || 'Collaborator'),
+    user_slug: slug,
+    build_dir: buildDir,
+    synced_files: syncInfo.copiedCount,
+  };
+}
+
+/**
+ * Atomically promote a collaborator's verified isolated PDF to the shared manuscript PDF.
+ */
+export function publishUserBuildToShared({ paperDir, rootTexName, userKey }) {
+  const absPaper = resolve(paperDir);
+  const buildDir = userBuildDirFor(absPaper, userKey);
+  const stem = basename(String(rootTexName || 'main.tex')).replace(/\.tex$/i, '');
+  const srcPdf = join(buildDir, `${stem}.pdf`);
+  if (!existsSync(srcPdf)) {
+    return { ok: false, error: '尚未生成个人独立编译 PDF，请先编译成功后再发布到公共稿。' };
+  }
+  const dstPdf = join(absPaper, `${stem}.pdf`);
+  const tmpPdf = `${dstPdf}.pub.${process.pid}.${Date.now()}`;
+  try {
+    copyFileSync(srcPdf, tmpPdf);
+    renameSync(tmpPdf, dstPdf);
+  } catch (err) {
+    try { rmSync(tmpPdf, { force: true }); } catch {}
+    return { ok: false, error: `发布公共 PDF 失败: ${err?.message || err}` };
+  }
+  return {
+    ok: true,
+    pdf_path: dstPdf,
+    pdf_mtime: statSync(dstPdf).mtimeMs / 1000,
+    published_by: String(userKey || 'Collaborator'),
+  };
 }
 
 /**
  * Compile a user's isolated Async Personal Draft into `.paper_viewer/collab_drafts/<user>/preview.pdf`
- * without ever touching or mutating the shared paper PDF.
+ * using persistent incremental build caching without ever touching or mutating the shared paper PDF.
  */
 export async function compileDraftPreviewInSandbox({
   paperDir,
@@ -271,51 +570,35 @@ export async function compileDraftPreviewInSandbox({
   const absPaper = resolve(paperDir);
   const slug = safeUserSlug(userKey);
   const userDraftRoot = join(absPaper, '.paper_viewer', 'collab_drafts', slug);
-  const buildDir = join(userDraftRoot, `_build_${Date.now()}`);
+  const buildDir = join(userDraftRoot, 'build');
   const previewPdfPath = join(userDraftRoot, 'preview.pdf');
+  const stem = basename(String(rootTexName || 'main.tex')).replace(/\.tex$/i, '');
 
-  try {
-    copyManuscriptTree(absPaper, buildDir);
-    // Apply personal draft overlays strictly inside buildDir
-    for (const [relPath, content] of overlayMap.entries()) {
-      const dst = resolve(buildDir, relPath);
-      const rel = relative(buildDir, dst);
-      if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
-      mkdirSync(dirname(dst), { recursive: true });
-      writeFileSync(dst, String(content ?? ''), 'utf-8');
-    }
+  syncWorkspaceIncremental(absPaper, buildDir, stem, overlayMap);
+  const res = await runMultiPassBuild({
+    workDir: buildDir,
+    rootTexName,
+    engine,
+    runBibtex,
+    sandboxMode,
+    dockerImage,
+    timeoutMs,
+  });
 
-    const res = await runMultiPassBuild({
-      workDir: buildDir,
-      rootTexName,
-      engine,
-      runBibtex,
-      sandboxMode,
-      dockerImage,
-      timeoutMs,
-    });
-
-    if (res.ok && res.pdf_path && existsSync(res.pdf_path)) {
-      mkdirSync(userDraftRoot, { recursive: true });
-      const tmpPreview = `${previewPdfPath}.tmp.${process.pid}`;
-      copyFileSync(res.pdf_path, tmpPreview);
-      renameSync(tmpPreview, previewPdfPath);
-      return {
-        ...res,
-        previewPdfPath,
-        preview_mtime: statSync(previewPdfPath).mtimeMs / 1000,
-      };
-    }
-
+  if (res.ok && res.pdf_path && existsSync(res.pdf_path)) {
+    mkdirSync(userDraftRoot, { recursive: true });
+    const tmpPreview = `${previewPdfPath}.tmp.${process.pid}.${Date.now()}`;
+    copyFileSync(res.pdf_path, tmpPreview);
+    renameSync(tmpPreview, previewPdfPath);
     return {
       ...res,
-      previewPdfPath: '',
+      previewPdfPath,
+      preview_mtime: statSync(previewPdfPath).mtimeMs / 1000,
     };
-  } finally {
-    try {
-      rmSync(buildDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
-    }
   }
+
+  return {
+    ...res,
+    previewPdfPath: '',
+  };
 }
