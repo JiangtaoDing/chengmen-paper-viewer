@@ -3588,7 +3588,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       background: var(--toolbar);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
-      z-index: 20;
+      z-index: 95;
     }
     .group {
       display: flex;
@@ -4263,7 +4263,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       opacity: 0;
       transition: opacity 0.25s;
       pointer-events: none;
-      z-index: 90;
+      z-index: 150;
     }
     .toast.show { opacity: 1; }
 
@@ -14434,16 +14434,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function collabNeedsHttpRelay(wsUrl) {
       if (!IS_MCP_APP || !MCP_BRIDGE) return false;
-      const isHttpsPage = typeof window !== 'undefined' && window.location && window.location.protocol === 'https:';
-      return Boolean(isHttpsPage && String(wsUrl || '').toLowerCase().startsWith('ws://'));
+      const proto = (typeof window !== 'undefined' && window.location && window.location.protocol) || '';
+      const isNonHttpPage = Boolean(proto && proto !== 'http:');
+      return Boolean(isNonHttpPage && String(wsUrl || '').toLowerCase().startsWith('ws://'));
     }
 
     async function collabProxyRequest(url, { method = 'POST', payload = null, timeout = 25 } = {}) {
       const target = String(url || '');
+      const proto = (typeof window !== 'undefined' && window.location && window.location.protocol) || '';
       const useProxy = Boolean(
         IS_MCP_APP && MCP_BRIDGE && (
           collabState.transport === 'relay' ||
-          (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:' && target.startsWith('http://'))
+          (Boolean(proto && proto !== 'http:') && target.startsWith('http://'))
         )
       );
       if (useProxy) {
@@ -14458,8 +14460,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           },
           8,
         );
-        if (res && res.data && typeof res.data === 'object') return res.data;
-        return res || { ok: false, error: 'Relay failed' };
+        if (!res || typeof res !== 'object') return { ok: false, error: 'Relay failed' };
+        if (res.ok === false) {
+          const inner = res.data && typeof res.data === 'object' ? res.data : {};
+          return { ...inner, ok: false, status: res.status || 0, error: res.error || inner.error || 'Relay failed' };
+        }
+        if (res.data && typeof res.data === 'object') return res.data;
+        return res;
       }
       const opts = {
         method,
@@ -15268,8 +15275,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       collabState.transport = 'ws';
       collabState.ws = ws;
+      let everOpened = false;
 
       ws.onopen = () => {
+        everOpened = true;
         collabState.connecting = false;
         collabState.connected = true;
         collabUpdateUi();
@@ -15289,6 +15298,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.connected = false;
         collabState.connecting = false;
         collabState.inFlight = null;
+        if (!everOpened && !collabState.manualDisconnect && IS_MCP_APP && MCP_BRIDGE && collabState.apiBase) {
+          collabState.ws = null;
+          collabState.connecting = true;
+          collabUpdateUi();
+          connectCollabViaRelay();
+          return;
+        }
         collabUpdateUi();
         if (!collabState.manualDisconnect && collabState.wsUrl && collabState.token) {
           collabState.reconnectTimer = setTimeout(() => {
@@ -15388,7 +15404,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           },
           priorityOrOpts,
         );
-        const rpcData = proxyRes && proxyRes.data ? proxyRes.data : proxyRes;
+        if (!proxyRes || typeof proxyRes !== 'object') {
+          throw new Error('远端协同房间无响应');
+        }
+        if (proxyRes.ok === false) {
+          const innerErr = proxyRes.data && typeof proxyRes.data === 'object' ? proxyRes.data.error : null;
+          const emsg = proxyRes.error || innerErr || `远端协同请求失败 (HTTP ${proxyRes.status || 0})`;
+          throw new Error(typeof emsg === 'string' ? emsg : (emsg.message || JSON.stringify(emsg)));
+        }
+        const rpcData = (proxyRes.data && typeof proxyRes.data === 'object' && Object.keys(proxyRes.data).length) ? proxyRes.data : proxyRes;
         if (!rpcData || typeof rpcData !== 'object') {
           throw new Error('远端协同房间无响应');
         }

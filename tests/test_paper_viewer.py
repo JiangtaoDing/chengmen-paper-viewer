@@ -2702,6 +2702,140 @@ class TestPhase2And3CollaborationSuite(unittest.TestCase):
                     chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
                     self.assertEqual(chk.returncode, 0, f"JS syntax error:\n{chk.stderr}")
 
+    def test_collab_popover_stacking_context_and_relay_error_fallback(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+
+        def css_z(selector: str) -> int:
+            m = re.search(re.escape(selector) + r"\s*\{[^}]*?z-index\s*:\s*(\d+)\s*;", html, re.DOTALL)
+            self.assertIsNotNone(m, f"Missing z-index for {selector}")
+            return int(m.group(1))
+
+        toolbar_z = css_z(".toolbar")
+        empty_guide_z = css_z(".empty-guide")
+        diff_banner_z = css_z(".diff-pdf-banner")
+        sel_bar_z = css_z(".sel-action-bar")
+        modal_z = css_z(".review-modal-backdrop")
+        toast_z = css_z(".toast")
+
+        # .toolbar is a flex item creating a stacking context for #collabPopover/#gitPopover/#lockPopover;
+        # it MUST sit above .empty-guide so users can click 🌐 协同 and join a room before opening a local PDF.
+        self.assertGreater(toolbar_z, empty_guide_z)
+        self.assertGreater(toolbar_z, diff_banner_z)
+        self.assertGreater(toolbar_z, sel_bar_z)
+        self.assertLess(toolbar_z, modal_z)
+        self.assertGreater(toast_z, modal_z)
+
+        # Verify relay error propagation and WebSocket-to-relay fallback contracts
+        node_bin = shutil.which("node")
+        if node_bin:
+            def extract_fn(header: str) -> str:
+                start = html.index(header)
+                brace = html.index(") {", start) + 2
+                depth = 0
+                for idx in range(brace, len(html)):
+                    ch = html[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return html[start:idx + 1]
+                raise AssertionError(f"Unbalanced braces for {header}")
+
+            fn_needs = extract_fn("function collabNeedsHttpRelay(")
+            fn_proxy = extract_fn("async function collabProxyRequest(")
+            fn_connect = extract_fn("function connectCollabRoom(")
+            fn_install = extract_fn("function installRemoteRoomRpcProxy(")
+
+            harness = f"""
+const IS_MCP_APP = true;
+const window = {{ location: {{ protocol: 'vscode-webview:' }} }};
+const collabState = {{
+  transport: 'ws', token: 'tok_1', user: 'Tester',
+  ws: null, connected: false, connecting: false, manualDisconnect: false,
+  apiBase: '', wsUrl: '', roomId: '', roomTitle: '', role: 'viewer',
+  sandboxMode: 'local', inviteLinks: {{}}, inFlight: null, reconnectTimer: null,
+  remoteRpcUrl: '',
+}};
+let relayFallbackCalls = 0;
+const currentTex = {{ available: false }};
+function collabUpdateUi() {{}}
+function disconnectCollabRoom() {{ collabState.ws = null; collabState.connected = false; }}
+function connectCollabViaRelay() {{ relayFallbackCalls += 1; collabState.transport = 'relay'; }}
+function showToast() {{}}
+function collabHandleServerMsg() {{}}
+function collabJoinActiveFile() {{}}
+const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state']);
+let _origLocalCallTool = null;
+const MCP_BRIDGE = {{
+  callTool: async (name) => {{
+    if (name === 'app_collab_proxy') {{
+      return {{ ok: false, status: 0, data: {{}}, error: '无法连接协同房间: ECONNREFUSED' }};
+    }}
+    return {{ ok: true }};
+  }},
+}};
+class FakeWebSocket {{
+  constructor(url) {{ this.url = url; FakeWebSocket.last = this; }}
+  close() {{}}
+}}
+globalThis.WebSocket = FakeWebSocket;
+
+{fn_needs}
+{fn_proxy}
+{fn_connect}
+{fn_install}
+
+(async () => {{
+  if (!collabNeedsHttpRelay('ws://100.110.145.43:8790/r/demo/ws')) {{
+    throw new Error('Expected non-http webview protocol to require HTTP relay for ws://');
+  }}
+  window.location.protocol = 'http:';
+  if (collabNeedsHttpRelay('ws://100.110.145.43:8790/r/demo/ws')) {{
+    throw new Error('Expected plain http page not to force HTTP relay before WS attempt');
+  }}
+
+  // 1. collabProxyRequest must preserve error when app_collab_proxy returns ok:false with data:{{}}
+  collabState.transport = 'relay';
+  const r = await collabProxyRequest('http://100.110.145.43:8790/r/demo/api/relay', {{ payload: {{ action: 'connect' }} }});
+  if (r.ok !== false || !String(r.error || '').includes('ECONNREFUSED')) {{
+    throw new Error('collabProxyRequest swallowed proxy error: ' + JSON.stringify(r));
+  }}
+
+  // 2. installRemoteRoomRpcProxy must throw proxyRes.error instead of returning {{}}
+  installRemoteRoomRpcProxy('http://100.110.145.43:8790/r/demo/rpc', 'tok_1');
+  let caught = '';
+  try {{
+    await MCP_BRIDGE.callTool('open_paper', {{}});
+  }} catch (err) {{
+    caught = String(err && err.message || err);
+  }}
+  if (!caught.includes('ECONNREFUSED')) {{
+    throw new Error('installRemoteRoomRpcProxy swallowed proxy error: ' + caught);
+  }}
+
+  // 3. connectCollabRoom must auto-fallback to HTTP relay if initial WS closes before opening
+  collabState.transport = 'ws';
+  connectCollabRoom({{
+    roomId: 'demo',
+    token: 'tok_1',
+    wsUrl: 'ws://100.110.145.43:8790/r/demo/ws',
+    apiBase: 'http://100.110.145.43:8790/r/demo/api',
+  }});
+  FakeWebSocket.last.onclose();
+  if (relayFallbackCalls !== 1 || collabState.transport !== 'relay') {{
+    throw new Error('Expected immediate fallback to HTTP relay on initial WS close');
+  }}
+  console.log('COLLAB_REGRESSION_OK');
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+            with tempfile.TemporaryDirectory() as tmp:
+                js_file = Path(tmp) / "collab_regression.mjs"
+                js_file.write_text(harness, encoding="utf-8")
+                chk = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(chk.returncode, 0, f"Collab regression failed:\n{chk.stdout}\n{chk.stderr}")
+                self.assertIn("COLLAB_REGRESSION_OK", chk.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
