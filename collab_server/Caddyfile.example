@@ -1,0 +1,12 @@
+# Example Caddy reverse proxy with automatic HTTPS + WebSocket upgrade support.
+# Replace `paper.example.com` with your lab or personal domain.
+
+paper.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8790 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+    }
+}

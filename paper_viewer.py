@@ -42,6 +42,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import paper_lock
+try:
+    import paper_collab
+except ImportError:
+    paper_collab = None  # type: ignore[assignment]
 
 # Runtime configuration populated in main()
 PAPER_DIR: Path = Path.cwd()
@@ -2685,7 +2689,7 @@ def compile_tex_for(
         env["TEXINPUTS"] = prefix + env.get("TEXINPUTS", "")
         env["BSTINPUTS"] = prefix + env.get("BSTINPUTS", "")
 
-    cmd = [bin_path, "-interaction=nonstopmode", "-synctex=1", tex_p.stem]
+    cmd = [bin_path, "-no-shell-escape", "-interaction=nonstopmode", "-synctex=1", tex_p.stem]
     t0 = time.monotonic()
     passes = 0
     bibtex_ran = False
@@ -3304,6 +3308,135 @@ def git_sync_for(
         }
 
     raise ValueError(f"Unsupported git action: {action!r}")
+
+
+# =====================================================================
+# Phase 2 Wrappers: Comments, Git History & Track-Changes Diff PDF
+# =====================================================================
+
+def _require_collab():
+    if paper_collab is None:
+        raise RuntimeError("paper_collab module is not available.")
+    return paper_collab
+
+
+def manage_comments_for(
+    pdf_path: Path,
+    *,
+    action: str = "list",
+    thread_id: str | None = None,
+    item_id: str | None = None,
+    tex_rel: str | None = None,
+    line_start: int | None = None,
+    line_end: int | None = None,
+    quote: str | None = None,
+    author: str | None = None,
+    text: str | None = None,
+    include_resolved: bool = False,
+) -> dict[str, Any]:
+    return _require_collab().manage_comments_for(
+        pdf_path,
+        action=action,
+        thread_id=thread_id,
+        item_id=item_id,
+        tex_rel=tex_rel,
+        line_start=line_start,
+        line_end=line_end,
+        quote=quote,
+        author=author,
+        text=text,
+        include_resolved=include_resolved,
+    )
+
+
+def git_history_for(
+    pdf_path: Path,
+    *,
+    action: str = "timeline",
+    rev: str | None = None,
+    rev_a: str | None = None,
+    rev_b: str | None = None,
+    rel_path: str | None = None,
+    limit: int = 25,
+    force: bool = False,
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    return _require_collab().git_history_for(
+        path,
+        root_tex=root_tex,
+        action=action,
+        rev=rev,
+        rev_a=rev_a,
+        rev_b=rev_b,
+        rel_path=rel_path,
+        limit=limit,
+        force=force,
+        resolve_project_file_fn=_resolve_project_file,
+        save_tex_fn=lambda pp, content, force=True, tex_rel=None: save_tex_for(
+            pp, content, explicit_zh=explicit_zh, default_file=default_file, force=force, tex_rel=tex_rel
+        ),
+    )
+
+
+def build_diff_pdf_for(
+    pdf_path: Path,
+    *,
+    rev_a: str = "HEAD~1",
+    rev_b: str = "WORKTREE",
+    engine: str = "auto",
+    explicit_zh: Path | None = None,
+    default_file: str | None = None,
+) -> dict[str, Any]:
+    path = Path(pdf_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"PDF not found: {path.name}")
+    zh_path, raw_zh, _ = _load_companion_items_for_tex(path, explicit_zh=explicit_zh, default_file=default_file)
+    root_tex, _, _ = _resolve_tex_metadata(path, zh_path, raw_zh)
+    res = _require_collab().build_diff_pdf_for(
+        path, root_tex=root_tex, rev_a=rev_a, rev_b=rev_b, engine=engine
+    )
+    if res.get("ok"):
+        dp = Path(res["diff_pdf_path"])
+        res["pages"] = get_diff_pdf_meta_for(path).get("pages", [])
+        res["mtime"] = dp.stat().st_mtime if dp.is_file() else 0.0
+    return res
+
+
+def get_diff_pdf_meta_for(pdf_path: Path) -> dict[str, Any]:
+    path = Path(pdf_path).resolve()
+    dp = _require_collab().diff_pdf_path_for(path)
+    if not dp.is_file():
+        return {"ok": False, "available": False, "file": dp.name, "page_count": 0, "pages": []}
+    with _mupdf_lock:
+        doc = pymupdf.open(str(dp))
+        try:
+            pages = [{"w": round(pg.rect.width, 2), "h": round(pg.rect.height, 2)} for pg in doc]
+        finally:
+            doc.close()
+    st = dp.stat()
+    return {
+        "ok": True,
+        "available": True,
+        "file": dp.name,
+        "diff_pdf_path": str(dp),
+        "page_count": len(pages),
+        "pages": pages,
+        "mtime": st.st_mtime,
+        "mtime_str": time.strftime("%H:%M:%S", time.localtime(st.st_mtime)),
+    }
+
+
+def render_diff_pdf_page_svg_for(pdf_path: Path, page_idx: int) -> str:
+    dp = _require_collab().diff_pdf_path_for(Path(pdf_path).resolve())
+    if not dp.is_file():
+        raise FileNotFoundError("Diff PDF has not been built yet.")
+    return render_page_svg_for(dp, int(page_idx))
 
 
 def render_viewer_html(
@@ -5230,6 +5363,197 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 11.5px;
     }
     .git-popover.open { display: flex; }
+    /* Phase 3: Multi-user Live OT + Async Draft Collaboration UI */
+    .collab-menu-wrap { position: relative; }
+    .collab-popover {
+      display: none;
+      position: fixed;
+      top: 40px;
+      left: 8px;
+      width: min(376px, calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
+      max-height: 76vh;
+      overflow-y: auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+      padding: 10px;
+      z-index: 95;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .collab-popover.open { display: flex; }
+    .collab-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .collab-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 600;
+      font-size: 11.5px;
+      color: var(--text);
+    }
+    .collab-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .collab-dot.online { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
+    .collab-dot.draft { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22); }
+    .collab-role-badge {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      text-transform: uppercase;
+    }
+    .collab-members-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 5px 6px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      min-height: 28px;
+      align-items: center;
+    }
+    .collab-member-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px;
+      border-radius: 99px;
+      background: var(--btn-bg);
+      border: 1px solid var(--border);
+      font-size: 10.5px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .collab-member-chip:hover { border-color: var(--accent); }
+    .collab-member-swatch {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .collab-mode-seg {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      background: var(--bg);
+      padding: 3px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+    }
+    .collab-mode-seg button {
+      height: 24px;
+      font-size: 11px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .collab-mode-seg button.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .collab-draft-box {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+    .collab-draft-box.open { display: flex; }
+    .collab-draft-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .collab-draft-actions button {
+      height: 24px;
+      font-size: 11px;
+      padding: 0 8px;
+    }
+    .collab-invite-box {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .collab-invite-btns {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .collab-invite-btns button {
+      height: 22px;
+      font-size: 10.5px;
+      padding: 0 7px;
+    }
+    .collab-connect-form {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .collab-connect-form input {
+      width: 100%;
+      box-sizing: border-box;
+      height: 25px;
+      font-size: 11px;
+      padding: 0 7px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .tex-collab-strip {
+      display: none;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 3px 8px;
+      background: var(--toolbar);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .tex-collab-strip.open { display: flex; }
+    .collab-draft-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 9px;
+      background: rgba(245, 158, 11, 0.14);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.42);
+      color: var(--text);
+      font-size: 11px;
+    }
+    .collab-draft-banner.open { display: flex; }
+    .collab-draft-banner.conflict {
+      background: rgba(239, 68, 68, 0.16);
+      border-bottom-color: rgba(239, 68, 68, 0.5);
+    }
     .git-pop-head {
       display: flex;
       align-items: center;
@@ -5357,6 +5681,190 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .tex-mirror-ln {
       min-height: 20px;
     }
+    /* Phase 2: Review Comments, Version History Timeline & Diff PDF Banner */
+    .diff-pdf-banner {
+      display: none;
+      position: sticky;
+      top: 0;
+      z-index: 35;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.94), rgba(124, 58, 237, 0.94));
+      color: #ffffff;
+      font-size: 11.5px;
+      font-weight: 600;
+      box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
+    }
+    .diff-pdf-banner.open { display: flex; }
+    .diff-pdf-banner button {
+      height: 23px;
+      font-size: 11px;
+      padding: 0 9px;
+      background: rgba(255, 255, 255, 0.18);
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      color: #ffffff;
+    }
+    .diff-pdf-banner button:hover { background: rgba(255, 255, 255, 0.30); }
+    .side-subview {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .side-subview.open { display: flex; }
+    .subview-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 6px 10px;
+      background: var(--card);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .subview-bar button {
+      height: 22px;
+      font-size: 11px;
+      padding: 0 7px;
+    }
+    .subview-bar input, .subview-bar select {
+      height: 22px;
+      font-size: 11px;
+      padding: 0 6px;
+      background: var(--bg);
+    }
+    .subview-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 9px 10px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .comment-composer, .comment-thread, .hist-card, .hist-compare-box {
+      background: var(--card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+    .comment-thread.is-resolved { opacity: 0.72; }
+    .comment-thread-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .comment-loc-btn {
+      height: 20px;
+      font-size: 10.5px;
+      padding: 0 6px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--accent);
+      border-color: rgba(106, 161, 255, 0.45);
+      background: var(--accent-soft);
+    }
+    .comment-quote {
+      padding: 4px 7px;
+      border-left: 2.5px solid var(--accent);
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 11px;
+      border-radius: 0 4px 4px 0;
+      font-style: italic;
+    }
+    .comment-msg {
+      padding: 5px 7px;
+      border-radius: 5px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .comment-msg-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .comment-msg-author { font-weight: 600; color: var(--text); }
+    .comment-msg-body { color: var(--zh-text); white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+    .comment-reply-row {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+    }
+    .comment-reply-row input {
+      flex: 1;
+      height: 24px;
+      font-size: 11px;
+      padding: 0 7px;
+      background: var(--bg);
+    }
+    .comment-actions-row {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .comment-actions-row button {
+      height: 21px;
+      font-size: 10.5px;
+      padding: 0 7px;
+    }
+    .hist-compare-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .hist-compare-row select {
+      flex: 1;
+      min-width: 110px;
+      height: 24px;
+      font-size: 11px;
+    }
+    .hist-diff-box {
+      display: none;
+      max-height: 260px;
+      overflow: auto;
+      margin: 0;
+      padding: 7px 8px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10.5px;
+      line-height: 1.42;
+      white-space: pre;
+      user-select: text;
+    }
+    .hist-diff-box.open { display: block; }
+    .hist-file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 3px 6px;
+      border-radius: 4px;
+      background: var(--bg);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10.5px;
+    }
+    .hist-file-row button {
+      height: 19px;
+      font-size: 10px;
+      padding: 0 6px;
+    }
   </style>
 </head>
 <body>
@@ -5398,6 +5906,53 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="spacer"></div>
       <div class="group">
+        <div class="collab-menu-wrap">
+          <button id="collabMenuBtn" title="多人实时同屏协同 / TeXPage 风格异步草稿与邀请链接">🌐 协同</button>
+          <div id="collabPopover" class="collab-popover">
+            <div class="collab-head">
+              <span class="collab-status-pill">
+                <span id="collabStatusDot" class="collab-dot"></span>
+                <span id="collabStatusLabel">单机模式（未连接房间）</span>
+              </span>
+              <span id="collabRoleBadge" class="collab-role-badge" style="display:none;">VIEWER</span>
+            </div>
+            <div id="collabRoomMeta" class="muted" style="font-size:10.5px;">启动 collab_server/server.mjs 后，可将邀请链接粘贴到下方接入多人实时协同或异步草稿模式。</div>
+            <div id="collabOnlineSection" style="display:none;flex-direction:column;gap:7px;">
+              <div class="collab-mode-seg">
+                <button id="collabModeLiveBtn" class="active" title="所有修改通过 OT 实时同步到全员屏幕">⚡ 实时同屏</button>
+                <button id="collabModeDraftBtn" title="修改仅保存在个人隔离草稿区，可独立预览 PDF 后三路合并提交">📝 异步草稿</button>
+              </div>
+              <div id="collabDraftBox" class="collab-draft-box">
+                <div id="collabDraftInfo" style="font-size:11px;font-weight:500;">个人草稿模式：修改不会影响公共稿</div>
+                <div class="collab-draft-actions">
+                  <button id="collabDraftSaveBtn" title="将当前编辑内容保存到个人草稿区">💾 保存草稿</button>
+                  <button id="collabDraftPreviewBtn" title="在隔离沙箱中编译个人预览 PDF（不影响公共 PDF）">👁 个人预览 PDF</button>
+                  <button id="collabDraftMergeBtn" class="tex-compile-btn" title="运行三路合并将个人草稿提交到公共稿">🔀 合并提交</button>
+                  <button id="collabDraftDiscardBtn" title="放弃当前文件的个人草稿">🗑 放弃</button>
+                </div>
+              </div>
+              <div>
+                <div class="muted" style="font-size:10.5px;margin-bottom:3px;">在线协作者（点击跳转到对方光标行）</div>
+                <div id="collabMembersList" class="collab-members-list"></div>
+              </div>
+              <div id="collabInviteBox" class="collab-invite-box" style="display:none;">
+                <div class="muted" style="font-size:10.5px;">复制带角色权限的房间邀请链接</div>
+                <div id="collabInviteBtns" class="collab-invite-btns"></div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="collabNickInput" type="text" placeholder="我的协作昵称..." style="flex:1;height:24px;font-size:11px;padding:0 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;" />
+                <button id="collabDisconnectBtn" style="height:24px;font-size:11px;padding:0 8px;">断开</button>
+              </div>
+            </div>
+            <div id="collabConnectForm" class="collab-connect-form">
+              <input id="collabJoinUrlInput" type="text" placeholder="粘贴邀请链接（如 http://host:8790/r/paper?token=edt_...）" />
+              <div style="display:flex;gap:5px;">
+                <input id="collabJoinNickInput" type="text" placeholder="协作昵称（如 Ding）" style="flex:1;" />
+                <button id="collabJoinBtn" class="tex-compile-btn" style="height:25px;font-size:11px;padding:0 10px;white-space:nowrap;">加入房间</button>
+              </div>
+            </div>
+          </div>
+        </div>
         <div class="git-menu-wrap">
           <button id="gitMenuBtn" title="本地 Git / GitHub 协作同步（拉取、Diff 预览、一键提交推送）">⎇ Git</button>
           <div id="gitPopover" class="git-popover">
@@ -5466,7 +6021,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </section>
         <div id="splitterTex" class="splitter hidden" title="拖动调整 LaTeX 源码与中文对照宽度"></div>
-        <main id="viewer" class="viewer"><div id="viewerInner" class="viewer-inner"></div></main>
+        <main id="viewer" class="viewer">
+          <div id="diffPdfBanner" class="diff-pdf-banner">
+            <span id="diffPdfBannerText">📑 正在审阅修订对比 PDF</span>
+            <button id="exitDiffPdfBtn" type="button">✕ 返回原论文 PDF</button>
+          </div>
+          <div id="viewerInner" class="viewer-inner"></div>
+        </main>
         <div id="splitter" class="splitter" title="拖动调整分栏比例"></div>
         <section id="zhPane" class="zh-pane">
           <div id="zhPaneHeader" class="zh-header">
@@ -5482,6 +6043,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 </button>
                 <button id="paneTabBothBtn" class="pane-tab" title="三栏并列：LaTeX 源码 | 中文对照 | 论文 PDF (Alt+3)">
                   <span>三栏</span>
+                </button>
+                <button id="paneTabCommentsBtn" class="pane-tab" title="段落与行级审稿批注（支持回复、解决状态与一键交 AI 修改）">
+                  <span>💬 批注</span>
+                  <span id="commentsCountPill" class="pill" style="display:none;">0</span>
+                </button>
+                <button id="paneTabHistoryBtn" class="pane-tab" title="Git 版本历史时间线、单章回滚与 Track-Changes Diff PDF">
+                  <span>🕒 历史</span>
                 </button>
               </div>
               <div style="display:flex;align-items:center;gap:6px;">
@@ -5574,6 +6142,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
                     <button id="texJumpPdfBtn" title="SyncTeX 正向跳转至左侧 PDF 对应位置 (Ctrl+J)">↖ 定位 PDF</button>
                   </div>
                 </div>
+                <div id="texCollabStrip" class="tex-collab-strip"></div>
+                <div id="texDraftBanner" class="collab-draft-banner">
+                  <span id="texDraftBannerText">📝 异步个人草稿模式 · 修改仅对自己可见</span>
+                  <div style="display:flex;gap:5px;flex-shrink:0;">
+                    <button id="texDraftQuickPreviewBtn" style="height:21px;font-size:10.5px;padding:0 7px;">👁 个人预览</button>
+                    <button id="texDraftQuickMergeBtn" class="tex-compile-btn" style="height:21px;font-size:10.5px;padding:0 8px;">🔀 合并提交</button>
+                  </div>
+                </div>
                 <div id="texFindBar" class="tex-find-bar">
                   <input id="texFindInput" type="text" placeholder="查找..." />
                   <span id="texFindCount" class="tex-find-count">0/0</span>
@@ -5616,12 +6192,65 @@ HTML_PAGE = r"""<!DOCTYPE html>
               </div>
             </div>
           </div>
+          <div id="commentsViewWrap" class="side-subview">
+            <div class="subview-bar">
+              <div style="display:flex;gap:4px;align-items:center;">
+                <button id="commentsFilterOpenBtn" class="active" type="button">未解决</button>
+                <button id="commentsFilterAllBtn" type="button">全部</button>
+                <button id="commentsExportMdBtn" type="button" title="复制 Markdown 批注清单">📋 导出</button>
+                <button id="commentsRefreshBtn" type="button" title="刷新批注">↻</button>
+              </div>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <span class="muted">署名:</span>
+                <input id="commentAuthorInput" type="text" style="width:82px;" placeholder="Author" />
+              </div>
+            </div>
+            <div class="subview-scroll">
+              <div id="commentComposer" class="comment-composer">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span id="commentTargetLabel" class="muted">新建全稿批注（点击任意卡片「💬」或划选 PDF 文本可绑定位置）</span>
+                  <button id="commentClearTargetBtn" type="button" style="display:none;height:19px;font-size:10px;padding:0 5px;">✕ 清除定位</button>
+                </div>
+                <div id="commentTargetQuote" class="comment-quote" style="display:none;"></div>
+                <textarea id="commentNewText" rows="3" style="width:100%;padding:6px 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;font-size:11.5px;resize:vertical;" placeholder="输入审稿批注、导师意见或修改建议 (Ctrl+Enter 发表)..."></textarea>
+                <div style="display:flex;justify-content:flex-end;gap:6px;">
+                  <button id="commentCreateBtn" type="button" class="tex-compile-btn" style="height:24px;padding:0 10px;">➕ 发表批注</button>
+                </div>
+              </div>
+              <div id="commentsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+            </div>
+          </div>
+          <div id="historyViewWrap" class="side-subview">
+            <div class="subview-bar">
+              <span id="histBranchLabel" style="font-weight:600;color:var(--accent);">🕒 Git 版本历史 &amp; 修订对比</span>
+              <button id="histRefreshBtn" type="button" title="刷新提交时间线">↻ 刷新</button>
+            </div>
+            <div class="subview-scroll">
+              <div id="historyCompareBox" class="hist-compare-box">
+                <div style="font-weight:600;font-size:11.5px;">Track Changes 修订对比（代码 Diff / 审阅 Diff PDF）</div>
+                <div class="hist-compare-row">
+                  <select id="histRevASelect" title="旧版本 (Base)"></select>
+                  <span class="muted">→</span>
+                  <select id="histRevBSelect" title="新版本 (Target)"></select>
+                </div>
+                <div class="hist-compare-row">
+                  <button id="histCompareBtn" type="button" style="height:24px;padding:0 9px;">🔍 代码红绿 Diff</button>
+                  <button id="histDiffPdfBtn" type="button" class="tex-compile-btn" style="height:24px;padding:0 9px;">📑 生成审阅 Diff PDF</button>
+                </div>
+                <div id="histDiffSummary" class="muted" style="font-size:10.5px;"></div>
+                <div id="histCompareFiles" style="display:flex;flex-direction:column;gap:3px;"></div>
+                <pre id="histDiffBox" class="hist-diff-box"></pre>
+              </div>
+              <div id="histTimelineList" style="display:flex;flex-direction:column;gap:7px;"></div>
+            </div>
+          </div>
         </section>
       </div>
     </div>
   </div>
   <div id="selActionBar" class="sel-action-bar">
     <button id="selEditTexBtn" title="在右侧直接打开 LaTeX 源码并定位到所选语句改写英文">📝 源码改写</button>
+    <button id="selCommentBtn" title="针对当前选中文本发表一条审稿批注">💬 批注</button>
     <button id="selAttachBtn" title="打开自定义提问浮层并带入当前选区，直发左侧对话 (Alt+C)">📎 提问对话</button>
     <button id="selReviewBtn" title="打开审校浮层并带入当前选区（Shift+点击直接秒发）(Alt+R)">✨ 审校选区</button>
   </div>
@@ -5943,9 +6572,39 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const lockModeDenyBtn = document.getElementById('lockModeDenyBtn');
     const lockModeAskBtn = document.getElementById('lockModeAskBtn');
     const lockSecList = document.getElementById('lockSecList');
+    const diffPdfBanner = document.getElementById('diffPdfBanner');
+    const diffPdfBannerText = document.getElementById('diffPdfBannerText');
+    const exitDiffPdfBtn = document.getElementById('exitDiffPdfBtn');
+    const paneTabCommentsBtn = document.getElementById('paneTabCommentsBtn');
+    const commentsCountPill = document.getElementById('commentsCountPill');
+    const paneTabHistoryBtn = document.getElementById('paneTabHistoryBtn');
+    const commentsViewWrap = document.getElementById('commentsViewWrap');
+    const commentsFilterOpenBtn = document.getElementById('commentsFilterOpenBtn');
+    const commentsFilterAllBtn = document.getElementById('commentsFilterAllBtn');
+    const commentsExportMdBtn = document.getElementById('commentsExportMdBtn');
+    const commentsRefreshBtn = document.getElementById('commentsRefreshBtn');
+    const commentAuthorInput = document.getElementById('commentAuthorInput');
+    const commentTargetLabel = document.getElementById('commentTargetLabel');
+    const commentClearTargetBtn = document.getElementById('commentClearTargetBtn');
+    const commentTargetQuote = document.getElementById('commentTargetQuote');
+    const commentNewText = document.getElementById('commentNewText');
+    const commentCreateBtn = document.getElementById('commentCreateBtn');
+    const commentsList = document.getElementById('commentsList');
+    const historyViewWrap = document.getElementById('historyViewWrap');
+    const histBranchLabel = document.getElementById('histBranchLabel');
+    const histRefreshBtn = document.getElementById('histRefreshBtn');
+    const histRevASelect = document.getElementById('histRevASelect');
+    const histRevBSelect = document.getElementById('histRevBSelect');
+    const histCompareBtn = document.getElementById('histCompareBtn');
+    const histDiffPdfBtn = document.getElementById('histDiffPdfBtn');
+    const histDiffSummary = document.getElementById('histDiffSummary');
+    const histCompareFiles = document.getElementById('histCompareFiles');
+    const histDiffBox = document.getElementById('histDiffBox');
+    const histTimelineList = document.getElementById('histTimelineList');
+    const selCommentBtn = document.getElementById('selCommentBtn');
 
     const savedRightMode = safeStorageGet('paper_right_mode');
-    let rightPaneMode = (savedRightMode === 'tex' || savedRightMode === 'both') ? savedRightMode : 'zh';
+    let rightPaneMode = ['tex', 'both', 'comments', 'history'].includes(savedRightMode) ? savedRightMode : 'zh';
     let lastTwoColMode = rightPaneMode === 'tex' ? 'tex' : 'zh';
     let triWidths = [34, 28, 38];
     try {
@@ -5992,6 +6651,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     let gitBusy = false;
     let synctexFlashTimer = null;
     let inlineCardEdit = null; // In-card inline LaTeX editor state inside Chinese companion panel
+    let commentsData = null;
+    let commentsFilterMode = 'open'; // 'open' | 'all'
+    let commentDraftTarget = null; // { item_id, tex_rel, line_start, line_end, quote }
+    let historyData = null;
+    let historyExpandedRev = null;
+    let historyRestoreConfirmKey = '';
+    let diffPdfState = null; // { active, rev_a, rev_b, pages, page_count, added_words, deleted_words, diff_engine, mtime, prevPage }
+    if (commentAuthorInput) {
+      commentAuthorInput.value = safeStorageGet('paper_comment_author') || 'Author';
+    }
 
     let toastTimer = null;
     function showToast(msg) {
@@ -6645,6 +7314,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         closeAssetPreview();
         closeTexAutocomplete();
         inlineCardEdit = null;
+        commentsData = null;
+        historyData = null;
+        if (diffPdfState && diffPdfState.active) {
+          diffPdfState = null;
+          if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+        }
         texDirty = false;
         texConflictPending = false;
         activeTexItemId = null;
@@ -7412,8 +8087,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function applyLayoutState(persist = true) {
       const isBoth = (rightPaneMode === 'both');
       const isTexSolo = (rightPaneMode === 'tex');
+      const isComments = (rightPaneMode === 'comments');
+      const isHistory = (rightPaneMode === 'history');
       const showTex = zhVisible && (isTexSolo || isBoth);
-      const showZh = zhVisible && (!isTexSolo);
+      const showZh = zhVisible && (rightPaneMode === 'zh' || isBoth);
+      const showComments = zhVisible && isComments;
+      const showHistory = zhVisible && isHistory;
       const wasTri = splitContainer.classList.contains('tri-col');
 
       if (isBoth && zhVisible) {
@@ -7453,11 +8132,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (paneTabZhBtn) paneTabZhBtn.classList.toggle('active', rightPaneMode === 'zh');
       if (paneTabTexBtn) paneTabTexBtn.classList.toggle('active', isTexSolo);
       if (paneTabBothBtn) paneTabBothBtn.classList.toggle('active', isBoth);
+      if (paneTabCommentsBtn) paneTabCommentsBtn.classList.toggle('active', isComments);
+      if (paneTabHistoryBtn) paneTabHistoryBtn.classList.toggle('active', isHistory);
       if (zhControlsRow) zhControlsRow.classList.toggle('hidden', !showZh);
       if (texControlsRow) texControlsRow.classList.toggle('open', showTex);
       if (zhList) zhList.classList.toggle('hidden', !showZh);
       if (zhTipBar) zhTipBar.classList.toggle('hidden', !showZh);
       if (texViewWrap) texViewWrap.classList.toggle('open', showTex);
+      if (commentsViewWrap) commentsViewWrap.classList.toggle('open', showComments);
+      if (historyViewWrap) historyViewWrap.classList.toggle('open', showHistory);
       if (texWrapBtn) texWrapBtn.classList.toggle('active', texWrap);
       if (texSyntaxBtn) texSyntaxBtn.classList.toggle('active', texSyntaxOn);
       if (texTreeToggleBtn) texTreeToggleBtn.classList.toggle('active', texTreeVisible);
@@ -7498,11 +8181,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             loadProjectFiles(false);
           }
         }
+        if (showComments && (currentPdfPath || currentFile || !IS_MCP_APP)) {
+          loadComments(false);
+        }
+        if (showHistory && (currentPdfPath || currentFile || !IS_MCP_APP)) {
+          loadHistoryTimeline(false);
+        }
       });
     }
 
     async function setRightPaneMode(mode, targetItemId = null, focusEditor = false) {
-      let nextMode = (mode === 'both' || mode === 'tex') ? mode : 'zh';
+      let nextMode = ['both', 'tex', 'comments', 'history'].includes(mode) ? mode : 'zh';
       if (nextMode === 'tex' && rightPaneMode === 'both' && targetItemId) {
         nextMode = 'both';
       }
@@ -7534,6 +8223,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           renderTexHighlight();
           if (focusEditor && texTextarea) texTextarea.focus();
         }
+      } else if (nextMode === 'comments') {
+        await loadComments(false);
+      } else if (nextMode === 'history') {
+        await loadHistoryTimeline(false);
       } else if (targetItemId && itemById[targetItemId]) {
         jumpToZhItem(targetItemId, true);
       }
@@ -8303,6 +8996,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         renderTexGutter();
         renderTexHighlight();
         updateTexSpanBanner();
+        if (typeof collabJoinActiveFile === 'function') collabJoinActiveFile();
         if (texFindBar && texFindBar.classList.contains('open')) recomputeTexFindMatches(false);
         if (!switchedSubfile && preserveScrollNeeded(isAuto, forceDisk) && texTextarea) {
           texTextarea.scrollTop = prevScroll;
@@ -8331,6 +9025,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function saveTexContent(forceOverride = false) {
       if (!currentTex || !currentTex.available || !texTextarea || texSaving) return false;
+      if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
+        return await collabSaveDraft();
+      }
+      if (typeof collabFlushNow === 'function') collabFlushNow();
       const force = Boolean(forceOverride || texConflictPending);
       const activeRel = currentTex.tex_rel || undefined;
       texSaving = true;
@@ -8408,6 +9106,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function saveAndCompileTex() {
       if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
+      if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
+        await collabCompileDraftPreview();
+        return;
+      }
+      if (typeof collabFlushNow === 'function') collabFlushNow();
       const force = Boolean(texConflictPending);
       const activeRel = currentTex.tex_rel || undefined;
       const chosenEngine = (texEngineSelect && texEngineSelect.value) ? texEngineSelect.value : (texEngine || 'auto');
@@ -9530,6 +10233,729 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         gitBusy = false;
         if (gitPushBtn) gitPushBtn.textContent = '⬆ 推送';
         if (gitStateData) renderGitPopover(gitStateData);
+      }
+    }
+
+    // ---- Phase 2: Threaded Review Comments, Version History & Diff PDF Mode ----
+    function renderColorizedDiffInto(preEl, diffText) {
+      if (!preEl) return;
+      preEl.textContent = '';
+      const frag = document.createDocumentFragment();
+      const txt = diffText || '（无文本改动 Diff）';
+      txt.split('\n').forEach((ln, idx, arr) => {
+        const sp = document.createElement('span');
+        if (ln.startsWith('+') && !ln.startsWith('+++')) sp.className = 'git-diff-add';
+        else if (ln.startsWith('-') && !ln.startsWith('---')) sp.className = 'git-diff-del';
+        else if (ln.startsWith('@@') || ln.startsWith('diff --git')) sp.className = 'git-diff-hunk';
+        sp.textContent = ln + (idx < arr.length - 1 ? '\n' : '');
+        frag.appendChild(sp);
+      });
+      preEl.appendChild(frag);
+      preEl.classList.add('open');
+    }
+
+    function updateCommentComposerTarget() {
+      if (!commentTargetLabel) return;
+      if (!commentDraftTarget) {
+        commentTargetLabel.textContent = '新建全稿批注（点击任意卡片「💬」或划选 PDF 文本可绑定位置）';
+        if (commentClearTargetBtn) commentClearTargetBtn.style.display = 'none';
+        if (commentTargetQuote) { commentTargetQuote.style.display = 'none'; commentTargetQuote.textContent = ''; }
+        return;
+      }
+      const parts = [];
+      if (commentDraftTarget.item_id) parts.push(commentDraftTarget.item_id);
+      if (commentDraftTarget.tex_rel) {
+        const lnS = commentDraftTarget.line_start ? `:L${commentDraftTarget.line_start}` : '';
+        parts.push(`${commentDraftTarget.tex_rel}${lnS}`);
+      }
+      commentTargetLabel.textContent = `定位批注：${parts.join(' · ') || '当前选区'}`;
+      if (commentClearTargetBtn) commentClearTargetBtn.style.display = 'inline-flex';
+      if (commentTargetQuote) {
+        if (commentDraftTarget.quote) {
+          commentTargetQuote.textContent = commentDraftTarget.quote.slice(0, 220);
+          commentTargetQuote.style.display = 'block';
+        } else {
+          commentTargetQuote.style.display = 'none';
+        }
+      }
+    }
+
+    async function openCommentForTarget(target) {
+      commentDraftTarget = target || null;
+      updateCommentComposerTarget();
+      await setRightPaneMode('comments');
+      if (commentNewText) commentNewText.focus();
+    }
+
+    async function callCommentsApi(payload) {
+      if (IS_MCP_APP) {
+        return await MCP_BRIDGE.callTool(
+          'app_comments',
+          {
+            ...payload,
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+            zh_path: currentZhPath || undefined,
+          },
+          7,
+        );
+      }
+      if (payload.action === 'list' || payload.action === 'export_markdown') {
+        const qs = `action=${encodeURIComponent(payload.action)}${payload.include_resolved ? '&include_resolved=1' : ''}${currentFile ? '&file=' + encodeURIComponent(currentFile) : ''}`;
+        const res = await fetch(`/api/comments?${qs}`, { cache: 'no-store' });
+        return await res.json();
+      }
+      const res = await fetch('/api/comments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+        body: JSON.stringify({ file: currentFile, ...payload }),
+      });
+      return await res.json();
+    }
+
+    function sendCommentThreadToAgent(thread) {
+      if (!thread) return;
+      const item = thread.item_id ? itemById[thread.item_id] : null;
+      const msgsText = (thread.messages || [])
+        .map(m => `- ${m.author || 'Reviewer'} (${m.created_at || ''}): ${m.text || ''}`)
+        .join('\n');
+      const locTag = [thread.item_id, thread.tex_rel ? `${thread.tex_rel}${thread.line_start ? ':L' + thread.line_start : ''}` : ''].filter(Boolean).join(' · ');
+      const prompt = [
+        `请根据以下合作者审稿批注修改论文 ${currentFile || ''}（若对应段落已锁定，请先给出修改方案不要直接改源码）：`,
+        locTag ? `目标位置：${locTag}` : '',
+        thread.quote ? `引用片段：${thread.quote}` : '',
+        '',
+        '批注记录：',
+        msgsText,
+        item ? `\n段落上下文：\n${formatItemContextMarkdown(item, thread.quote || '')}` : '',
+      ].filter(Boolean).join('\n');
+
+      if (IS_MCP_APP && MCP_BRIDGE) {
+        MCP_BRIDGE.sendMessage(prompt).then(r => {
+          showToast(r && r.ok ? `已将批注 ${thread.id} 发给 Agent 修改` : '发送给 Agent 失败');
+        }).catch(() => showToast('发送给 Agent 失败'));
+      } else if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(prompt).then(() => showToast('已复制批注修改指令到剪贴板')).catch(() => showToast('复制失败'));
+      }
+    }
+
+    function renderCommentsList() {
+      if (!commentsList) return;
+      const openCnt = commentsData ? (commentsData.open_count || 0) : 0;
+      if (commentsCountPill) {
+        commentsCountPill.textContent = String(openCnt);
+        commentsCountPill.style.display = openCnt > 0 ? 'inline-block' : 'none';
+      }
+      if (commentsFilterOpenBtn) commentsFilterOpenBtn.classList.toggle('active', commentsFilterMode === 'open');
+      if (commentsFilterAllBtn) commentsFilterAllBtn.classList.toggle('active', commentsFilterMode === 'all');
+
+      commentsList.textContent = '';
+      const allThreads = (commentsData && Array.isArray(commentsData.threads)) ? commentsData.threads : [];
+      const shown = allThreads.filter(t => commentsFilterMode === 'all' || t.status !== 'resolved');
+      if (!shown.length) {
+        const empty = document.createElement('div');
+        empty.className = 'zh-empty';
+        empty.textContent = commentsFilterMode === 'open' ? '当前没有未解决的审稿批注。' : '暂无审稿批注。';
+        commentsList.appendChild(empty);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      shown.forEach(t => {
+        const isRes = t.status === 'resolved';
+        const card = document.createElement('div');
+        card.className = 'comment-thread' + (isRes ? ' is-resolved' : '');
+
+        const head = document.createElement('div');
+        head.className = 'comment-thread-head';
+        const left = document.createElement('div');
+        left.style.display = 'flex';
+        left.style.alignItems = 'center';
+        left.style.gap = '5px';
+
+        const stBadge = document.createElement('span');
+        stBadge.className = 'badge';
+        stBadge.textContent = isRes ? '✅ 已解决' : '💬 待处理';
+        left.appendChild(stBadge);
+
+        const locParts = [];
+        if (t.item_id) locParts.push(t.item_id);
+        if (t.tex_rel) locParts.push(`${t.tex_rel}${t.line_start ? ':L' + t.line_start : ''}`);
+        if (locParts.length) {
+          const locBtn = document.createElement('button');
+          locBtn.type = 'button';
+          locBtn.className = 'comment-loc-btn';
+          locBtn.textContent = locParts.join(' · ');
+          locBtn.title = '点击定位到 PDF 与对应源码行';
+          locBtn.onclick = async () => {
+            if (t.item_id && itemById[t.item_id]) {
+              jumpToPdfItem(t.item_id, itemById[t.item_id].page || currentPage);
+              flashPdfBlock(t.item_id);
+            } else if (t.tex_rel && t.line_start) {
+              await setRightPaneMode('tex');
+              if (!texDirty && currentTex && (currentTex.tex_rel || currentTex.tex) !== t.tex_rel) {
+                await loadTex(false, false, t.tex_rel);
+              }
+              jumpToTexLine(t.line_start, t.line_end || t.line_start, null, true);
+            }
+          };
+          left.appendChild(locBtn);
+        }
+        head.appendChild(left);
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'muted';
+        timeEl.style.fontSize = '10px';
+        timeEl.textContent = t.updated_at || t.created_at || '';
+        head.appendChild(timeEl);
+        card.appendChild(head);
+
+        if (t.quote) {
+          const qEl = document.createElement('div');
+          qEl.className = 'comment-quote';
+          qEl.textContent = t.quote;
+          card.appendChild(qEl);
+        }
+
+        (t.messages || []).forEach(m => {
+          const mBox = document.createElement('div');
+          mBox.className = 'comment-msg';
+          const mMeta = document.createElement('div');
+          mMeta.className = 'comment-msg-meta';
+          const auth = document.createElement('span');
+          auth.className = 'comment-msg-author';
+          auth.textContent = m.author || 'Author';
+          const dt = document.createElement('span');
+          dt.textContent = m.created_at || '';
+          mMeta.appendChild(auth);
+          mMeta.appendChild(dt);
+          const mBody = document.createElement('div');
+          mBody.className = 'comment-msg-body';
+          mBody.textContent = m.text || '';
+          mBox.appendChild(mMeta);
+          mBox.appendChild(mBody);
+          card.appendChild(mBox);
+        });
+
+        const repRow = document.createElement('div');
+        repRow.className = 'comment-reply-row';
+        const repInput = document.createElement('input');
+        repInput.type = 'text';
+        repInput.placeholder = '输入回复...';
+        const repBtn = document.createElement('button');
+        repBtn.type = 'button';
+        repBtn.textContent = '回复';
+        const doReply = async () => {
+          const txt = repInput.value.trim();
+          if (!txt) return;
+          const author = (commentAuthorInput?.value || 'Author').trim() || 'Author';
+          const res = await callCommentsApi({ action: 'reply', thread_id: t.id, author, text: txt });
+          if (res && res.ok) {
+            commentsData = res;
+            renderCommentsList();
+            if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
+          }
+        };
+        repBtn.onclick = doReply;
+        repInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); doReply(); } };
+        repRow.appendChild(repInput);
+        repRow.appendChild(repBtn);
+        card.appendChild(repRow);
+
+        const acts = document.createElement('div');
+        acts.className = 'comment-actions-row';
+
+        const aiBtn = document.createElement('button');
+        aiBtn.type = 'button';
+        aiBtn.className = 'tex-compile-btn';
+        aiBtn.textContent = IS_MCP_APP ? '✨ 交 AI 按批注修改' : '📋 复制 AI 修改指令';
+        aiBtn.onclick = () => sendCommentThreadToAgent(t);
+        acts.appendChild(aiBtn);
+
+        const resBtn = document.createElement('button');
+        resBtn.type = 'button';
+        resBtn.textContent = isRes ? '↺ 重新打开' : '✅ 标记已解决';
+        resBtn.onclick = async () => {
+          const res = await callCommentsApi({ action: isRes ? 'reopen' : 'resolve', thread_id: t.id });
+          if (res && res.ok) {
+            commentsData = res;
+            renderCommentsList();
+            if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
+          }
+        };
+        acts.appendChild(resBtn);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.textContent = '🗑 删除';
+        delBtn.onclick = async () => {
+          const res = await callCommentsApi({ action: 'delete_thread', thread_id: t.id });
+          if (res && res.ok) {
+            commentsData = res;
+            renderCommentsList();
+            if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
+          }
+        };
+        acts.appendChild(delBtn);
+
+        card.appendChild(acts);
+        frag.appendChild(card);
+      });
+      commentsList.appendChild(frag);
+    }
+
+    async function loadComments(silent = true) {
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      try {
+        const res = await callCommentsApi({ action: 'list' });
+        if (res && res.ok) {
+          commentsData = res;
+          renderCommentsList();
+        }
+      } catch (e) {
+        if (!silent) showToast('读取批注失败: ' + (e?.message || e));
+      }
+    }
+
+    async function callHistoryApi(payload) {
+      if (IS_MCP_APP) {
+        return await MCP_BRIDGE.callTool(
+          'app_git_history',
+          {
+            ...payload,
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+            zh_path: currentZhPath || undefined,
+          },
+          7,
+        );
+      }
+      if (payload.action === 'restore_file') {
+        const res = await fetch('/api/history', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+          body: JSON.stringify({ file: currentFile, ...payload }),
+        });
+        return await res.json();
+      }
+      const qs = new URLSearchParams({ action: payload.action || 'timeline' });
+      if (currentFile) qs.set('file', currentFile);
+      if (payload.rev) qs.set('rev', payload.rev);
+      if (payload.rev_a) qs.set('rev_a', payload.rev_a);
+      if (payload.rev_b) qs.set('rev_b', payload.rev_b);
+      if (payload.rel_path) qs.set('rel', payload.rel_path);
+      if (payload.limit) qs.set('limit', String(payload.limit));
+      const res = await fetch(`/api/history?${qs.toString()}`, { cache: 'no-store' });
+      return await res.json();
+    }
+
+    function populateHistoryRevDropdowns(data) {
+      if (!histRevASelect || !histRevBSelect) return;
+      const prevA = histRevASelect.value;
+      const prevB = histRevBSelect.value;
+      const commits = Array.isArray(data?.commits) ? data.commits : [];
+      const branches = Array.isArray(data?.branches) ? data.branches : [];
+      const tags = Array.isArray(data?.tags) ? data.tags : [];
+
+      const fillSel = (sel, includeWorktree) => {
+        sel.textContent = '';
+        if (includeWorktree) {
+          const opt = document.createElement('option');
+          opt.value = 'WORKTREE';
+          opt.textContent = '当前工作区 (WORKTREE)';
+          sel.appendChild(opt);
+        }
+        commits.forEach((c, idx) => {
+          const opt = document.createElement('option');
+          opt.value = c.short_hash;
+          opt.textContent = `${c.short_hash}${idx === 0 ? ' (HEAD)' : ''} · ${c.date} · ${(c.subject || '').slice(0, 28)}`;
+          sel.appendChild(opt);
+        });
+        branches.forEach(b => {
+          const opt = document.createElement('option');
+          opt.value = b;
+          opt.textContent = `分支: ${b}`;
+          sel.appendChild(opt);
+        });
+        tags.forEach(t => {
+          const opt = document.createElement('option');
+          opt.value = t;
+          opt.textContent = `标签: ${t}`;
+          sel.appendChild(opt);
+        });
+      };
+
+      fillSel(histRevASelect, false);
+      fillSel(histRevBSelect, true);
+      if (prevA && Array.from(histRevASelect.options).some(o => o.value === prevA)) {
+        histRevASelect.value = prevA;
+      } else if (commits.length >= 2) {
+        histRevASelect.value = commits[1].short_hash;
+      } else if (commits.length === 1) {
+        histRevASelect.value = commits[0].short_hash;
+      }
+      if (prevB && Array.from(histRevBSelect.options).some(o => o.value === prevB)) {
+        histRevBSelect.value = prevB;
+      } else {
+        histRevBSelect.value = 'WORKTREE';
+      }
+    }
+
+    async function runHistoryCompare() {
+      const ra = histRevASelect?.value;
+      const rb = histRevBSelect?.value || 'WORKTREE';
+      if (!ra) { showToast('请先选择旧版本 (Base)'); return; }
+      try {
+        const res = await callHistoryApi({ action: 'compare_revs', rev_a: ra, rev_b: rb });
+        if (!res || !res.ok) {
+          showToast('对比失败: ' + (res?.error || 'unknown error'));
+          return;
+        }
+        const files = Array.isArray(res.files) ? res.files : [];
+        if (histDiffSummary) {
+          histDiffSummary.textContent = `${ra} → ${rb}：共 ${files.length} 个文件变动${res.truncated ? '（Diff 已截断）' : ''}`;
+        }
+        if (histCompareFiles) {
+          histCompareFiles.textContent = '';
+          files.forEach(f => {
+            const row = document.createElement('div');
+            row.className = 'hist-file-row';
+            const lbl = document.createElement('span');
+            lbl.textContent = `[${f.status}] ${f.path}`;
+            row.appendChild(lbl);
+            histCompareFiles.appendChild(row);
+          });
+        }
+        renderColorizedDiffInto(histDiffBox, res.diff || '（两个版本之间无文本差异）');
+      } catch (e) {
+        showToast('版本对比失败: ' + (e?.message || e));
+      }
+    }
+
+    async function loadMcpDiffPageSvg(card, pageIdx, mtime, epoch) {
+      if (!IS_MCP_APP || !MCP_BRIDGE || !diffPdfState || !diffPdfState.active) return;
+      if (card.dataset.diffLoaded === '1' || card.dataset.diffLoading === '1') return;
+      card.dataset.diffLoading = '1';
+      const img = card.querySelector('img');
+      try {
+        const svgRes = await MCP_BRIDGE.callTool(
+          'app_get_diff_page_svg',
+          { page_idx: pageIdx, pdf_path: currentPdfPath || undefined, file: currentFile || undefined },
+          5,
+        );
+        if (!diffPdfState || !diffPdfState.active || epoch !== fileSwitchEpoch) return;
+        let src = '';
+        if (svgRes && typeof svgRes.svg === 'string' && svgRes.svg) {
+          src = URL.createObjectURL(new Blob([svgRes.svg], { type: 'image/svg+xml;charset=utf-8' }));
+          activeBlobUrls.add(src);
+        } else if (svgRes && typeof svgRes.svg_gz_b64 === 'string' && svgRes.svg_gz_b64) {
+          src = await decodeGzipBase64ToBlobUrl(svgRes.svg_gz_b64, 'image/svg+xml;charset=utf-8');
+        } else if (svgRes && svgRes.encoding === 'svg+gzip+chunked' && svgRes.svg_gz_chunk) {
+          const parts = new Array(svgRes.total_chunks);
+          parts[0] = svgRes.svg_gz_chunk;
+          for (let ci = 1; ci < svgRes.total_chunks; ci++) {
+            const nxt = await MCP_BRIDGE.callTool(
+              'app_get_diff_page_svg',
+              { page_idx: pageIdx, chunk_idx: ci, chunk_id: svgRes.chunk_id, pdf_path: currentPdfPath || undefined, file: currentFile || undefined },
+              5,
+            );
+            if (!nxt || !nxt.svg_gz_chunk) throw new Error('Missing Diff SVG chunk');
+            parts[ci] = nxt.svg_gz_chunk;
+          }
+          src = await decodeGzipBase64ToBlobUrl(parts.join(''), 'image/svg+xml;charset=utf-8');
+        } else if (svgRes && svgRes.png_b64) {
+          src = `data:${svgRes.mime_type || 'image/png'};base64,${svgRes.png_b64}`;
+        }
+        if (src && img) {
+          await setImageSrcAndWait(img, src);
+          card.dataset.diffLoaded = '1';
+        }
+      } catch (e) {
+        console.error('[chengmen] Diff PDF page render error:', e);
+      } finally {
+        delete card.dataset.diffLoading;
+      }
+    }
+
+    function enterDiffPdfMode(info) {
+      if (!info || !info.ok || !Array.isArray(info.pages) || !info.pages.length) return;
+      const prevPg = currentPage;
+      diffPdfState = { ...info, active: true, prevPage: prevPg };
+      if (diffPdfBanner && diffPdfBannerText) {
+        const wordsTag = `+${info.added_words || 0} / -${info.deleted_words || 0} 词`;
+        diffPdfBannerText.textContent = `📑 修订对比 PDF (${info.rev_a} → ${info.rev_b} · ${wordsTag} · ${info.page_count} 页 · ${info.diff_engine || 'diff'})`;
+        diffPdfBanner.classList.add('open');
+      }
+      const w = computePageWidth();
+      const epoch = fileSwitchEpoch;
+      if (IS_MCP_APP) revokeAllBlobUrls();
+      viewerInner.textContent = '';
+      pageCountEl.textContent = info.page_count;
+      pageInput.max = info.page_count;
+      const cards = [];
+      for (let i = 0; i < info.page_count; i++) {
+        const p = info.pages[i] || { w: 612, h: 792 };
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        card.dataset.page = String(i + 1);
+        card.dataset.pw = String(p.w);
+        card.dataset.ph = String(p.h);
+        card.style.width = w + 'px';
+        card.style.setProperty('--page-scale', (w / p.w).toFixed(5));
+        card.style.aspectRatio = `${p.w} / ${p.h}`;
+        const img = document.createElement('img');
+        img.loading = IS_MCP_APP ? 'eager' : (i < 3 ? 'eager' : 'lazy');
+        img.draggable = false;
+        img.alt = `Diff Page ${i + 1}`;
+        if (!IS_MCP_APP) {
+          img.src = `/api/diff_pdf/page/${i}.svg?file=${encodeURIComponent(currentFile)}&v=${encodeURIComponent(info.mtime || Date.now())}`;
+        }
+        const badge = document.createElement('div');
+        badge.className = 'page-badge';
+        badge.textContent = `DIFF ${i + 1} / ${info.page_count}`;
+        card.appendChild(img);
+        card.appendChild(badge);
+        viewerInner.appendChild(card);
+        cards.push(card);
+      }
+      if (IS_MCP_APP && MCP_BRIDGE) {
+        if (typeof IntersectionObserver !== 'undefined') {
+          mcpPageObserver = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+              if (!entry.isIntersecting) return;
+              const idx = Number(entry.target.dataset.page) - 1;
+              if (idx >= 0) loadMcpDiffPageSvg(entry.target, idx, info.mtime, epoch);
+            });
+          }, { root: viewer, rootMargin: '420px 0px' });
+          cards.forEach(c => mcpPageObserver.observe(c));
+        }
+        for (let i = 0; i < Math.min(2, cards.length); i++) {
+          loadMcpDiffPageSvg(cards[i], i, info.mtime, epoch);
+        }
+      }
+      viewer.scrollTo({ top: 0, behavior: 'auto' });
+    }
+
+    function exitDiffPdfMode() {
+      if (!diffPdfState || !diffPdfState.active) return;
+      const restorePg = diffPdfState.prevPage || 1;
+      diffPdfState = null;
+      if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+      if (currentMeta) {
+        pageCountEl.textContent = currentMeta.page_count;
+        pageInput.max = currentMeta.page_count;
+        buildPages(currentMeta, false, fileSwitchEpoch);
+        requestAnimationFrame(() => jumpToPage(restorePg));
+      }
+      showToast('已返回原论文 PDF 视图');
+    }
+
+    async function runBuildDiffPdf() {
+      const ra = histRevASelect?.value;
+      const rb = histRevBSelect?.value || 'WORKTREE';
+      if (!ra) { showToast('请先选择旧版本 (Base)'); return; }
+      if (histDiffPdfBtn) {
+        histDiffPdfBtn.disabled = true;
+        histDiffPdfBtn.textContent = '⏳ 生成 Diff PDF 中...';
+      }
+      liveDot.classList.add('updating');
+      showToast(`正在对比 ${ra} → ${rb} 并编译审阅 Diff PDF（约 10–30 秒）...`);
+      try {
+        const chosenEngine = (texEngineSelect && texEngineSelect.value) ? texEngineSelect.value : (texEngine || 'auto');
+        let res;
+        if (IS_MCP_APP) {
+          res = await MCP_BRIDGE.callTool(
+            'app_build_diff_pdf',
+            { rev_a: ra, rev_b: rb, engine: chosenEngine, pdf_path: currentPdfPath || undefined, file: currentFile || undefined, zh_path: currentZhPath || undefined },
+            10,
+          );
+        } else {
+          const httpRes = await fetch('/api/diff_pdf', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+            body: JSON.stringify({ file: currentFile, rev_a: ra, rev_b: rb, engine: chosenEngine }),
+          });
+          res = await httpRes.json();
+        }
+        if (!res || !res.ok) {
+          showToast('Diff PDF 生成失败: ' + (res?.error || 'unknown error'));
+          if (histDiffSummary) histDiffSummary.textContent = `❌ ${res?.error || '生成失败'}`;
+          return;
+        }
+        if (histDiffSummary) {
+          histDiffSummary.textContent = `✅ Diff PDF 已生成（+${res.added_words || 0} / -${res.deleted_words || 0} 词，${res.page_count} 页，耗时 ${res.elapsed_sec}s，引擎 ${res.diff_engine}）`;
+        }
+        enterDiffPdfMode(res);
+        showToast(`✅ Diff PDF 已就绪（${res.page_count} 页，+${res.added_words}/-${res.deleted_words} 词）`);
+      } catch (e) {
+        showToast('生成 Diff PDF 异常: ' + (e?.message || e));
+      } finally {
+        if (histDiffPdfBtn) {
+          histDiffPdfBtn.disabled = false;
+          histDiffPdfBtn.textContent = '📑 生成审阅 Diff PDF';
+        }
+        setTimeout(() => liveDot.classList.remove('updating'), 350);
+      }
+    }
+
+    function renderHistoryTimeline() {
+      if (!histTimelineList) return;
+      histTimelineList.textContent = '';
+      if (!historyData || !historyData.is_repo) {
+        if (histBranchLabel) histBranchLabel.textContent = '🕒 未初始化 Git 仓库';
+        const empty = document.createElement('div');
+        empty.className = 'zh-empty';
+        empty.textContent = historyData?.error || '当前论文目录未初始化 Git 仓库。';
+        histTimelineList.appendChild(empty);
+        return;
+      }
+      if (histBranchLabel) {
+        histBranchLabel.textContent = `🕒 版本时间线 · ${historyData.branch || 'HEAD'} (${(historyData.commits || []).length} 条)`;
+      }
+      const commits = Array.isArray(historyData.commits) ? historyData.commits : [];
+      if (!commits.length) {
+        const empty = document.createElement('div');
+        empty.className = 'zh-empty';
+        empty.textContent = '暂无 Git 提交记录。';
+        histTimelineList.appendChild(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      commits.forEach(c => {
+        const card = document.createElement('div');
+        card.className = 'hist-card';
+        const top = document.createElement('div');
+        top.style.display = 'flex';
+        top.style.alignItems = 'center';
+        top.style.justifyContent = 'space-between';
+        top.style.gap = '6px';
+
+        const meta = document.createElement('div');
+        meta.style.display = 'flex';
+        meta.style.alignItems = 'center';
+        meta.style.gap = '6px';
+        const sha = document.createElement('span');
+        sha.className = 'git-commit-sha';
+        sha.textContent = c.short_hash;
+        const dt = document.createElement('span');
+        dt.className = 'muted';
+        dt.style.fontSize = '10.5px';
+        dt.textContent = `${c.date} (${c.relative}) · ${c.author}`;
+        meta.appendChild(sha);
+        meta.appendChild(dt);
+
+        const inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
+        inspectBtn.style.height = '21px';
+        inspectBtn.style.fontSize = '10.5px';
+        inspectBtn.style.padding = '0 7px';
+        inspectBtn.textContent = historyExpandedRev === c.short_hash ? '收起改动' : '📄 查看改动';
+        const detailBox = document.createElement('div');
+        detailBox.style.display = historyExpandedRev === c.short_hash ? 'flex' : 'none';
+        detailBox.style.flexDirection = 'column';
+        detailBox.style.gap = '4px';
+
+        inspectBtn.onclick = async () => {
+          if (historyExpandedRev === c.short_hash) {
+            historyExpandedRev = null;
+            renderHistoryTimeline();
+            return;
+          }
+          historyExpandedRev = c.short_hash;
+          inspectBtn.textContent = '加载中...';
+          try {
+            const det = await callHistoryApi({ action: 'show_commit', rev: c.short_hash });
+            detailBox.textContent = '';
+            detailBox.style.display = 'flex';
+            inspectBtn.textContent = '收起改动';
+            const files = Array.isArray(det?.files) ? det.files : [];
+            files.forEach(f => {
+              const frow = document.createElement('div');
+              frow.className = 'hist-file-row';
+              const fnm = document.createElement('span');
+              fnm.textContent = `[${f.status}] ${f.path}`;
+              const fbtns = document.createElement('div');
+              fbtns.style.display = 'flex';
+              fbtns.style.gap = '4px';
+
+              const diffB = document.createElement('button');
+              diffB.type = 'button';
+              diffB.textContent = '🔍 Diff';
+              diffB.onclick = async () => {
+                const fd = await callHistoryApi({ action: 'show_commit', rev: c.short_hash, rel_path: f.path });
+                renderColorizedDiffInto(histDiffBox, fd?.diff || '');
+                if (histDiffSummary) histDiffSummary.textContent = `提交 ${c.short_hash} · ${f.path}`;
+              };
+              fbtns.appendChild(diffB);
+
+              if (/\.(tex|bib|sty|cls|txt|md)$/i.test(f.path)) {
+                const restKey = `${c.short_hash}:${f.path}`;
+                const restB = document.createElement('button');
+                restB.type = 'button';
+                restB.textContent = historyRestoreConfirmKey === restKey ? '⚠ 确认回滚' : '↩ 回滚此章';
+                restB.onclick = async () => {
+                  if (historyRestoreConfirmKey !== restKey) {
+                    historyRestoreConfirmKey = restKey;
+                    restB.textContent = '⚠ 确认回滚';
+                    showToast(`再次点击「⚠ 确认回滚」将把 ${f.path} 恢复到 ${c.short_hash} 版本`);
+                    return;
+                  }
+                  historyRestoreConfirmKey = '';
+                  const rr = await callHistoryApi({ action: 'restore_file', rev: c.short_hash, rel_path: f.path, force: false });
+                  if (rr && rr.locked_conflict) {
+                    showToast(rr.error || '该文件含已锁定段落，请先解锁后再回滚');
+                    return;
+                  }
+                  if (rr && rr.ok) {
+                    showToast(`✅ 已将 ${f.path} 回滚至 ${c.short_hash}（可按 Ctrl+Enter 重编译刷新 PDF）`);
+                    if (currentTex && (currentTex.tex_rel || currentTex.tex) === f.path) {
+                      await loadTex(true, false, f.path);
+                    }
+                    loadGitStatus(true);
+                  } else {
+                    showToast('回滚失败: ' + (rr?.error || 'unknown error'));
+                  }
+                };
+                fbtns.appendChild(restB);
+              }
+              frow.appendChild(fnm);
+              frow.appendChild(fbtns);
+              detailBox.appendChild(frow);
+            });
+            if (det && det.diff) {
+              renderColorizedDiffInto(histDiffBox, det.diff);
+              if (histDiffSummary) histDiffSummary.textContent = `提交 ${c.short_hash}：${c.subject}`;
+            }
+          } catch (e) {
+            showToast('加载提交详情失败: ' + (e?.message || e));
+          }
+        };
+
+        top.appendChild(meta);
+        top.appendChild(inspectBtn);
+        card.appendChild(top);
+
+        const sub = document.createElement('div');
+        sub.style.fontWeight = '600';
+        sub.textContent = c.subject || '';
+        card.appendChild(sub);
+        card.appendChild(detailBox);
+        frag.appendChild(card);
+      });
+      histTimelineList.appendChild(frag);
+    }
+
+    async function loadHistoryTimeline(silent = true) {
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
+      try {
+        const res = await callHistoryApi({ action: 'timeline', limit: 30 });
+        if (res) {
+          historyData = res;
+          populateHistoryRevDropdowns(res);
+          renderHistoryTimeline();
+        }
+      } catch (e) {
+        if (!silent) showToast('读取 Git 历史失败: ' + (e?.message || e));
       }
     }
 
@@ -10859,6 +12285,37 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         };
         metaRow.appendChild(editTexBtn);
 
+        const cmtBtn = document.createElement('button');
+        cmtBtn.type = 'button';
+        cmtBtn.className = 'edit-tex-card-btn';
+        const openForCard = (commentsData && Array.isArray(commentsData.threads))
+          ? commentsData.threads.filter(t => t.item_id === item.id && t.status !== 'resolved').length
+          : 0;
+        cmtBtn.textContent = openForCard > 0 ? `💬 ${openForCard}` : '💬';
+        cmtBtn.title = `对 ${item.id} 发表或查看审稿批注`;
+        cmtBtn.onclick = (e) => {
+          e.stopPropagation();
+          const fInfo = currentTex && currentTex.item_files ? currentTex.item_files[item.id] : null;
+          let rel = fInfo ? fInfo.rel : '';
+          let ls = fInfo && Array.isArray(fInfo.span) ? fInfo.span[0] : null;
+          let le = fInfo && Array.isArray(fInfo.span) ? fInfo.span[1] : null;
+          if (!rel && typeof item.lines === 'string' && item.lines.includes(':')) {
+            rel = item.lines.split(':')[0].trim();
+          }
+          if (!ls && item.lines) {
+            const rng = parseLineRangeFallback(item.lines);
+            if (rng) { ls = rng[0]; le = rng[1]; }
+          }
+          openCommentForTarget({
+            item_id: item.id,
+            tex_rel: rel,
+            line_start: ls,
+            line_end: le,
+            quote: (item.en_preview || item.title || '').slice(0, 180),
+          });
+        };
+        metaRow.appendChild(cmtBtn);
+
         const lockBtn = document.createElement('button');
         lockBtn.className = 'lock-card-btn' + (isLocked ? ' is-locked' : '');
         lockBtn.textContent = isLocked ? '🔒 已锁定' : '🔓 锁定';
@@ -11112,13 +12569,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         currentMeta = meta;
         indexMetaLinks(meta);
         syncFileDropdown(meta);
-        pageCountEl.textContent = meta.page_count;
-        pageInput.max = meta.page_count;
-        updatedAt.textContent = meta.mtime_str;
-        buildPages(meta, preserveScroll, epoch);
+        if (!(diffPdfState && diffPdfState.active && isAuto)) {
+          if (diffPdfState && diffPdfState.active) {
+            diffPdfState = null;
+            if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+          }
+          pageCountEl.textContent = meta.page_count;
+          pageInput.max = meta.page_count;
+          updatedAt.textContent = meta.mtime_str;
+          buildPages(meta, preserveScroll, epoch);
+        }
         if (isAuto) showToast(`已自动刷新 ${meta.file} (${meta.mtime_str})`);
         if (!isAuto) {
           loadGitStatus(true);
+          loadComments(true);
           if (isTexPaneVisible()) loadProjectFiles(false);
         }
         setTimeout(() => liveDot.classList.remove('updating'), 400);
@@ -11517,6 +12981,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         e.stopPropagation();
         if (!lastSelectionPayload) return;
         jumpToTexSelection(lastSelectionPayload);
+      };
+    }
+    if (selCommentBtn) {
+      selCommentBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (!lastSelectionPayload) return;
+        const p = lastSelectionPayload;
+        hideSelectionActionBar();
+        const it = p.item || null;
+        const fInfo = (it && currentTex && currentTex.item_files) ? currentTex.item_files[it.id] : null;
+        openCommentForTarget({
+          item_id: it ? it.id : '',
+          tex_rel: fInfo ? fInfo.rel : '',
+          line_start: fInfo && fInfo.span ? fInfo.span[0] : null,
+          line_end: fInfo && fInfo.span ? fInfo.span[1] : null,
+          quote: (p.snippet || '').slice(0, 240),
+        });
       };
     }
     if (selAttachBtn) {
@@ -12002,6 +13483,90 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (paneTabBothBtn) {
       paneTabBothBtn.onclick = () => setRightPaneMode('both', selectedZhId || activeTexItemId || null, false);
     }
+    if (paneTabCommentsBtn) {
+      paneTabCommentsBtn.onclick = () => setRightPaneMode('comments');
+    }
+    if (paneTabHistoryBtn) {
+      paneTabHistoryBtn.onclick = () => setRightPaneMode('history');
+    }
+    if (exitDiffPdfBtn) {
+      exitDiffPdfBtn.onclick = () => exitDiffPdfMode();
+    }
+    if (commentsFilterOpenBtn) {
+      commentsFilterOpenBtn.onclick = () => { commentsFilterMode = 'open'; renderCommentsList(); };
+    }
+    if (commentsFilterAllBtn) {
+      commentsFilterAllBtn.onclick = () => { commentsFilterMode = 'all'; renderCommentsList(); };
+    }
+    if (commentsRefreshBtn) {
+      commentsRefreshBtn.onclick = () => loadComments(false);
+    }
+    if (commentsExportMdBtn) {
+      commentsExportMdBtn.onclick = async () => {
+        try {
+          const res = await callCommentsApi({ action: 'export_markdown', include_resolved: commentsFilterMode === 'all' });
+          if (res && res.markdown && navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(res.markdown);
+            showToast('已复制批注 Markdown 清单到剪贴板');
+          } else {
+            showToast('导出完成（当前环境不支持剪贴板）');
+          }
+        } catch (e) {
+          showToast('导出批注失败: ' + (e?.message || e));
+        }
+      };
+    }
+    if (commentAuthorInput) {
+      commentAuthorInput.addEventListener('change', () => {
+        const v = commentAuthorInput.value.trim() || 'Author';
+        commentAuthorInput.value = v;
+        safeStorageSet('paper_comment_author', v);
+      });
+    }
+    if (commentClearTargetBtn) {
+      commentClearTargetBtn.onclick = () => { commentDraftTarget = null; updateCommentComposerTarget(); };
+    }
+    const submitNewComment = async () => {
+      if (!commentNewText) return;
+      const txt = commentNewText.value.trim();
+      if (!txt) { showToast('请输入批注内容'); return; }
+      const author = (commentAuthorInput?.value || 'Author').trim() || 'Author';
+      safeStorageSet('paper_comment_author', author);
+      const t = commentDraftTarget || {};
+      try {
+        const res = await callCommentsApi({
+          action: 'create_thread',
+          item_id: t.item_id || '',
+          tex_rel: t.tex_rel || '',
+          line_start: t.line_start || null,
+          line_end: t.line_end || null,
+          quote: t.quote || '',
+          author,
+          text: txt,
+        });
+        if (res && res.ok) {
+          commentsData = res;
+          commentNewText.value = '';
+          commentDraftTarget = null;
+          updateCommentComposerTarget();
+          renderCommentsList();
+          renderZhPane(true);
+          if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
+          showToast('✅ 批注已保存');
+        }
+      } catch (e) {
+        showToast('发表批注失败: ' + (e?.message || e));
+      }
+    };
+    if (commentCreateBtn) commentCreateBtn.onclick = submitNewComment;
+    if (commentNewText) {
+      commentNewText.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submitNewComment(); }
+      });
+    }
+    if (histRefreshBtn) histRefreshBtn.onclick = () => loadHistoryTimeline(false);
+    if (histCompareBtn) histCompareBtn.onclick = () => runHistoryCompare();
+    if (histDiffPdfBtn) histDiffPdfBtn.onclick = () => runBuildDiffPdf();
     if (texTreeToggleBtn) {
       texTreeToggleBtn.onclick = () => {
         texTreeVisible = !texTreeVisible;
@@ -12234,10 +13799,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         scheduleRenderTexHighlight(25);
         updateTexAutocomplete(false);
         if (texFindBar && texFindBar.classList.contains('open')) recomputeTexFindMatches(false);
+        if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
       });
       texTextarea.addEventListener('click', () => {
         closeTexAutocomplete();
         syncCursorToTexSpan();
+        if (typeof collabScheduleCursorBroadcast === 'function') collabScheduleCursorBroadcast();
       });
       texTextarea.addEventListener('blur', () => {
         setTimeout(() => closeTexAutocomplete(), 160);
@@ -12245,6 +13812,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       texTextarea.addEventListener('keyup', (e) => {
         if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Enter') {
           syncCursorToTexSpan();
+          if (typeof collabScheduleCursorBroadcast === 'function') collabScheduleCursorBroadcast();
           if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
             closeTexAutocomplete();
           }
@@ -12315,6 +13883,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           updateTexStatusHeader();
           scheduleRenderTexGutter(120);
           scheduleRenderTexHighlight(20);
+          if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
         }
       });
     }
@@ -12336,6 +13905,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       gitMenuBtn.onclick = (e) => {
         e.stopPropagation();
         if (lockPopover) lockPopover.classList.remove('open');
+        const cp = document.getElementById('collabPopover');
+        if (cp) cp.classList.remove('open');
         const opening = !gitPopover.classList.contains('open');
         gitPopover.classList.toggle('open', opening);
         if (opening) {
@@ -12385,6 +13956,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       lockMenuBtn.onclick = (e) => {
         e.stopPropagation();
         if (gitPopover) gitPopover.classList.remove('open');
+        const cp = document.getElementById('collabPopover');
+        if (cp) cp.classList.remove('open');
         lockPopover.classList.toggle('open');
         if (lockPopover.classList.contains('open')) {
           renderLockControls();
@@ -12436,6 +14009,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       if (gitPopover && gitPopover.classList.contains('open')) positionPopoverBelow(gitMenuBtn, gitPopover);
       if (lockPopover && lockPopover.classList.contains('open')) positionPopoverBelow(lockMenuBtn, lockPopover);
+      const cp = document.getElementById('collabPopover');
+      const cb = document.getElementById('collabMenuBtn');
+      if (cp && cb && cp.classList.contains('open')) positionPopoverBelow(cb, cp);
     });
 
     function scheduleNextPoll() {
@@ -12548,6 +14124,979 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     } else {
       Promise.all([loadMeta(false, false), loadZh(false)]).finally(scheduleNextPoll);
+    }
+
+    // =========================================================================
+    // Phase 3: Multi-User Live OT, Presence & Async Personal Draft Controller
+    // =========================================================================
+    const collabMenuBtn = document.getElementById('collabMenuBtn');
+    const collabPopover = document.getElementById('collabPopover');
+    const collabStatusDot = document.getElementById('collabStatusDot');
+    const collabStatusLabel = document.getElementById('collabStatusLabel');
+    const collabRoleBadge = document.getElementById('collabRoleBadge');
+    const collabRoomMeta = document.getElementById('collabRoomMeta');
+    const collabOnlineSection = document.getElementById('collabOnlineSection');
+    const collabModeLiveBtn = document.getElementById('collabModeLiveBtn');
+    const collabModeDraftBtn = document.getElementById('collabModeDraftBtn');
+    const collabDraftBox = document.getElementById('collabDraftBox');
+    const collabDraftInfo = document.getElementById('collabDraftInfo');
+    const collabDraftSaveBtn = document.getElementById('collabDraftSaveBtn');
+    const collabDraftPreviewBtn = document.getElementById('collabDraftPreviewBtn');
+    const collabDraftMergeBtn = document.getElementById('collabDraftMergeBtn');
+    const collabDraftDiscardBtn = document.getElementById('collabDraftDiscardBtn');
+    const collabMembersList = document.getElementById('collabMembersList');
+    const collabInviteBox = document.getElementById('collabInviteBox');
+    const collabInviteBtns = document.getElementById('collabInviteBtns');
+    const collabNickInput = document.getElementById('collabNickInput');
+    const collabDisconnectBtn = document.getElementById('collabDisconnectBtn');
+    const collabConnectForm = document.getElementById('collabConnectForm');
+    const collabJoinUrlInput = document.getElementById('collabJoinUrlInput');
+    const collabJoinNickInput = document.getElementById('collabJoinNickInput');
+    const collabJoinBtn = document.getElementById('collabJoinBtn');
+    const texCollabStrip = document.getElementById('texCollabStrip');
+    const texDraftBanner = document.getElementById('texDraftBanner');
+    const texDraftBannerText = document.getElementById('texDraftBannerText');
+    const texDraftQuickPreviewBtn = document.getElementById('texDraftQuickPreviewBtn');
+    const texDraftQuickMergeBtn = document.getElementById('texDraftQuickMergeBtn');
+
+    const collabState = {
+      connected: false,
+      connecting: false,
+      ws: null,
+      reconnectTimer: null,
+      manualDisconnect: false,
+      clientId: '',
+      roomId: '',
+      roomTitle: '',
+      role: 'viewer',
+      token: '',
+      wsUrl: '',
+      apiBase: '',
+      sandboxMode: 'local',
+      user: safeStorageGet('chengmen_collab_nick', '') || 'Collaborator',
+      color: '#6aa1ff',
+      inviteLinks: {},
+      members: [],
+      mode: 'live', // 'live' | 'draft'
+      file: '',
+      rev: 0,
+      syncedText: '',
+      inFlight: null, // { seq, op, afterText }
+      seq: 1,
+      applyingRemote: false,
+      cursorTimer: null,
+      draftHasConflict: false,
+      draftBehindBy: 0,
+    };
+
+    if (collabJoinNickInput) collabJoinNickInput.value = collabState.user;
+    if (collabNickInput) collabNickInput.value = collabState.user;
+
+    function collabNormalizeOp(ops) {
+      const out = [];
+      for (const c of ops || []) {
+        if (typeof c === 'number') {
+          if (!Number.isFinite(c) || c === 0) continue;
+          const prev = out[out.length - 1];
+          if (typeof prev === 'number' && ((prev > 0 && c > 0) || (prev < 0 && c < 0))) {
+            out[out.length - 1] = prev + c;
+          } else {
+            out.push(c);
+          }
+        } else if (typeof c === 'string' && c.length) {
+          if (typeof out[out.length - 1] === 'string') out[out.length - 1] += c;
+          else out.push(c);
+        }
+      }
+      return out;
+    }
+
+    function collabOpBaseLen(ops) {
+      let n = 0;
+      for (const c of ops || []) {
+        if (typeof c === 'number') n += c > 0 ? c : -c;
+      }
+      return n;
+    }
+
+    function collabIsNoop(ops) {
+      for (const c of ops || []) {
+        if (typeof c === 'string' && c.length) return false;
+        if (typeof c === 'number' && c < 0) return false;
+      }
+      return true;
+    }
+
+    function collabComputeMinimalOp(oldText, newText) {
+      const a = String(oldText ?? '');
+      const b = String(newText ?? '');
+      if (a === b) return a.length ? [a.length] : [];
+      const minLen = Math.min(a.length, b.length);
+      let p = 0;
+      while (p < minLen && a.charCodeAt(p) === b.charCodeAt(p)) p++;
+      let s = 0;
+      const maxS = minLen - p;
+      while (s < maxS && a.charCodeAt(a.length - 1 - s) === b.charCodeAt(b.length - 1 - s)) s++;
+      const del = a.length - p - s;
+      const ins = b.slice(p, b.length - s);
+      const raw = [];
+      if (p > 0) raw.push(p);
+      if (del > 0) raw.push(-del);
+      if (ins.length > 0) raw.push(ins);
+      if (s > 0) raw.push(s);
+      return collabNormalizeOp(raw);
+    }
+
+    function collabApplyOp(text, ops) {
+      const src = String(text ?? '');
+      let idx = 0;
+      const parts = [];
+      for (const c of ops || []) {
+        if (typeof c === 'number') {
+          if (c > 0) {
+            parts.push(src.slice(idx, idx + c));
+            idx += c;
+          } else if (c < 0) {
+            idx += -c;
+          }
+        } else if (typeof c === 'string') {
+          parts.push(c);
+        }
+      }
+      return parts.join('');
+    }
+
+    function collabTransformOps(rawA, rawB) {
+      const opsA = collabNormalizeOp(rawA);
+      const opsB = collabNormalizeOp(rawB);
+      const aPrime = [];
+      const bPrime = [];
+      let i1 = 0, i2 = 0;
+      let op1 = opsA[i1++], op2 = opsB[i2++];
+      while (op1 !== undefined || op2 !== undefined) {
+        if (typeof op1 === 'string') {
+          aPrime.push(op1);
+          bPrime.push(op1.length);
+          op1 = opsA[i1++];
+          continue;
+        }
+        if (typeof op2 === 'string') {
+          aPrime.push(op2.length);
+          bPrime.push(op2);
+          op2 = opsB[i2++];
+          continue;
+        }
+        if (op1 === undefined || op2 === undefined) break;
+        if (op1 > 0 && op2 > 0) {
+          const m = Math.min(op1, op2);
+          aPrime.push(m);
+          bPrime.push(m);
+          op1 = op1 === m ? opsA[i1++] : op1 - m;
+          op2 = op2 === m ? opsB[i2++] : op2 - m;
+        } else if (op1 < 0 && op2 < 0) {
+          const d1 = -op1, d2 = -op2, m = Math.min(d1, d2);
+          op1 = d1 === m ? opsA[i1++] : -(d1 - m);
+          op2 = d2 === m ? opsB[i2++] : -(d2 - m);
+        } else if (op1 < 0 && op2 > 0) {
+          const d1 = -op1, m = Math.min(d1, op2);
+          aPrime.push(-m);
+          op1 = d1 === m ? opsA[i1++] : -(d1 - m);
+          op2 = op2 === m ? opsB[i2++] : op2 - m;
+        } else if (op1 > 0 && op2 < 0) {
+          const d2 = -op2, m = Math.min(op1, d2);
+          bPrime.push(-m);
+          op1 = op1 === m ? opsA[i1++] : op1 - m;
+          op2 = d2 === m ? opsB[i2++] : -(d2 - m);
+        }
+      }
+      return [collabNormalizeOp(aPrime), collabNormalizeOp(bPrime)];
+    }
+
+    function collabTransformIndex(index, ops) {
+      let oldPos = 0, newPos = 0;
+      const target = Math.max(0, Number(index) || 0);
+      for (const c of ops || []) {
+        if (typeof c === 'string') {
+          if (oldPos <= target) newPos += c.length;
+        } else if (c > 0) {
+          if (target <= oldPos + c) return newPos + (target - oldPos);
+          oldPos += c;
+          newPos += c;
+        } else if (c < 0) {
+          const del = -c;
+          if (target <= oldPos + del) return newPos;
+          oldPos += del;
+        }
+      }
+      return newPos;
+    }
+
+    function collabCanEdit() {
+      return collabState.role === 'owner' || collabState.role === 'editor';
+    }
+
+    function collabIsDraftMode() {
+      return Boolean(collabState.connected && collabState.mode === 'draft' && collabCanEdit());
+    }
+
+    function collabSendWs(obj) {
+      if (!collabState.ws || collabState.ws.readyState !== WebSocket.OPEN) return false;
+      try {
+        collabState.ws.send(JSON.stringify(obj));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function collabFlushNow() {
+      if (!collabState.connected || collabState.mode !== 'live' || !collabState.file) return;
+      collabPumpLocalOps();
+      collabSendWs({ type: 'flush', file: collabState.file });
+    }
+
+    function collabUpdateUi() {
+      const online = collabState.connected;
+      const isDraft = collabIsDraftMode();
+      const memberCount = Array.isArray(collabState.members) ? collabState.members.length : 0;
+
+      if (collabMenuBtn) {
+        if (online) {
+          collabMenuBtn.textContent = isDraft
+            ? `📝 草稿 · ${memberCount}人`
+            : `🟢 协同 · ${memberCount}人`;
+          collabMenuBtn.classList.add('active');
+        } else {
+          collabMenuBtn.textContent = '🌐 协同';
+          collabMenuBtn.classList.remove('active');
+        }
+      }
+      if (collabStatusDot) {
+        collabStatusDot.classList.toggle('online', online && !isDraft);
+        collabStatusDot.classList.toggle('draft', online && isDraft);
+      }
+      if (collabStatusLabel) {
+        collabStatusLabel.textContent = online
+          ? `已接入房间 ${collabState.roomId}（${memberCount} 人在线）`
+          : (collabState.connecting ? '正在连接协同房间...' : '单机模式（未连接房间）');
+      }
+      if (collabRoleBadge) {
+        collabRoleBadge.style.display = online ? 'inline-block' : 'none';
+        collabRoleBadge.textContent = collabState.role || 'viewer';
+      }
+      if (collabRoomMeta) {
+        collabRoomMeta.textContent = online
+          ? `论文：${collabState.roomTitle || collabState.roomId} · 编译沙箱：${collabState.sandboxMode || 'local'} · 当前文件版本 rev ${collabState.rev}`
+          : '启动 collab_server/server.mjs 后，可将邀请链接粘贴到下方接入多人实时协同或异步草稿模式。';
+      }
+      if (collabOnlineSection) collabOnlineSection.style.display = online ? 'flex' : 'none';
+      if (collabConnectForm) collabConnectForm.style.display = online ? 'none' : 'flex';
+
+      if (collabModeLiveBtn) {
+        collabModeLiveBtn.classList.toggle('active', !isDraft);
+      }
+      if (collabModeDraftBtn) {
+        collabModeDraftBtn.classList.toggle('active', isDraft);
+        collabModeDraftBtn.disabled = !collabCanEdit();
+      }
+      if (collabDraftBox) {
+        collabDraftBox.classList.toggle('open', online && isDraft);
+      }
+      if (texDraftBanner) {
+        texDraftBanner.classList.toggle('open', online && isDraft);
+        texDraftBanner.classList.toggle('conflict', Boolean(collabState.draftHasConflict));
+      }
+      if (texDraftBannerText && online && isDraft) {
+        if (collabState.draftHasConflict) {
+          texDraftBannerText.textContent = '⚠ 三路合并检测到重叠行冲突：请先清理编辑器中的 <<<<<<< / ======= / >>>>>>> 标记后再点击合并提交';
+        } else {
+          const behind = collabState.draftBehindBy > 0 ? `（公共稿已前进 ${collabState.draftBehindBy} 个版本）` : '';
+          texDraftBannerText.textContent = `📝 异步个人草稿模式${behind} · 修改仅对自己可见，可独立预览 PDF 后合并`;
+        }
+      }
+      if (collabDraftInfo && online && isDraft) {
+        collabDraftInfo.textContent = collabState.draftHasConflict
+          ? '存在合并冲突标记，清理后再次点击「🔀 合并提交」'
+          : (collabState.draftBehindBy > 0
+            ? `个人草稿落后公共稿 ${collabState.draftBehindBy} 个版本，提交时将自动三路合并`
+            : '个人草稿模式：可随时保存草稿或独立编译预览 PDF');
+      }
+
+      // Render online collaborator chips in both popover and editor strip
+      const renderChipsInto = (container, filterSameFile) => {
+        if (!container) return;
+        container.textContent = '';
+        const list = (collabState.members || []).filter((m) => {
+          if (!filterSameFile) return true;
+          return m.clientId !== collabState.clientId && (!collabState.file || !m.file || m.file === collabState.file);
+        });
+        if (!list.length) {
+          if (!filterSameFile) {
+            const empty = document.createElement('span');
+            empty.className = 'muted';
+            empty.textContent = '暂无其他在线协作者';
+            container.appendChild(empty);
+          } else {
+            container.classList.remove('open');
+          }
+          return;
+        }
+        if (filterSameFile) {
+          container.classList.add('open');
+          const lbl = document.createElement('span');
+          lbl.textContent = '同屏协作者:';
+          container.appendChild(lbl);
+        }
+        for (const m of list) {
+          const chip = document.createElement('span');
+          chip.className = 'collab-member-chip';
+          const isMe = m.clientId === collabState.clientId;
+          const swatch = document.createElement('span');
+          swatch.className = 'collab-member-swatch';
+          swatch.style.background = m.color || '#6aa1ff';
+          chip.appendChild(swatch);
+          const loc = m.file ? ` · ${m.file.split('/').pop()}:L${m.line || 1}` : '';
+          const modeTag = m.mode === 'draft' ? ' [草稿]' : '';
+          const txt = document.createElement('span');
+          txt.textContent = `${m.user || 'User'}${isMe ? ' (我)' : ''}${loc}${modeTag}`;
+          chip.appendChild(txt);
+          if (!isMe && m.file) {
+            chip.title = `点击跳转到 ${m.user} 正在编辑的 ${m.file} 第 ${m.line || 1} 行`;
+            chip.onclick = async () => {
+              if (currentTex && currentTex.tex_rel !== m.file) {
+                await loadTex(false, false, m.file);
+              }
+              if (typeof jumpToTexLine === 'function') {
+                jumpToTexLine(m.line || 1, m.line || 1, null, true);
+              }
+              if (collabPopover) collabPopover.classList.remove('open');
+            };
+          }
+          container.appendChild(chip);
+        }
+      };
+      renderChipsInto(collabMembersList, false);
+      if (texCollabStrip) {
+        if (online) renderChipsInto(texCollabStrip, true);
+        else { texCollabStrip.textContent = ''; texCollabStrip.classList.remove('open'); }
+      }
+
+      // Render role invite copy buttons
+      if (collabInviteBox && collabInviteBtns) {
+        const entries = Object.entries(collabState.inviteLinks || {});
+        collabInviteBtns.textContent = '';
+        if (online && entries.length) {
+          collabInviteBox.style.display = 'flex';
+          const labels = {
+            owner: '🔑 Owner',
+            editor: '✏ Editor (协作编辑)',
+            commenter: '💬 Commenter (批注)',
+            viewer: '👁 Viewer (只读)',
+          };
+          for (const [rk, link] of entries) {
+            const btn = document.createElement('button');
+            btn.textContent = labels[rk] || rk;
+            btn.title = link;
+            btn.onclick = async () => {
+              try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  await navigator.clipboard.writeText(link);
+                  showToast(`已复制 ${rk} 权限邀请链接`);
+                  return;
+                }
+              } catch (_) {}
+              showToast(`邀请链接: ${link}`);
+            };
+            collabInviteBtns.appendChild(btn);
+          }
+        } else {
+          collabInviteBox.style.display = 'none';
+        }
+      }
+    }
+
+    function collabJoinActiveFile() {
+      if (!collabState.connected || !currentTex || !currentTex.available) return;
+      const rel = currentTex.tex_rel || currentTex.tex || '';
+      if (!rel) return;
+      collabState.file = rel;
+      collabState.inFlight = null;
+      collabState.draftHasConflict = false;
+      collabSendWs({ type: 'join_file', file: rel });
+      collabScheduleCursorBroadcast();
+    }
+
+    function collabPumpLocalOps() {
+      if (!collabState.connected || collabState.mode !== 'live' || !collabCanEdit()) return;
+      if (!texTextarea || !collabState.file || collabState.inFlight || collabState.applyingRemote) return;
+      const cur = texTextarea.value.replace(/\r\n/g, '\n');
+      if (cur === collabState.syncedText) return;
+      const op = collabComputeMinimalOp(collabState.syncedText, cur);
+      if (collabIsNoop(op)) {
+        collabState.syncedText = cur;
+        return;
+      }
+      const seq = collabState.seq++;
+      collabState.inFlight = { seq, op, afterText: cur };
+      collabSendWs({
+        type: 'op',
+        file: collabState.file,
+        baseRev: collabState.rev,
+        op,
+        seq,
+      });
+    }
+
+    function collabOnLocalTexInput() {
+      if (!collabState.connected) return;
+      if (collabState.mode === 'live' && collabCanEdit()) {
+        collabPumpLocalOps();
+      }
+      collabScheduleCursorBroadcast();
+    }
+
+    function collabScheduleCursorBroadcast() {
+      if (!collabState.connected) return;
+      if (collabState.cursorTimer) clearTimeout(collabState.cursorTimer);
+      collabState.cursorTimer = setTimeout(() => {
+        collabState.cursorTimer = null;
+        if (!collabState.connected) return;
+        let line = 1, col = 1, selStart = 0, selEnd = 0;
+        if (texTextarea) {
+          selStart = texTextarea.selectionStart || 0;
+          selEnd = texTextarea.selectionEnd || 0;
+          const before = texTextarea.value.slice(0, selStart);
+          const parts = before.split('\n');
+          line = parts.length;
+          col = parts[parts.length - 1].length + 1;
+        }
+        collabSendWs({
+          type: 'cursor',
+          user: collabState.user,
+          file: collabState.file || (currentTex && currentTex.tex_rel) || '',
+          line,
+          col,
+          selStart,
+          selEnd,
+          mode: collabState.mode,
+        });
+      }, 120);
+    }
+
+    function collabApplyRemoteOpToEditor(remoteOp) {
+      if (!texTextarea) return;
+      const prevSynced = collabState.syncedText;
+      if (collabOpBaseLen(remoteOp) !== prevSynced.length) {
+        // Length mismatch safety fallback: ask server to re-init
+        if (collabState.file) collabSendWs({ type: 'join_file', file: collabState.file });
+        return;
+      }
+      collabState.syncedText = collabApplyOp(prevSynced, remoteOp);
+      if (collabState.mode !== 'live') return;
+
+      const curVal = texTextarea.value.replace(/\r\n/g, '\n');
+      let applyToTextarea = remoteOp;
+
+      if (collabState.inFlight) {
+        const prevAfterInFlight = collabState.inFlight.afterText;
+        const [msgAfterInFlight, inFlightPrime] = collabTransformOps(remoteOp, collabState.inFlight.op);
+        collabState.inFlight.op = inFlightPrime;
+        collabState.inFlight.afterText = collabApplyOp(collabState.syncedText, inFlightPrime);
+        const bufferedOp = collabComputeMinimalOp(prevAfterInFlight, curVal);
+        const [msgAfterAll] = collabTransformOps(msgAfterInFlight, bufferedOp);
+        applyToTextarea = msgAfterAll;
+      } else if (curVal !== prevSynced) {
+        const localUnacked = collabComputeMinimalOp(prevSynced, curVal);
+        const [msgPrime] = collabTransformOps(remoteOp, localUnacked);
+        applyToTextarea = msgPrime;
+      }
+
+      const oldStart = texTextarea.selectionStart || 0;
+      const oldEnd = texTextarea.selectionEnd || 0;
+      const oldScroll = texTextarea.scrollTop;
+      const nextVal = collabApplyOp(curVal, applyToTextarea);
+      const newStart = collabTransformIndex(oldStart, applyToTextarea);
+      const newEnd = collabTransformIndex(oldEnd, applyToTextarea);
+
+      collabState.applyingRemote = true;
+      try {
+        texTextarea.value = nextVal;
+        texTextarea.setSelectionRange(newStart, newEnd);
+        texTextarea.scrollTop = oldScroll;
+        if (texGutter) texGutter.scrollTop = oldScroll;
+        syncTexHighlightScroll();
+        scheduleRenderTexGutter(100);
+        scheduleRenderTexHighlight(20);
+      } finally {
+        collabState.applyingRemote = false;
+      }
+    }
+
+    async function collabDraftApi(payload) {
+      if (!collabState.apiBase) throw new Error('当前未连接到协同服务端');
+      const resp = await fetch(collabState.apiBase + '/draft', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Collab-Token': collabState.token || '',
+        },
+        body: JSON.stringify({
+          user: collabState.user,
+          rel_path: collabState.file || (currentTex && currentTex.tex_rel) || '',
+          client_id: collabState.clientId,
+          ...payload,
+        }),
+      });
+      const data = await resp.json().catch(() => ({ ok: false, error: 'Invalid response' }));
+      return data;
+    }
+
+    async function collabSetMode(nextMode) {
+      if (!collabState.connected) return;
+      if (nextMode === 'draft' && !collabCanEdit()) {
+        showToast(`当前角色 (${collabState.role}) 无编辑权限`);
+        return;
+      }
+      if (nextMode === collabState.mode) return;
+      collabState.mode = nextMode;
+      collabState.draftHasConflict = false;
+      collabScheduleCursorBroadcast();
+      if (nextMode === 'draft') {
+        collabFlushNow();
+        try {
+          const d = await collabDraftApi({ action: 'get' });
+          if (d && d.ok && d.hasDraft && texTextarea) {
+            collabState.draftBehindBy = d.behindBy || 0;
+            texTextarea.value = d.content || '';
+            texDirty = false;
+            scheduleRenderTexGutter(60);
+            scheduleRenderTexHighlight(20);
+            showToast(`已切换至个人草稿模式并恢复未提交草稿 (${collabState.file})`);
+          } else {
+            collabState.draftBehindBy = 0;
+            showToast('已切换至异步个人草稿模式：修改仅对自己可见');
+          }
+        } catch (e) {
+          showToast('切换草稿模式失败: ' + (e?.message || e));
+        }
+      } else {
+        if (texTextarea) {
+          texTextarea.value = collabState.syncedText;
+          texDirty = false;
+          scheduleRenderTexGutter(60);
+          scheduleRenderTexHighlight(20);
+        }
+        if (collabState.file) collabSendWs({ type: 'join_file', file: collabState.file });
+        showToast('已切回实时同屏协同模式');
+      }
+      collabUpdateUi();
+    }
+
+    async function collabSaveDraft() {
+      if (!texTextarea) return false;
+      try {
+        const res = await collabDraftApi({ action: 'save', content: texTextarea.value });
+        if (!res || !res.ok) {
+          showToast('保存个人草稿失败: ' + (res?.error || 'unknown'));
+          return false;
+        }
+        collabState.draftBehindBy = res.behindBy || 0;
+        texDirty = false;
+        updateTexStatusHeader();
+        collabUpdateUi();
+        showToast(`💾 个人草稿已保存 (${res.relPath})`);
+        return true;
+      } catch (e) {
+        showToast('保存个人草稿异常: ' + (e?.message || e));
+        return false;
+      }
+    }
+
+    async function collabCompileDraftPreview() {
+      if (!texTextarea || texCompiling) return;
+      texCompiling = true;
+      liveDot.classList.add('updating');
+      showToast('正在隔离沙箱中编译个人草稿预览 PDF（不影响公共版本）...');
+      try {
+        const chosenEngine = (texEngineSelect && texEngineSelect.value && texEngineSelect.value !== 'auto')
+          ? texEngineSelect.value
+          : 'pdflatex';
+        const res = await collabDraftApi({
+          action: 'compile_preview',
+          content: texTextarea.value,
+          engine: chosenEngine,
+        });
+        if (!res || !res.ok) {
+          renderTexDiagnostics(res?.errors || [{ line: null, message: res?.error || '个人预览编译失败' }], [], null, res?.log_tail || '', true);
+          showToast('个人草稿预览编译失败: ' + (res?.error || '请查看日志'));
+          return;
+        }
+        if (Array.isArray(res.pages) && res.pages.length) {
+          enterDraftPreviewPdfMode(res);
+        }
+        showToast(`👁 个人草稿预览编译成功 (${((res.elapsed_ms || 0) / 1000).toFixed(1)}s · 公共 PDF 未受影响)`);
+      } catch (e) {
+        showToast('个人草稿预览异常: ' + (e?.message || e));
+      } finally {
+        texCompiling = false;
+        setTimeout(() => liveDot.classList.remove('updating'), 350);
+        updateTexStatusHeader();
+      }
+    }
+
+    function enterDraftPreviewPdfMode(info) {
+      if (!info || !Array.isArray(info.pages) || !info.pages.length) return;
+      const prevPg = currentPage;
+      diffPdfState = { ...info, active: true, isDraftPreview: true, prevPage: prevPg };
+      if (diffPdfBanner && diffPdfBannerText) {
+        diffPdfBannerText.textContent = `📝 个人草稿预览 PDF (${info.page_count || info.pages.length} 页 · ${info.sandbox_mode || 'local'} 沙箱 · 不影响公共稿)`;
+        diffPdfBanner.classList.add('open');
+      }
+      const w = computePageWidth();
+      if (IS_MCP_APP) revokeAllBlobUrls();
+      viewerInner.textContent = '';
+      pageCountEl.textContent = info.pages.length;
+      pageInput.max = info.pages.length;
+      info.pages.forEach((p, i) => {
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        card.dataset.page = String(i + 1);
+        card.dataset.pw = String(p.w || 612);
+        card.dataset.ph = String(p.h || 792);
+        card.style.width = w + 'px';
+        card.style.setProperty('--page-scale', (w / (p.w || 612)).toFixed(5));
+        card.style.aspectRatio = `${p.w || 612} / ${p.h || 792}`;
+        const img = document.createElement('img');
+        img.draggable = false;
+        img.alt = `Draft Preview Page ${i + 1}`;
+        const badge = document.createElement('div');
+        badge.className = 'page-badge';
+        badge.textContent = `DRAFT ${i + 1} / ${info.pages.length}`;
+        card.appendChild(img);
+        card.appendChild(badge);
+        viewerInner.appendChild(card);
+
+        // Fetch SVG with X-Collab-Token header cleanly
+        const svgUrl = `${collabState.apiBase}/draft_preview/page/${i}.svg?user=${encodeURIComponent(collabState.user)}&v=${encodeURIComponent(info.preview_mtime || Date.now())}`;
+        fetch(svgUrl, { headers: { 'X-Collab-Token': collabState.token || '' } })
+          .then((r) => r.json())
+          .then(async (sc) => {
+            let svgText = sc && sc.svg ? sc.svg : '';
+            if (!svgText && sc && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
+              svgText = await decodeGzipBase64ToText(sc.svg_gz_b64);
+            }
+            if (svgText) {
+              const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+              const u = URL.createObjectURL(blob);
+              if (typeof activeBlobUrls !== 'undefined') activeBlobUrls.add(u);
+              img.src = u;
+            }
+          })
+          .catch(() => {});
+      });
+      viewer.scrollTo({ top: 0, behavior: 'auto' });
+    }
+
+    async function collabMergeCommitDraft() {
+      if (!texTextarea) return;
+      try {
+        // Save latest draft text first unless user is submitting resolved conflict text
+        if (!collabState.draftHasConflict) {
+          await collabDraftApi({ action: 'save', content: texTextarea.value });
+        }
+        const payload = collabState.draftHasConflict
+          ? { action: 'commit', merged_content: texTextarea.value }
+          : { action: 'commit' };
+        const res = await collabDraftApi(payload);
+        if (res && res.hasConflicts) {
+          collabState.draftHasConflict = true;
+          if (typeof res.merged === 'string') {
+            texTextarea.value = res.merged;
+            scheduleRenderTexGutter(60);
+            scheduleRenderTexHighlight(20);
+          }
+          collabUpdateUi();
+          showToast(res.error || '存在三路合并冲突，请先清理冲突标记后再点击合并提交');
+          return;
+        }
+        if (!res || !res.ok) {
+          showToast('合并提交失败: ' + (res?.error || 'unknown'));
+          return;
+        }
+        collabState.draftHasConflict = false;
+        collabState.draftBehindBy = 0;
+        collabState.rev = res.rev;
+        collabState.syncedText = res.content || texTextarea.value;
+        collabState.mode = 'live';
+        texTextarea.value = collabState.syncedText;
+        texDirty = false;
+        if (diffPdfState && diffPdfState.isDraftPreview) exitDiffPdfMode();
+        collabScheduleCursorBroadcast();
+        collabUpdateUi();
+        showToast(`✅ 个人草稿已三路合并提交至公共稿 (rev ${res.rev})，全员已自动同步`);
+      } catch (e) {
+        showToast('合并提交异常: ' + (e?.message || e));
+      }
+    }
+
+    async function collabDiscardDraft() {
+      try {
+        await collabDraftApi({ action: 'discard' });
+        collabState.draftHasConflict = false;
+        collabState.draftBehindBy = 0;
+        if (diffPdfState && diffPdfState.isDraftPreview) exitDiffPdfMode();
+        await collabSetMode('live');
+        showToast('已放弃当前文件的个人草稿');
+      } catch (e) {
+        showToast('放弃草稿失败: ' + (e?.message || e));
+      }
+    }
+
+    function disconnectCollabRoom(manual = true) {
+      collabState.manualDisconnect = manual;
+      if (collabState.reconnectTimer) {
+        clearTimeout(collabState.reconnectTimer);
+        collabState.reconnectTimer = null;
+      }
+      if (collabState.ws) {
+        try { collabState.ws.close(1000, 'user disconnect'); } catch (_) {}
+        collabState.ws = null;
+      }
+      collabState.connected = false;
+      collabState.connecting = false;
+      collabState.members = [];
+      collabState.inFlight = null;
+      collabState.mode = 'live';
+      collabUpdateUi();
+    }
+
+    function connectCollabRoom(cfg) {
+      if (!cfg || !cfg.wsUrl || !cfg.token) return;
+      disconnectCollabRoom(false);
+      collabState.manualDisconnect = false;
+      collabState.connecting = true;
+      collabState.roomId = cfg.roomId || '';
+      collabState.roomTitle = cfg.roomTitle || cfg.roomId || '';
+      collabState.role = cfg.role || 'viewer';
+      collabState.token = cfg.token;
+      collabState.wsUrl = cfg.wsUrl;
+      collabState.apiBase = cfg.apiBase || '';
+      collabState.sandboxMode = cfg.sandboxMode || 'local';
+      collabState.inviteLinks = cfg.inviteLinks || {};
+      if (cfg.user) collabState.user = cfg.user;
+      collabUpdateUi();
+
+      const sep = cfg.wsUrl.includes('?') ? '&' : '?';
+      const fullWs = `${cfg.wsUrl}${sep}token=${encodeURIComponent(cfg.token)}&user=${encodeURIComponent(collabState.user)}`;
+      let ws;
+      try {
+        ws = new WebSocket(fullWs);
+      } catch (err) {
+        collabState.connecting = false;
+        collabUpdateUi();
+        showToast('WebSocket 连接失败: ' + (err?.message || err));
+        return;
+      }
+      collabState.ws = ws;
+
+      ws.onopen = () => {
+        collabState.connecting = false;
+        collabState.connected = true;
+        collabUpdateUi();
+        if (currentTex && currentTex.available) {
+          collabJoinActiveFile();
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(String(ev.data || '')); } catch (_) { return; }
+        const type = msg && msg.type;
+        if (type === 'welcome') {
+          collabState.clientId = msg.clientId || '';
+          collabState.roomId = msg.roomId || collabState.roomId;
+          collabState.roomTitle = msg.roomTitle || collabState.roomTitle;
+          collabState.role = msg.role || collabState.role;
+          collabState.color = msg.color || collabState.color;
+          collabState.sandboxMode = msg.sandboxMode || collabState.sandboxMode;
+          collabState.members = Array.isArray(msg.members) ? msg.members : [];
+          if (msg.inviteLinks) collabState.inviteLinks = msg.inviteLinks;
+          collabUpdateUi();
+          if (currentTex && currentTex.available) collabJoinActiveFile();
+        } else if (type === 'presence') {
+          collabState.members = Array.isArray(msg.members) ? msg.members : [];
+          collabUpdateUi();
+        } else if (type === 'doc_init') {
+          if (msg.file !== collabState.file) return;
+          collabState.rev = Number(msg.rev) || 0;
+          collabState.syncedText = String(msg.content ?? '');
+          collabState.inFlight = null;
+          if (collabState.mode === 'live' && texTextarea && texTextarea.value.replace(/\r\n/g, '\n') !== collabState.syncedText) {
+            collabState.applyingRemote = true;
+            try {
+              texTextarea.value = collabState.syncedText;
+              texDirty = false;
+              scheduleRenderTexGutter(60);
+              scheduleRenderTexHighlight(20);
+            } finally {
+              collabState.applyingRemote = false;
+            }
+          }
+          if (msg.draft && msg.draft.hasDraft) {
+            collabState.draftBehindBy = msg.draft.behindBy || 0;
+          }
+          collabUpdateUi();
+        } else if (type === 'ack') {
+          if (msg.file !== collabState.file) return;
+          collabState.rev = Number(msg.rev) || collabState.rev;
+          if (collabState.inFlight && (msg.seq === null || msg.seq === collabState.inFlight.seq)) {
+            collabState.syncedText = collabState.inFlight.afterText;
+            collabState.inFlight = null;
+            collabPumpLocalOps();
+          }
+          collabUpdateUi();
+        } else if (type === 'op') {
+          if (msg.file !== collabState.file) return;
+          collabState.rev = Number(msg.rev) || collabState.rev;
+          if (Array.isArray(msg.op)) {
+            collabApplyRemoteOpToEditor(msg.op);
+          }
+          if (collabState.mode === 'draft') {
+            collabState.draftBehindBy += 1;
+          }
+          collabUpdateUi();
+        } else if (type === 'doc_sync') {
+          if (msg.file !== collabState.file) return;
+          collabState.rev = Number(msg.rev) || collabState.rev;
+          collabState.syncedText = String(msg.content ?? '');
+          collabState.inFlight = null;
+          if (collabState.mode === 'live' && texTextarea) {
+            const oldScroll = texTextarea.scrollTop;
+            collabState.applyingRemote = true;
+            try {
+              texTextarea.value = collabState.syncedText;
+              texTextarea.scrollTop = oldScroll;
+              texDirty = false;
+              scheduleRenderTexGutter(60);
+              scheduleRenderTexHighlight(20);
+            } finally {
+              collabState.applyingRemote = false;
+            }
+            if (msg.reason) showToast(`🔄 ${msg.reason}（已同步 rev ${collabState.rev}）`);
+          } else if (collabState.mode === 'draft') {
+            collabState.draftBehindBy += 1;
+          }
+          collabUpdateUi();
+        } else if (type === 'comments_updated') {
+          if (typeof loadComments === 'function') loadComments(true);
+        } else if (type === 'pdf_updated') {
+          if (!diffPdfState || !diffPdfState.active) {
+            loadMeta(true, true);
+            loadZh(true);
+            showToast('📄 协作者已完成重新编译，左侧 PDF 已自动刷新');
+          }
+        } else if (type === 'error' && msg.message) {
+          showToast('协同提示: ' + msg.message);
+        }
+      };
+
+      ws.onclose = () => {
+        if (collabState.ws !== ws) return;
+        collabState.connected = false;
+        collabState.connecting = false;
+        collabState.inFlight = null;
+        collabUpdateUi();
+        if (!collabState.manualDisconnect && collabState.wsUrl && collabState.token) {
+          collabState.reconnectTimer = setTimeout(() => {
+            if (!collabState.manualDisconnect && !collabState.connected) {
+              connectCollabRoom({
+                roomId: collabState.roomId,
+                roomTitle: collabState.roomTitle,
+                role: collabState.role,
+                token: collabState.token,
+                wsUrl: collabState.wsUrl,
+                apiBase: collabState.apiBase,
+                sandboxMode: collabState.sandboxMode,
+                inviteLinks: collabState.inviteLinks,
+                user: collabState.user,
+              });
+            }
+          }, 3000);
+        }
+      };
+    }
+
+    if (collabMenuBtn && collabPopover) {
+      collabMenuBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (gitPopover) gitPopover.classList.remove('open');
+        if (lockPopover) lockPopover.classList.remove('open');
+        const opening = !collabPopover.classList.contains('open');
+        collabPopover.classList.toggle('open', opening);
+        if (opening) {
+          collabUpdateUi();
+          positionPopoverBelow(collabMenuBtn, collabPopover);
+        }
+      };
+      collabPopover.onclick = (e) => e.stopPropagation();
+      document.addEventListener('click', () => collabPopover.classList.remove('open'));
+    }
+    if (collabModeLiveBtn) collabModeLiveBtn.onclick = () => collabSetMode('live');
+    if (collabModeDraftBtn) collabModeDraftBtn.onclick = () => collabSetMode('draft');
+    if (collabDraftSaveBtn) collabDraftSaveBtn.onclick = () => collabSaveDraft();
+    if (collabDraftPreviewBtn) collabDraftPreviewBtn.onclick = () => collabCompileDraftPreview();
+    if (collabDraftMergeBtn) collabDraftMergeBtn.onclick = () => collabMergeCommitDraft();
+    if (collabDraftDiscardBtn) collabDraftDiscardBtn.onclick = () => collabDiscardDraft();
+    if (texDraftQuickPreviewBtn) texDraftQuickPreviewBtn.onclick = () => collabCompileDraftPreview();
+    if (texDraftQuickMergeBtn) texDraftQuickMergeBtn.onclick = () => collabMergeCommitDraft();
+    if (collabDisconnectBtn) {
+      collabDisconnectBtn.onclick = () => {
+        disconnectCollabRoom(true);
+        showToast('已断开多人协同房间');
+      };
+    }
+    if (collabNickInput) {
+      collabNickInput.addEventListener('change', () => {
+        const v = collabNickInput.value.trim();
+        if (v) {
+          collabState.user = v.slice(0, 40);
+          safeStorageSet('chengmen_collab_nick', collabState.user);
+          collabScheduleCursorBroadcast();
+        }
+      });
+    }
+    if (collabJoinBtn && collabJoinUrlInput) {
+      collabJoinBtn.onclick = () => {
+        const rawUrl = collabJoinUrlInput.value.trim();
+        if (!rawUrl) { showToast('请粘贴协作者邀请链接'); return; }
+        let parsed;
+        try { parsed = new URL(rawUrl); } catch (_) { showToast('链接格式不正确'); return; }
+        const m = parsed.pathname.match(/^\/r\/([^/]+)/);
+        const tok = parsed.searchParams.get('token') || '';
+        if (!m || !tok) {
+          showToast('链接需包含 /r/<roomId>?token=<token>');
+          return;
+        }
+        const nick = (collabJoinNickInput && collabJoinNickInput.value.trim()) || collabState.user || 'Collaborator';
+        collabState.user = nick.slice(0, 40);
+        safeStorageSet('chengmen_collab_nick', collabState.user);
+        if (collabNickInput) collabNickInput.value = collabState.user;
+        const rid = decodeURIComponent(m[1]);
+        const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+        connectCollabRoom({
+          roomId: rid,
+          roomTitle: rid,
+          token: tok,
+          wsUrl: `${wsProto}//${parsed.host}/r/${encodeURIComponent(rid)}/ws`,
+          apiBase: `${parsed.origin}/r/${encodeURIComponent(rid)}/api`,
+          user: collabState.user,
+        });
+      };
+    }
+
+    // Auto-connect immediately when served directly by collab_server/server.mjs
+    if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl && window.__CHENGMEN_COLLAB__.token) {
+      connectCollabRoom(window.__CHENGMEN_COLLAB__);
     }
   </script>
 </body>
@@ -12693,6 +15242,44 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None,
                 )
                 self._send_json(200, data)
+            elif parsed.path == "/api/comments":
+                pdf_path = resolve_pdf(file_param)
+                act = qs.get("action", ["list"])[0]
+                if act not in ("list", "export_markdown"):
+                    raise ValueError("GET /api/comments only supports list or export_markdown")
+                inc_res = qs.get("include_resolved", ["0"])[0] in ("1", "true", "yes")
+                data = manage_comments_for(pdf_path, action=act, include_resolved=inc_res)
+                self._send_json(200, data)
+            elif parsed.path == "/api/history":
+                pdf_path = resolve_pdf(file_param)
+                act = qs.get("action", ["timeline"])[0]
+                if act not in ("timeline", "show_commit", "file_at_rev", "compare_revs"):
+                    raise ValueError("GET /api/history only supports read-only actions")
+                data = git_history_for(
+                    pdf_path,
+                    action=act,
+                    rev=qs.get("rev", [None])[0],
+                    rev_a=qs.get("rev_a", [None])[0],
+                    rev_b=qs.get("rev_b", [None])[0],
+                    rel_path=qs.get("rel", [None])[0],
+                    limit=int(qs.get("limit", ["25"])[0]),
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, data)
+            elif parsed.path == "/api/diff_pdf/meta":
+                pdf_path = resolve_pdf(file_param)
+                data = get_diff_pdf_meta_for(pdf_path)
+                self._send_json(200, data)
+            elif parsed.path.startswith("/api/diff_pdf/page/") and parsed.path.endswith(".svg"):
+                idx_str = parsed.path[len("/api/diff_pdf/page/"):-len(".svg")]
+                try:
+                    page_idx = int(idx_str)
+                except ValueError:
+                    raise ValueError("Invalid diff page index")
+                pdf_path = resolve_pdf(file_param)
+                svg_txt = render_diff_pdf_page_svg_for(pdf_path, page_idx)
+                self._send(200, svg_txt.encode("utf-8"), "image/svg+xml; charset=utf-8")
             elif parsed.path == "/api/locks":
                 pdf_path = resolve_pdf(file_param)
                 ldata = _call_load_locks(pdf_path)
@@ -12739,7 +15326,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -12837,6 +15424,54 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     pdf_path,
                     action=str(payload.get("action") or "status"),
                     message=payload.get("message"),
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/comments":
+                pdf_path = resolve_pdf(file_param)
+                out = manage_comments_for(
+                    pdf_path,
+                    action=str(payload.get("action") or "list"),
+                    thread_id=payload.get("thread_id"),
+                    item_id=payload.get("item_id"),
+                    tex_rel=payload.get("tex_rel"),
+                    line_start=payload.get("line_start"),
+                    line_end=payload.get("line_end"),
+                    quote=payload.get("quote"),
+                    author=payload.get("author"),
+                    text=payload.get("text"),
+                    include_resolved=bool(payload.get("include_resolved")),
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/history":
+                pdf_path = resolve_pdf(file_param)
+                out = git_history_for(
+                    pdf_path,
+                    action=str(payload.get("action") or "timeline"),
+                    rev=payload.get("rev"),
+                    rev_a=payload.get("rev_a"),
+                    rev_b=payload.get("rev_b"),
+                    rel_path=payload.get("rel_path"),
+                    limit=int(payload.get("limit") or 25),
+                    force=bool(payload.get("force")),
+                    explicit_zh=EXPLICIT_ZH_PATH,
+                    default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/diff_pdf":
+                pdf_path = resolve_pdf(file_param)
+                out = build_diff_pdf_for(
+                    pdf_path,
+                    rev_a=str(payload.get("rev_a") or "HEAD~1"),
+                    rev_b=str(payload.get("rev_b") or "WORKTREE"),
+                    engine=str(payload.get("engine") or "auto"),
                     explicit_zh=EXPLICIT_ZH_PATH,
                     default_file=DEFAULT_FILE or None,
                 )

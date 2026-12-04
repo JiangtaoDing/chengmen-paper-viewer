@@ -1,0 +1,948 @@
+/**
+ * Convergent Operational Transformation (OT), Live Presence, and TeXPage-style
+ * Async Personal Draft + 3-Way Merge Engine for Chengmen Paper Viewer.
+ *
+ * TextOp representation (classic Jupiter / ot.js):
+ *   Array of components:
+ *     - positive integer `n`: retain `n` characters
+ *     - negative integer `-d`: delete `d` characters
+ *     - non-empty string `s`: insert `s`
+ *
+ * Satisfies TP1 convergence for ALL pairs of concurrent edits:
+ *   applyOp(applyOp(doc, opA), opBPrime) === applyOp(applyOp(doc, opB), opAPrime)
+ */
+
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+
+const MAX_OP_HISTORY = 600;
+const FLUSH_DEBOUNCE_MS = 650;
+
+const USER_COLORS = [
+  '#6aa1ff', '#f59e0b', '#10b981', '#ec4899',
+  '#a78bfa', '#38bdf8', '#fb7185', '#34d399',
+];
+
+// ============================================================================
+// Pure OT primitives (TextOp)
+// ============================================================================
+
+export function normalizeOp(ops) {
+  const out = [];
+  for (const comp of ops || []) {
+    if (typeof comp === 'number') {
+      if (!Number.isFinite(comp) || !Number.isInteger(comp) || comp === 0) continue;
+      if (out.length > 0 && typeof out[out.length - 1] === 'number') {
+        const prev = out[out.length - 1];
+        if ((prev > 0 && comp > 0) || (prev < 0 && comp < 0)) {
+          out[out.length - 1] = prev + comp;
+          continue;
+        }
+      }
+      out.push(comp);
+    } else if (typeof comp === 'string') {
+      if (!comp.length) continue;
+      if (out.length > 0 && typeof out[out.length - 1] === 'string') {
+        out[out.length - 1] += comp;
+      } else {
+        out.push(comp);
+      }
+    } else {
+      throw new Error(`Invalid TextOp component: ${typeof comp}`);
+    }
+  }
+  return out;
+}
+
+export function opLengths(ops) {
+  let baseLen = 0;
+  let targetLen = 0;
+  for (const c of ops) {
+    if (typeof c === 'number') {
+      if (c > 0) {
+        baseLen += c;
+        targetLen += c;
+      } else if (c < 0) {
+        baseLen += -c;
+      }
+    } else if (typeof c === 'string') {
+      targetLen += c.length;
+    } else {
+      throw new Error(`Invalid TextOp component: ${typeof c}`);
+    }
+  }
+  return { baseLen, targetLen };
+}
+
+export function isNoopOp(ops) {
+  for (const c of ops) {
+    if (typeof c === 'string' && c.length > 0) return false;
+    if (typeof c === 'number' && c < 0) return false;
+  }
+  return true;
+}
+
+export function applyOp(text, ops) {
+  const src = String(text ?? '');
+  const { baseLen } = opLengths(ops);
+  if (baseLen !== src.length) {
+    throw new Error(`Op base length (${baseLen}) does not match document length (${src.length})`);
+  }
+  let idx = 0;
+  const parts = [];
+  for (const c of ops) {
+    if (typeof c === 'number') {
+      if (c > 0) {
+        parts.push(src.slice(idx, idx + c));
+        idx += c;
+      } else if (c < 0) {
+        idx += -c;
+      }
+    } else if (typeof c === 'string') {
+      parts.push(c);
+    }
+  }
+  return parts.join('');
+}
+
+export function computeMinimalOp(oldText, newText) {
+  const a = String(oldText ?? '');
+  const b = String(newText ?? '');
+  if (a === b) return a.length ? [a.length] : [];
+
+  const minLen = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < minLen && a.charCodeAt(prefix) === b.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+
+  const delLen = a.length - prefix - suffix;
+  const insStr = b.slice(prefix, b.length - suffix);
+  const raw = [];
+  if (prefix > 0) raw.push(prefix);
+  if (delLen > 0) raw.push(-delLen);
+  if (insStr.length > 0) raw.push(insStr);
+  if (suffix > 0) raw.push(suffix);
+  return normalizeOp(raw);
+}
+
+/**
+ * Transform two concurrent operations (opsA, opsB) created against the same base document.
+ * Returns [opsAPrime, opsBPrime] such that:
+ *   applyOp(applyOp(S, opsA), opsBPrime) === applyOp(applyOp(S, opsB), opsAPrime)
+ * Tie-breaker: when both insert at the same position, `opsA` goes first.
+ */
+export function transformOps(rawA, rawB) {
+  const opsA = normalizeOp(rawA);
+  const opsB = normalizeOp(rawB);
+  const lenA = opLengths(opsA).baseLen;
+  const lenB = opLengths(opsB).baseLen;
+  if (lenA !== lenB) {
+    throw new Error(`Cannot transform ops with mismatched base lengths (${lenA} vs ${lenB})`);
+  }
+
+  const aPrime = [];
+  const bPrime = [];
+  let i1 = 0;
+  let i2 = 0;
+  let op1 = opsA[i1++];
+  let op2 = opsB[i2++];
+
+  while (op1 !== undefined || op2 !== undefined) {
+    if (typeof op1 === 'string') {
+      aPrime.push(op1);
+      bPrime.push(op1.length);
+      op1 = opsA[i1++];
+      continue;
+    }
+    if (typeof op2 === 'string') {
+      aPrime.push(op2.length);
+      bPrime.push(op2);
+      op2 = opsB[i2++];
+      continue;
+    }
+
+    if (op1 === undefined || op2 === undefined) {
+      throw new Error('Unexpected end of operation during transformOps');
+    }
+
+    if (op1 > 0 && op2 > 0) {
+      const m = Math.min(op1, op2);
+      aPrime.push(m);
+      bPrime.push(m);
+      op1 = op1 === m ? opsA[i1++] : op1 - m;
+      op2 = op2 === m ? opsB[i2++] : op2 - m;
+    } else if (op1 < 0 && op2 < 0) {
+      const d1 = -op1;
+      const d2 = -op2;
+      const m = Math.min(d1, d2);
+      op1 = d1 === m ? opsA[i1++] : -(d1 - m);
+      op2 = d2 === m ? opsB[i2++] : -(d2 - m);
+    } else if (op1 < 0 && op2 > 0) {
+      const d1 = -op1;
+      const m = Math.min(d1, op2);
+      aPrime.push(-m);
+      op1 = d1 === m ? opsA[i1++] : -(d1 - m);
+      op2 = op2 === m ? opsB[i2++] : op2 - m;
+    } else if (op1 > 0 && op2 < 0) {
+      const d2 = -op2;
+      const m = Math.min(op1, d2);
+      bPrime.push(-m);
+      op1 = op1 === m ? opsA[i1++] : op1 - m;
+      op2 = d2 === m ? opsB[i2++] : -(d2 - m);
+    }
+  }
+
+  return [normalizeOp(aPrime), normalizeOp(bPrime)];
+}
+
+/**
+ * Transform a 0-based character cursor index through a TextOp.
+ */
+export function transformIndex(index, ops) {
+  let oldPos = 0;
+  let newPos = 0;
+  const target = Math.max(0, Number(index) || 0);
+  for (const c of ops) {
+    if (typeof c === 'string') {
+      if (oldPos <= target) {
+        newPos += c.length;
+      }
+    } else if (c > 0) {
+      if (target <= oldPos + c) {
+        return newPos + (target - oldPos);
+      }
+      oldPos += c;
+      newPos += c;
+    } else if (c < 0) {
+      const del = -c;
+      if (target <= oldPos + del) {
+        return newPos;
+      }
+      oldPos += del;
+    }
+  }
+  return newPos;
+}
+
+// ============================================================================
+// Pure-JS Line-Level 3-Way Merge (Async Personal Draft -> Shared Main)
+// ============================================================================
+
+function splitLinesKeepEmpty(text) {
+  const s = String(text ?? '').replace(/\r\n/g, '\n');
+  if (!s) return [];
+  return s.split('\n');
+}
+
+function lcsDiffHunks(baseLines, targetLines) {
+  // Trim identical prefix & suffix for fast performance on large LaTeX files
+  let p = 0;
+  const minLen = Math.min(baseLines.length, targetLines.length);
+  while (p < minLen && baseLines[p] === targetLines[p]) p++;
+  let s = 0;
+  const maxS = minLen - p;
+  while (
+    s < maxS &&
+    baseLines[baseLines.length - 1 - s] === targetLines[targetLines.length - 1 - s]
+  ) {
+    s++;
+  }
+
+  const bMid = baseLines.slice(p, baseLines.length - s);
+  const tMid = targetLines.slice(p, targetLines.length - s);
+  if (bMid.length === 0 && tMid.length === 0) return [];
+
+  // Guard DP matrix memory on massive diffs
+  if (bMid.length * tMid.length > 4_000_000) {
+    return [{
+      bStart: p,
+      bEnd: baseLines.length - s,
+      lines: tMid,
+    }];
+  }
+
+  const m = bMid.length;
+  const n = tMid.length;
+  const dp = new Int32Array((m + 1) * (n + 1));
+  const cols = n + 1;
+
+  for (let i = m - 1; i >= 0; i--) {
+    const rowOff = i * cols;
+    const nextOff = (i + 1) * cols;
+    for (let j = n - 1; j >= 0; j--) {
+      if (bMid[i] === tMid[j]) {
+        dp[rowOff + j] = dp[nextOff + j + 1] + 1;
+      } else {
+        const down = dp[nextOff + j];
+        const right = dp[rowOff + j + 1];
+        dp[rowOff + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  // Extract maximal changed hunks anchored to base indices
+  const hunks = [];
+  let i = 0;
+  let j = 0;
+  let curBStart = null;
+  let curLines = [];
+
+  const flush = (bEndAbs) => {
+    if (curBStart !== null) {
+      hunks.push({ bStart: curBStart, bEnd: bEndAbs, lines: curLines });
+      curBStart = null;
+      curLines = [];
+    }
+  };
+
+  while (i < m && j < n) {
+    if (bMid[i] === tMid[j]) {
+      flush(p + i);
+      i++;
+      j++;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+      if (curBStart === null) curBStart = p + i;
+      i++;
+    } else {
+      if (curBStart === null) curBStart = p + i;
+      curLines.push(tMid[j]);
+      j++;
+    }
+  }
+  while (i < m) {
+    if (curBStart === null) curBStart = p + i;
+    i++;
+  }
+  while (j < n) {
+    if (curBStart === null) curBStart = p + i;
+    curLines.push(tMid[j]);
+    j++;
+  }
+  flush(p + m);
+  return hunks;
+}
+
+export function threeWayMerge(baseText, oursText, theirsText, { oursLabel = '我的草稿', theirsLabel = '公共版本' } = {}) {
+  const baseNorm = String(baseText ?? '').replace(/\r\n/g, '\n');
+  const oursNorm = String(oursText ?? '').replace(/\r\n/g, '\n');
+  const theirsNorm = String(theirsText ?? '').replace(/\r\n/g, '\n');
+
+  if (oursNorm === theirsNorm) {
+    return { merged: oursNorm, hasConflicts: false, conflictCount: 0 };
+  }
+  if (oursNorm === baseNorm) {
+    return { merged: theirsNorm, hasConflicts: false, conflictCount: 0 };
+  }
+  if (theirsNorm === baseNorm) {
+    return { merged: oursNorm, hasConflicts: false, conflictCount: 0 };
+  }
+
+  const baseLines = splitLinesKeepEmpty(baseNorm);
+  const oursLines = splitLinesKeepEmpty(oursNorm);
+  const theirsLines = splitLinesKeepEmpty(theirsNorm);
+
+  const hA = lcsDiffHunks(baseLines, oursLines);
+  const hB = lcsDiffHunks(baseLines, theirsLines);
+
+  const out = [];
+  let bPos = 0;
+  let ia = 0;
+  let ib = 0;
+  let conflictCount = 0;
+
+  const hunksOverlap = (a, b) => {
+    if (a.bStart === a.bEnd && b.bStart === b.bEnd) return a.bStart === b.bStart;
+    if (a.bStart === a.bEnd) return a.bStart >= b.bStart && a.bStart <= b.bEnd;
+    if (b.bStart === b.bEnd) return b.bStart >= a.bStart && b.bStart <= a.bEnd;
+    return a.bStart < b.bEnd && b.bStart < a.bEnd;
+  };
+
+  while (ia < hA.length || ib < hB.length) {
+    const a = hA[ia];
+    const b = hB[ib];
+
+    if (a && (!b || (a.bEnd <= b.bStart && !hunksOverlap(a, b)))) {
+      while (bPos < a.bStart) out.push(baseLines[bPos++]);
+      out.push(...a.lines);
+      bPos = a.bEnd;
+      ia++;
+      continue;
+    }
+    if (b && (!a || (b.bEnd <= a.bStart && !hunksOverlap(a, b)))) {
+      while (bPos < b.bStart) out.push(baseLines[bPos++]);
+      out.push(...b.lines);
+      bPos = b.bEnd;
+      ib++;
+      continue;
+    }
+
+    // Collect maximal overlapping cluster of hunks from A and B
+    let cStart = Math.min(a.bStart, b.bStart);
+    let cEnd = Math.max(a.bEnd, b.bEnd);
+    const groupA = [a];
+    const groupB = [b];
+    ia++;
+    ib++;
+
+    let extended = true;
+    while (extended) {
+      extended = false;
+      while (ia < hA.length && hA[ia].bStart <= cEnd) {
+        groupA.push(hA[ia]);
+        if (hA[ia].bEnd > cEnd) cEnd = hA[ia].bEnd;
+        ia++;
+        extended = true;
+      }
+      while (ib < hB.length && hB[ib].bStart <= cEnd) {
+        groupB.push(hB[ib]);
+        if (hB[ib].bEnd > cEnd) cEnd = hB[ib].bEnd;
+        ib++;
+        extended = true;
+      }
+    }
+
+    while (bPos < cStart) out.push(baseLines[bPos++]);
+
+    const reconstructCluster = (group) => {
+      const seg = [];
+      let pos = cStart;
+      for (const h of group) {
+        while (pos < h.bStart) seg.push(baseLines[pos++]);
+        seg.push(...h.lines);
+        pos = h.bEnd;
+      }
+      while (pos < cEnd) seg.push(baseLines[pos++]);
+      return seg;
+    };
+
+    const segA = reconstructCluster(groupA);
+    const segB = reconstructCluster(groupB);
+
+    if (segA.join('\n') === segB.join('\n')) {
+      out.push(...segA);
+    } else {
+      conflictCount++;
+      out.push(`<<<<<<< ${oursLabel}`);
+      out.push(...segA);
+      out.push('=======');
+      out.push(...segB);
+      out.push(`>>>>>>> ${theirsLabel}`);
+    }
+    bPos = cEnd;
+  }
+
+  while (bPos < baseLines.length) out.push(baseLines[bPos++]);
+  return {
+    merged: out.join('\n'),
+    hasConflicts: conflictCount > 0,
+    conflictCount,
+  };
+}
+
+// ============================================================================
+// Per-Room Document, Presence & Async Draft Manager
+// ============================================================================
+
+function atomicWriteUtf8(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.cmtmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmp, content, 'utf-8');
+  renameSync(tmp, filePath);
+}
+
+function safeUserSlug(userKey) {
+  const cleaned = String(userKey || 'anon')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'anon';
+}
+
+export class RoomCollabEngine {
+  constructor({ roomId, paperDir, pdfPath }) {
+    this.roomId = roomId;
+    this.paperDir = resolve(paperDir);
+    this.pdfPath = resolve(pdfPath);
+    this.docs = new Map(); // relPath -> { relPath, absPath, rev, content, history, dirty, flushTimer, lastDiskMtimeMs }
+    this.clients = new Map(); // clientId -> { clientId, user, userKey, role, color, file, line, col, selStart, selEnd, mode, ws }
+    this._colorCursor = 0;
+  }
+
+  resolveSafeRelPath(relPath) {
+    const raw = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!raw || raw.includes('\0') || isAbsolute(raw)) {
+      throw new Error('Invalid relative path');
+    }
+    const normRel = normalize(raw).replace(/\\/g, '/');
+    if (normRel.startsWith('..') || normRel.split('/').includes('..')) {
+      throw new Error('Path traversal outside paper directory is forbidden');
+    }
+    if (normRel.startsWith('.git/') || normRel === '.git' || normRel.startsWith('.paper_viewer/')) {
+      throw new Error('Editing internal metadata directory is forbidden');
+    }
+    const abs = resolve(this.paperDir, normRel);
+    const relCheck = relative(this.paperDir, abs);
+    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+      throw new Error('Resolved path escapes paper directory');
+    }
+    return { relPath: relCheck.replace(/\\/g, '/'), absPath: abs };
+  }
+
+  openDoc(relPath) {
+    const { relPath: normRel, absPath } = this.resolveSafeRelPath(relPath);
+    if (!existsSync(absPath)) {
+      throw new Error(`File not found: ${normRel}`);
+    }
+    const st = statSync(absPath);
+    if (!st.isFile()) throw new Error(`Not a regular file: ${normRel}`);
+
+    let doc = this.docs.get(normRel);
+    if (!doc) {
+      const content = readFileSync(absPath, 'utf-8').replace(/\r\n/g, '\n');
+      doc = {
+        relPath: normRel,
+        absPath,
+        rev: 0,
+        content,
+        history: [],
+        dirty: false,
+        flushTimer: null,
+        lastDiskMtimeMs: st.mtimeMs,
+      };
+      this.docs.set(normRel, doc);
+    } else if (!doc.dirty && st.mtimeMs > doc.lastDiskMtimeMs + 5) {
+      // External write on disk (e.g., AI Agent or Git pull)
+      this.syncDocFromDisk(normRel);
+    }
+    return doc;
+  }
+
+  syncDocFromDisk(relPath) {
+    const { relPath: normRel, absPath } = this.resolveSafeRelPath(relPath);
+    const doc = this.docs.get(normRel);
+    if (!doc || !existsSync(absPath)) return null;
+    const st = statSync(absPath);
+    const diskText = readFileSync(absPath, 'utf-8').replace(/\r\n/g, '\n');
+    doc.lastDiskMtimeMs = st.mtimeMs;
+    if (diskText === doc.content) return null;
+
+    const op = computeMinimalOp(doc.content, diskText);
+    doc.content = diskText;
+    doc.rev += 1;
+    doc.dirty = false;
+    doc.history.push({ rev: doc.rev, op, clientId: 'system:disk', user: 'Disk/AI', ts: Date.now() });
+    if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+    return { rev: doc.rev, op, content: doc.content };
+  }
+
+  applyClientOp(relPath, baseRev, rawOp, { clientId = 'anon', user = 'Collaborator' } = {}) {
+    const doc = this.openDoc(relPath);
+    let op = normalizeOp(rawOp);
+
+    if (typeof baseRev !== 'number' || !Number.isInteger(baseRev) || baseRev < 0 || baseRev > doc.rev) {
+      return {
+        ok: false,
+        resync: true,
+        error: `Invalid baseRev ${baseRev} (server rev=${doc.rev})`,
+        rev: doc.rev,
+        content: doc.content,
+      };
+    }
+
+    if (baseRev < doc.rev) {
+      const oldestBase = doc.history.length ? doc.history[0].rev - 1 : doc.rev;
+      if (baseRev < oldestBase) {
+        return {
+          ok: false,
+          resync: true,
+          error: 'Client revision too far behind; full resync required',
+          rev: doc.rev,
+          content: doc.content,
+        };
+      }
+      // Transform client op forward against every committed op after baseRev
+      for (const entry of doc.history) {
+        if (entry.rev <= baseRev) continue;
+        // Server's committed op has priority (left argument), client's op transforms after it
+        const [, clientPrime] = transformOps(entry.op, op);
+        op = clientPrime;
+      }
+    }
+
+    const { baseLen } = opLengths(op);
+    if (baseLen !== doc.content.length) {
+      return {
+        ok: false,
+        resync: true,
+        error: `Op length mismatch (${baseLen} vs ${doc.content.length})`,
+        rev: doc.rev,
+        content: doc.content,
+      };
+    }
+
+    if (isNoopOp(op)) {
+      return { ok: true, noop: true, rev: doc.rev, op, relPath: doc.relPath };
+    }
+
+    doc.content = applyOp(doc.content, op);
+    doc.rev += 1;
+    doc.dirty = true;
+    doc.history.push({ rev: doc.rev, op, clientId, user, ts: Date.now() });
+    if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+    this._scheduleFlush(doc);
+
+    return {
+      ok: true,
+      noop: false,
+      rev: doc.rev,
+      op,
+      relPath: doc.relPath,
+      clientId,
+      user,
+    };
+  }
+
+  _scheduleFlush(doc) {
+    if (doc.flushTimer) clearTimeout(doc.flushTimer);
+    doc.flushTimer = setTimeout(() => {
+      doc.flushTimer = null;
+      this.flushDoc(doc.relPath);
+    }, FLUSH_DEBOUNCE_MS);
+    if (typeof doc.flushTimer.unref === 'function') doc.flushTimer.unref();
+  }
+
+  flushDoc(relPath) {
+    const doc = this.docs.get(relPath);
+    if (!doc || !doc.dirty) return false;
+    if (doc.flushTimer) {
+      clearTimeout(doc.flushTimer);
+      doc.flushTimer = null;
+    }
+    atomicWriteUtf8(doc.absPath, doc.content);
+    doc.dirty = false;
+    try {
+      doc.lastDiskMtimeMs = statSync(doc.absPath).mtimeMs;
+    } catch {
+      doc.lastDiskMtimeMs = Date.now();
+    }
+    return true;
+  }
+
+  flushAll() {
+    for (const relPath of this.docs.keys()) {
+      try {
+        this.flushDoc(relPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---- Presence ----
+
+  addClient({ clientId, user, role, ws }) {
+    const color = USER_COLORS[this._colorCursor++ % USER_COLORS.length];
+    const cleanUser = String(user || 'Collaborator').trim().slice(0, 40) || 'Collaborator';
+    const info = {
+      clientId,
+      user: cleanUser,
+      userKey: safeUserSlug(cleanUser),
+      role,
+      color,
+      file: '',
+      line: 1,
+      col: 1,
+      selStart: 0,
+      selEnd: 0,
+      mode: 'live',
+      connectedAt: new Date().toISOString(),
+      ws,
+    };
+    this.clients.set(clientId, info);
+    return info;
+  }
+
+  removeClient(clientId) {
+    this.clients.delete(clientId);
+  }
+
+  updatePresence(clientId, patch = {}) {
+    const c = this.clients.get(clientId);
+    if (!c) return null;
+    if (typeof patch.user === 'string' && patch.user.trim()) {
+      c.user = patch.user.trim().slice(0, 40);
+      c.userKey = safeUserSlug(c.user);
+    }
+    if (typeof patch.file === 'string') c.file = patch.file.slice(0, 240);
+    if (Number.isFinite(Number(patch.line))) c.line = Math.max(1, Math.floor(Number(patch.line)));
+    if (Number.isFinite(Number(patch.col))) c.col = Math.max(1, Math.floor(Number(patch.col)));
+    if (Number.isFinite(Number(patch.selStart))) c.selStart = Math.max(0, Math.floor(Number(patch.selStart)));
+    if (Number.isFinite(Number(patch.selEnd))) c.selEnd = Math.max(0, Math.floor(Number(patch.selEnd)));
+    if (patch.mode === 'live' || patch.mode === 'draft') c.mode = patch.mode;
+    return c;
+  }
+
+  listPresence() {
+    return Array.from(this.clients.values()).map((c) => ({
+      clientId: c.clientId,
+      user: c.user,
+      role: c.role,
+      color: c.color,
+      file: c.file,
+      line: c.line,
+      col: c.col,
+      selStart: c.selStart,
+      selEnd: c.selEnd,
+      mode: c.mode,
+    }));
+  }
+
+  broadcast(payload, excludeClientId = null) {
+    const msg = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    for (const c of this.clients.values()) {
+      if (excludeClientId && c.clientId === excludeClientId) continue;
+      if (c.ws) c.ws.send(msg);
+    }
+  }
+
+  // ---- TeXPage-Style Async Personal Drafts & 3-Way Merge ----
+
+  _draftRootFor(userKey) {
+    return join(this.paperDir, '.paper_viewer', 'collab_drafts', safeUserSlug(userKey));
+  }
+
+  _draftPathsFor(userKey, relPath) {
+    const { relPath: normRel } = this.resolveSafeRelPath(relPath);
+    const root = this._draftRootFor(userKey);
+    const filePath = resolve(root, normRel);
+    const relCheck = relative(root, filePath);
+    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+      throw new Error('Draft path escapes draft root');
+    }
+    const metaPath = `${filePath}.draftmeta.json`;
+    return { normRel, root, filePath, metaPath };
+  }
+
+  saveDraft(userKey, relPath, content, { user = '' } = {}) {
+    const doc = this.openDoc(relPath);
+    const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, doc.relPath);
+    const normContent = String(content ?? '').replace(/\r\n/g, '\n');
+
+    let baseRev = doc.rev;
+    let baseContent = doc.content;
+    if (existsSync(metaPath)) {
+      try {
+        const prev = JSON.parse(readFileSync(metaPath, 'utf-8'));
+        if (typeof prev.baseContent === 'string') {
+          baseRev = Number(prev.baseRev) || 0;
+          baseContent = prev.baseContent;
+        }
+      } catch {
+        // re-anchor to current shared doc
+      }
+    }
+
+    atomicWriteUtf8(filePath, normContent);
+    const meta = {
+      relPath: normRel,
+      user: user || userKey,
+      userKey: safeUserSlug(userKey),
+      baseRev,
+      baseContent,
+      updatedAt: new Date().toISOString(),
+    };
+    atomicWriteUtf8(metaPath, JSON.stringify(meta, null, 2));
+    return {
+      ok: true,
+      relPath: normRel,
+      baseRev,
+      sharedRev: doc.rev,
+      behindBy: Math.max(0, doc.rev - baseRev),
+      updatedAt: meta.updatedAt,
+    };
+  }
+
+  getDraft(userKey, relPath) {
+    const doc = this.openDoc(relPath);
+    const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, doc.relPath);
+    if (!existsSync(filePath) || !existsSync(metaPath)) {
+      return {
+        ok: true,
+        hasDraft: false,
+        relPath: normRel,
+        sharedRev: doc.rev,
+        sharedContent: doc.content,
+      };
+    }
+    const content = readFileSync(filePath, 'utf-8').replace(/\r\n/g, '\n');
+    const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
+    return {
+      ok: true,
+      hasDraft: true,
+      relPath: normRel,
+      content,
+      baseRev: Number(meta.baseRev) || 0,
+      sharedRev: doc.rev,
+      behindBy: Math.max(0, doc.rev - (Number(meta.baseRev) || 0)),
+      updatedAt: meta.updatedAt || '',
+    };
+  }
+
+  listDrafts(userKey) {
+    const root = this._draftRootFor(userKey);
+    if (!existsSync(root)) return [];
+    const results = [];
+    const walk = (dir) => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, ent.name);
+        if (ent.isDirectory()) {
+          walk(full);
+        } else if (ent.name.endsWith('.draftmeta.json')) {
+          try {
+            const meta = JSON.parse(readFileSync(full, 'utf-8'));
+            results.push({
+              relPath: meta.relPath,
+              baseRev: meta.baseRev,
+              updatedAt: meta.updatedAt,
+            });
+          } catch {
+            // ignore corrupted meta
+          }
+        }
+      }
+    };
+    walk(root);
+    return results;
+  }
+
+  collectDraftOverlay(userKey) {
+    const overlay = new Map();
+    const root = this._draftRootFor(userKey);
+    if (!existsSync(root)) return overlay;
+    for (const item of this.listDrafts(userKey)) {
+      try {
+        const { normRel, filePath } = this._draftPathsFor(userKey, item.relPath);
+        if (existsSync(filePath)) {
+          overlay.set(normRel, readFileSync(filePath, 'utf-8'));
+        }
+      } catch {
+        // skip invalid draft path
+      }
+    }
+    return overlay;
+  }
+
+  previewMergeDraft(userKey, relPath) {
+    const doc = this.openDoc(relPath);
+    const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, doc.relPath);
+    if (!existsSync(filePath) || !existsSync(metaPath)) {
+      return { ok: false, error: '当前文件没有未提交的个人草稿' };
+    }
+    const ours = readFileSync(filePath, 'utf-8').replace(/\r\n/g, '\n');
+    const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
+    const base = typeof meta.baseContent === 'string' ? meta.baseContent : doc.content;
+    const theirs = doc.content;
+    const mergeRes = threeWayMerge(base, ours, theirs, {
+      oursLabel: `${meta.user || userKey} 的草稿`,
+      theirsLabel: `公共稿 (rev ${doc.rev})`,
+    });
+    return {
+      ok: true,
+      relPath: normRel,
+      baseRev: Number(meta.baseRev) || 0,
+      sharedRev: doc.rev,
+      ...mergeRes,
+    };
+  }
+
+  commitDraft(userKey, relPath, { mergedContent = null, clientId = 'draft-merge', user = '' } = {}) {
+    const doc = this.openDoc(relPath);
+    const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, doc.relPath);
+    let finalText = mergedContent;
+
+    if (typeof finalText !== 'string') {
+      const preview = this.previewMergeDraft(userKey, normRel);
+      if (!preview.ok) return preview;
+      if (preview.hasConflicts) {
+        return {
+          ok: false,
+          hasConflicts: true,
+          conflictCount: preview.conflictCount,
+          merged: preview.merged,
+          sharedRev: doc.rev,
+          error: `存在 ${preview.conflictCount} 处重叠行冲突，请先在编辑器中解决冲突标记后再合并提交`,
+        };
+      }
+      finalText = preview.merged;
+    }
+
+    finalText = finalText.replace(/\r\n/g, '\n');
+    if (finalText.includes('<<<<<<< ') && finalText.includes('=======') && finalText.includes('>>>>>>> ')) {
+      return {
+        ok: false,
+        hasConflicts: true,
+        error: '提交内容仍包含未解决的冲突标记 (<<<<<<< / ======= / >>>>>>>)，请先清理',
+      };
+    }
+
+    const op = computeMinimalOp(doc.content, finalText);
+    const changed = !isNoopOp(op);
+    if (changed) {
+      doc.content = finalText;
+      doc.rev += 1;
+      doc.dirty = true;
+      doc.history.push({ rev: doc.rev, op, clientId, user: user || userKey, ts: Date.now() });
+      if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+      this.flushDoc(doc.relPath);
+    }
+
+    // Remove draft files after successful commit
+    try { if (existsSync(filePath)) unlinkSync(filePath); } catch {}
+    try { if (existsSync(metaPath)) unlinkSync(metaPath); } catch {}
+
+    return {
+      ok: true,
+      relPath: doc.relPath,
+      changed,
+      rev: doc.rev,
+      op,
+      content: doc.content,
+    };
+  }
+
+  discardDraft(userKey, relPath) {
+    const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, relPath);
+    try { if (existsSync(filePath)) unlinkSync(filePath); } catch {}
+    try { if (existsSync(metaPath)) unlinkSync(metaPath); } catch {}
+    return { ok: true, relPath: normRel };
+  }
+
+  clearAllDrafts(userKey) {
+    const root = this._draftRootFor(userKey);
+    if (existsSync(root)) {
+      rmSync(root, { recursive: true, force: true });
+    }
+    return { ok: true };
+  }
+}

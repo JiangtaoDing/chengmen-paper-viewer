@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.5.0")
+        self.assertEqual(pj["version"], "0.6.0")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -190,6 +190,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "app_select_paper", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
+                "app_comments", "app_git_history", "app_build_diff_pdf", "app_get_diff_page_svg",
                 "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
                 "app_update_locks", "app_get_state", "app_save_state",
             }
@@ -921,6 +922,124 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             })
             self.assertFalse(r_git["result"]["isError"])
             self.assertFalse(r_git["result"]["structuredContent"]["is_repo"])
+
+    def test_phase2_mcp_tools_comments_history_and_diff_pdf(self) -> None:
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir(parents=True)
+            pdf, tex, _zh = _make_sample_paper(pdir, use_paper_viewer_dir=True)
+
+            # Initialize a confined git repo inside pdir with 2 commits
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+            }
+            (pdir / ".gitignore").write_text(".paper_viewer/\n*.aux\n*.log\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=pdir, check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "add", "demo.tex", ".gitignore"], cwd=pdir, check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "commit", "-m", "v1 baseline"], cwd=pdir, check=True, capture_output=True, env=git_env)
+            rev1 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=pdir, check=True, capture_output=True, text=True).stdout.strip()
+
+            tex.write_text(
+                tex.read_text(encoding="utf-8").replace(
+                    "Large language models accelerate scientific research.",
+                    "Modern foundation models dramatically accelerate empirical scientific research.",
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "demo.tex"], cwd=pdir, check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "commit", "-m", "v2 revise intro"], cwd=pdir, check=True, capture_output=True, env=git_env)
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
+            })
+
+            # 1. app_comments full lifecycle
+            r_add = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "app_comments",
+                    "arguments": {
+                        "action": "create_thread",
+                        "item_id": "1-P1",
+                        "tex_rel": "demo.tex",
+                        "line_start": 6,
+                        "author": "ReviewerA",
+                        "text": "Clarify scope of models.",
+                    },
+                },
+            })
+            self.assertFalse(r_add["result"]["isError"])
+            tid = r_add["result"]["structuredContent"]["thread"]["id"]
+
+            r_rep = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "app_comments",
+                    "arguments": {"action": "reply", "thread_id": tid, "author": "Author", "text": "Revised in v2."},
+                },
+            })
+            self.assertFalse(r_rep["result"]["isError"])
+            self.assertEqual(len(r_rep["result"]["structuredContent"]["thread"]["messages"]), 2)
+
+            r_res = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "app_comments", "arguments": {"action": "resolve", "thread_id": tid}},
+            })
+            self.assertEqual(r_res["result"]["structuredContent"]["thread"]["status"], "resolved")
+
+            r_md = srv.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "app_comments", "arguments": {"action": "export_markdown", "include_resolved": True}},
+            })
+            self.assertIn("Clarify scope of models.", r_md["result"]["structuredContent"]["markdown"])
+
+            # 2. app_git_history timeline + compare_revs + lock-safe restore
+            r_tl = srv.handle_message({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "app_git_history", "arguments": {"action": "timeline", "limit": 10}},
+            })
+            commits = r_tl["result"]["structuredContent"]["commits"]
+            self.assertGreaterEqual(len(commits), 2)
+
+            r_cmp = srv.handle_message({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "app_git_history", "arguments": {"action": "compare_revs", "rev_a": rev1, "rev_b": "HEAD"}},
+            })
+            self.assertIn("foundation models", r_cmp["result"]["structuredContent"]["diff"])
+
+            r_rst = srv.handle_message({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "app_git_history", "arguments": {"action": "restore_file", "rev": rev1, "rel_path": "demo.tex"}},
+            })
+            self.assertFalse(r_rst["result"]["isError"])
+            self.assertIn("Large language models accelerate", tex.read_text(encoding="utf-8"))
+
+            # 3. app_build_diff_pdf + app_get_diff_page_svg (when pdflatex is installed)
+            if shutil.which("pdflatex"):
+                r_diff = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": "app_build_diff_pdf", "arguments": {"rev_a": rev1, "rev_b": "HEAD"}},
+                })
+                self.assertFalse(r_diff["result"]["isError"], r_diff)
+                sc_d = r_diff["result"]["structuredContent"]
+                self.assertTrue(sc_d["ok"])
+                self.assertGreaterEqual(sc_d["page_count"], 1)
+
+                r_svg = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "app_get_diff_page_svg", "arguments": {"page_idx": 0}},
+                })
+                self.assertFalse(r_svg["result"]["isError"])
+                sc_svg = r_svg["result"]["structuredContent"]
+                self.assertTrue(bool(sc_svg.get("svg") or sc_svg.get("svg_gz_b64")))
 
 
 if __name__ == "__main__":

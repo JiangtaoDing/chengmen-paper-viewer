@@ -2462,5 +2462,242 @@ class TestMultiParagraphComposerAndShortcuts(unittest.TestCase):
         self.assertIn("select option, select optgroup", srv)
 
 
+class TestPhase2And3CollaborationSuite(unittest.TestCase):
+    """Verify Phase 2 (Comments, History Rollback, Track-Changes Diff PDF) & Phase 3 UI/JS contracts."""
+
+    def test_python_latex_diff_engine_track_changes_and_preamble(self):
+        import paper_collab
+
+        old_tex = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\section{Intro}\n"
+            "Our method achieves 80 percent accuracy on HotpotQA.\n"
+            "\\end{document}\n"
+        )
+        new_tex = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\section{Intro}\n"
+            "Our C2E method achieves 92 percent accuracy on HotpotQA.\n"
+            "\\end{document}\n"
+        )
+        diff_tex, stats = paper_collab.build_python_latex_diff(old_tex, new_tex)
+        self.assertIn("\\IfFileExists{ulem.sty}", diff_tex)
+        self.assertIn("\\CMadd{", diff_tex)
+        self.assertIn("\\CMdel{", diff_tex)
+        self.assertGreater(stats["added_words"], 0)
+        self.assertGreater(stats["deleted_words"], 0)
+
+    def test_http_comments_history_lock_guarded_rollback_and_diff_pdf(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".paper_viewer").mkdir()
+            tex = root / "paper.tex"
+            pdf = root / "paper.pdf"
+            tex.write_text(
+                "\\documentclass{article}\n"
+                "\\begin{document}\n"
+                "\\section{Introduction}\n\n"
+                "Version one baseline sentence explains the research problem in sufficient detail.\n\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            doc = pymupdf.open()
+            pg = doc.new_page(width=612, height=792)
+            pg.insert_text((72, 72), "1. Introduction", fontsize=12)
+            pg.insert_text((72, 96), "Version two revised sentence explains the research problem in sufficient detail.", fontsize=10)
+            doc.save(str(pdf))
+            doc.close()
+
+            (root / ".paper_viewer" / "paper_zh.json").write_text(
+                json.dumps({
+                    "file": "paper.pdf",
+                    "tex": str(tex),
+                    "items": [{
+                        "id": "1-P1",
+                        "page": 1,
+                        "section": "§1 Introduction",
+                        "title": "引言",
+                        "anchor": "Version two revised sentence explains",
+                        "en_preview": "Version two revised sentence explains the research problem in sufficient detail.",
+                        "zh": "第二版修订句子详细阐述了研究问题。",
+                        "lines": [5, 5],
+                    }],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+            }
+            (root / ".gitignore").write_text(".paper_viewer/\n*.aux\n*.log\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "add", "paper.tex", ".gitignore"], cwd=root, check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "commit", "-m", "v1"], cwd=root, check=True, capture_output=True, env=git_env)
+            rev1 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+            tex.write_text(
+                tex.read_text(encoding="utf-8").replace(
+                    "Version one baseline sentence explains the research problem in sufficient detail.",
+                    "Version two revised sentence explains the research problem in sufficient detail.",
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "paper.tex"], cwd=root, check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "commit", "-m", "v2"], cwd=root, check=True, capture_output=True, env=git_env)
+
+            # Start real HTTP server against root
+            orig_dir = paper_viewer.PAPER_DIR
+            orig_def = paper_viewer.DEFAULT_FILE
+            orig_zh = paper_viewer.EXPLICIT_ZH_PATH
+            paper_viewer.PAPER_DIR = root
+            paper_viewer.DEFAULT_FILE = "paper.pdf"
+            paper_viewer.EXPLICIT_ZH_PATH = None
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), paper_viewer.ViewerHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+
+            def req(method, path, body=None, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                hdrs = dict(headers or {})
+                if body is not None and "Content-Type" not in hdrs:
+                    hdrs["Content-Type"] = "application/json"
+                conn.request(method, path, body=body, headers=hdrs)
+                r = conn.getresponse()
+                data = r.read()
+                conn.close()
+                return r.status, data
+
+            authed = {
+                "X-Viewer-Token": paper_viewer.SESSION_TOKEN,
+                "Origin": f"http://127.0.0.1:{port}",
+            }
+
+            try:
+                # 1. POST /api/comments without token rejected (403)
+                st_noauth, _ = req("POST", "/api/comments", body=json.dumps({"action": "create_thread", "text": "x"}).encode())
+                self.assertEqual(st_noauth, 403)
+
+                # 2. Create, list, reply, delete comment thread
+                st_c, raw_c = req(
+                    "POST", "/api/comments",
+                    body=json.dumps({"file": "paper.pdf", "action": "create_thread", "item_id": "1-P1", "author": "Ding", "text": "Tighten phrasing"}).encode(),
+                    headers=authed,
+                )
+                self.assertEqual(st_c, 200)
+                tid = json.loads(raw_c)["thread"]["id"]
+
+                st_l, raw_l = req("GET", "/api/comments?file=paper.pdf")
+                self.assertEqual(st_l, 200)
+                self.assertEqual(len(json.loads(raw_l)["threads"]), 1)
+
+                st_del, raw_del = req(
+                    "POST", "/api/comments",
+                    body=json.dumps({"file": "paper.pdf", "action": "delete_thread", "thread_id": tid}).encode(),
+                    headers=authed,
+                )
+                self.assertEqual(st_del, 200)
+                self.assertTrue(json.loads(raw_del)["ok"])
+
+                # 3. Lock 1-P1 -> restoring paper.tex MUST be blocked unless unlocked!
+                st_lk, raw_lk = req(
+                    "POST", "/api/locks",
+                    body=json.dumps({"file": "paper.pdf", "action": "lock", "ids": ["1-P1"]}).encode(),
+                    headers=authed,
+                )
+                self.assertEqual(st_lk, 200)
+                self.assertIn("1-P1", json.loads(raw_lk).get("locked_ids") or [])
+
+                st_rb_blk, raw_rb_blk = req(
+                    "POST", "/api/history",
+                    body=json.dumps({"file": "paper.pdf", "action": "restore_file", "rev": rev1, "rel_path": "paper.tex"}).encode(),
+                    headers=authed,
+                )
+                self.assertEqual(st_rb_blk, 200)
+                rb_blk = json.loads(raw_rb_blk)
+                self.assertFalse(rb_blk["ok"])
+                self.assertTrue(rb_blk.get("locked_conflict"))
+
+                # Unlock -> rollback succeeds cleanly
+                req(
+                    "POST", "/api/locks",
+                    body=json.dumps({"file": "paper.pdf", "action": "unlock", "ids": ["1-P1"]}).encode(),
+                    headers=authed,
+                )
+                st_rb_ok, raw_rb_ok = req(
+                    "POST", "/api/history",
+                    body=json.dumps({"file": "paper.pdf", "action": "restore_file", "rev": rev1, "rel_path": "paper.tex"}).encode(),
+                    headers=authed,
+                )
+                self.assertEqual(st_rb_ok, 200)
+                self.assertTrue(json.loads(raw_rb_ok)["ok"])
+                self.assertIn("Version one baseline sentence explains", tex.read_text(encoding="utf-8"))
+
+                # 4. Build Diff PDF + fetch meta & vector SVG page
+                if shutil.which("pdflatex"):
+                    st_dp, raw_dp = req(
+                        "POST", "/api/diff_pdf",
+                        body=json.dumps({"file": "paper.pdf", "rev_a": rev1, "rev_b": "HEAD"}).encode(),
+                        headers=authed,
+                    )
+                    self.assertEqual(st_dp, 200)
+                    dp = json.loads(raw_dp)
+                    self.assertTrue(dp["ok"], dp)
+                    self.assertGreaterEqual(dp["page_count"], 1)
+
+                    st_dm, raw_dm = req("GET", "/api/diff_pdf/meta?file=paper.pdf")
+                    self.assertEqual(st_dm, 200)
+                    self.assertTrue(json.loads(raw_dm)["available"])
+
+                    st_ds, raw_ds = req("GET", "/api/diff_pdf/page/0.svg?file=paper.pdf")
+                    self.assertEqual(st_ds, 200)
+                    self.assertIn(b"<svg", raw_ds)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                paper_viewer.PAPER_DIR = orig_dir
+                paper_viewer.DEFAULT_FILE = orig_def
+                paper_viewer.EXPLICIT_ZH_PATH = orig_zh
+
+    def test_phase2_and_phase3_frontend_markers_and_js_syntax(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            'id="diffPdfBanner"',
+            'id="paneTabCommentsBtn"',
+            'id="paneTabHistoryBtn"',
+            'id="commentsViewWrap"',
+            'id="historyViewWrap"',
+            'id="collabMenuBtn"',
+            'id="collabPopover"',
+            'id="texCollabStrip"',
+            'id="texDraftBanner"',
+            "function collabTransformOps(",
+            "function collabCompileDraftPreview(",
+            "function collabMergeCommitDraft(",
+            "function connectCollabRoom(",
+        ):
+            self.assertIn(marker, html)
+        self.assertNotIn("scrollIntoView", html)
+        p3_idx = html.find("Phase 3: Multi-User Live OT")
+        self.assertGreater(p3_idx, 0)
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+            with tempfile.TemporaryDirectory() as tmp:
+                for idx, js_src in enumerate(scripts):
+                    js_file = Path(tmp) / f"p23_check_{idx}.js"
+                    js_file.write_text(js_src, encoding="utf-8")
+                    chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(chk.returncode, 0, f"JS syntax error:\n{chk.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

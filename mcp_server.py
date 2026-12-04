@@ -37,7 +37,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -547,6 +547,91 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "zh_path": {"type": "string"},
             },
             "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_comments",
+        "title": "Manage Threaded Review Comments (App)",
+        "description": "List, create, reply, resolve/reopen, delete, or export Markdown for paragraph/line review comments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "create_thread", "reply", "resolve", "reopen", "delete_thread", "export_markdown"]},
+                "thread_id": {"type": "string"},
+                "item_id": {"type": "string"},
+                "tex_rel": {"type": "string"},
+                "line_start": {"type": ["integer", "null"]},
+                "line_end": {"type": ["integer", "null"]},
+                "quote": {"type": "string"},
+                "author": {"type": "string"},
+                "text": {"type": "string"},
+                "include_resolved": {"type": "boolean"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_git_history",
+        "title": "Git Version History & Safe Rollback (App)",
+        "description": "Read commit timeline, inspect commit diffs, compare two revisions, view a file at a revision, or safely restore an unlocked file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["timeline", "show_commit", "file_at_rev", "compare_revs", "restore_file"]},
+                "rev": {"type": "string"},
+                "rev_a": {"type": "string"},
+                "rev_b": {"type": "string"},
+                "rel_path": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 80},
+                "force": {"type": "boolean"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_build_diff_pdf",
+        "title": "Build Visual Track-Changes Diff PDF (App)",
+        "description": "Compare two Git revisions (or a revision vs WORKTREE) and compile a Track-Changes Diff PDF into .paper_viewer/<stem>_diff.pdf.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rev_a": {"type": "string"},
+                "rev_b": {"type": "string"},
+                "engine": {"type": "string"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_get_diff_page_svg",
+        "title": "Render Track-Changes Diff PDF Page SVG (App)",
+        "description": "Render a 0-based page of the built Track-Changes Diff PDF as lossless vector SVG (with gzip/chunked fallback).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_idx": {"type": "integer", "minimum": 0},
+                "chunk_idx": {"type": "integer", "minimum": 0},
+                "chunk_id": {"type": "string"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+            },
+            "required": ["page_idx"],
             "additionalProperties": False,
         },
         "_meta": _APP_ONLY_META,
@@ -1203,6 +1288,121 @@ class ChengmenMcpServer:
         msg = f"Git {action}: {'OK' if out.get('ok') else out.get('error', 'failed')}"
         return self._tool_ok(msg, out)
 
+    def _tool_app_comments(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        action = str(args.get("action") or "list").strip().lower()
+        out = paper_viewer.manage_comments_for(
+            pdf_path,
+            action=action,
+            thread_id=args.get("thread_id"),
+            item_id=args.get("item_id"),
+            tex_rel=args.get("tex_rel"),
+            line_start=args.get("line_start"),
+            line_end=args.get("line_end"),
+            quote=args.get("quote"),
+            author=args.get("author"),
+            text=args.get("text"),
+            include_resolved=bool(args.get("include_resolved")),
+        )
+        return self._tool_ok(
+            f"Comments ({action}) for {pdf_path.name}: {out.get('open_count', 0)} open / {out.get('total_count', 0)} total",
+            out,
+        )
+
+    def _tool_app_git_history(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        action = str(args.get("action") or "timeline").strip().lower()
+        out = paper_viewer.git_history_for(
+            pdf_path,
+            action=action,
+            rev=args.get("rev"),
+            rev_a=args.get("rev_a"),
+            rev_b=args.get("rev_b"),
+            rel_path=args.get("rel_path"),
+            limit=int(args.get("limit") or 25),
+            force=bool(args.get("force")),
+            explicit_zh=explicit_zh,
+            default_file=zh_default,
+        )
+        return self._tool_ok(f"Git history ({action}) for {pdf_path.name}", out)
+
+    def _tool_app_build_diff_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, explicit_zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        zh_default = pdf_path.name if explicit_zh is not None else None
+        out = paper_viewer.build_diff_pdf_for(
+            pdf_path,
+            rev_a=str(args.get("rev_a") or "HEAD~1"),
+            rev_b=str(args.get("rev_b") or "WORKTREE"),
+            engine=str(args.get("engine") or "auto"),
+            explicit_zh=explicit_zh,
+            default_file=zh_default,
+        )
+        status = f"OK ({out.get('page_count', 0)} pages)" if out.get("ok") else f"FAILED ({out.get('error', '')})"
+        return self._tool_ok(f"Build Diff PDF {pdf_path.name}: {status}", out)
+
+    def _tool_app_get_diff_page_svg(self, args: dict[str, Any]) -> dict[str, Any]:
+        page_idx = args.get("page_idx")
+        if isinstance(page_idx, bool) or not isinstance(page_idx, int) or page_idx < 0:
+            raise ValueError("'page_idx' must be a non-negative integer.")
+        chunk_idx_raw = args.get("chunk_idx", 0)
+        if isinstance(chunk_idx_raw, bool) or not isinstance(chunk_idx_raw, int) or chunk_idx_raw < 0:
+            raise ValueError("'chunk_idx' must be a non-negative integer.")
+        chunk_idx = int(chunk_idx_raw)
+        req_chunk_id = str(args.get("chunk_id") or "").strip()
+        if chunk_idx > 0 and req_chunk_id:
+            cached = self._get_svg_chunk_payload(req_chunk_id)
+            if cached is not None:
+                gz_b64, cached_name, cached_mtime = cached
+                return self._build_chunked_svg_response(
+                    page_idx=page_idx,
+                    chunk_idx=chunk_idx,
+                    chunk_id=req_chunk_id,
+                    gz_b64=gz_b64,
+                    filename=cached_name,
+                    mtime=cached_mtime,
+                )
+        pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        dp = paper_viewer._require_collab().diff_pdf_path_for(pdf_path)
+        if not dp.is_file():
+            raise FileNotFoundError("Diff PDF has not been built yet.")
+        svg = paper_viewer.render_page_svg_for(dp, page_idx)
+        svg_bytes = svg.encode("utf-8")
+        mtime = dp.stat().st_mtime
+        if chunk_idx == 0 and len(svg_bytes) <= MAX_PAGE_RESULT_BYTES:
+            return self._tool_ok(
+                f"Rendered Diff SVG page {page_idx + 1}",
+                {"page_idx": page_idx, "svg": svg, "encoding": "svg", "file": dp.name, "mtime": mtime},
+            )
+        gz_b64 = base64.b64encode(gzip.compress(svg_bytes, compresslevel=6)).decode("ascii")
+        if chunk_idx == 0 and len(gz_b64) <= MAX_PAGE_RESULT_BYTES:
+            return self._tool_ok(
+                f"Rendered gzipped Diff SVG page {page_idx + 1}",
+                {"page_idx": page_idx, "svg_gz_b64": gz_b64, "encoding": "svg+gzip", "file": dp.name, "mtime": mtime},
+            )
+        chunk_size = max(1024, int(SVG_CHUNK_B64_CHARS))
+        total_chunks = max(1, math.ceil(len(gz_b64) / chunk_size))
+        if total_chunks <= MAX_SVG_GZ_CHUNKS:
+            chunk_id = hashlib.blake2b(svg_bytes, digest_size=12).hexdigest()
+            self._store_svg_chunk_payload(chunk_id, gz_b64, dp.name, mtime)
+            return self._build_chunked_svg_response(
+                page_idx=page_idx,
+                chunk_idx=chunk_idx,
+                chunk_id=chunk_id,
+                gz_b64=gz_b64,
+                filename=dp.name,
+                mtime=mtime,
+            )
+        png_b64, used_zoom = self._render_capped_png_payload(dp, page_idx, zoom=2.0)
+        return self._tool_ok(
+            f"Rendered Diff PNG fallback page {page_idx + 1}",
+            {"page_idx": page_idx, "png_b64": png_b64, "mime_type": "image/png", "encoding": "png_fallback", "zoom": used_zoom, "file": dp.name, "mtime": mtime},
+        )
+
     def _render_capped_png_payload(self, pdf_path: Path, page_idx: int, zoom: float = 2.0) -> tuple[str, float]:
         """Render PNG base64 staying strictly within MAX_PAGE_RESULT_BYTES."""
         start_z = max(0.5, min(6.0, float(zoom)))
@@ -1549,6 +1749,10 @@ class ChengmenMcpServer:
                     "app_manage_file": self._tool_app_manage_file,
                     "app_synctex": self._tool_app_synctex,
                     "app_git_sync": self._tool_app_git_sync,
+                    "app_comments": self._tool_app_comments,
+                    "app_git_history": self._tool_app_git_history,
+                    "app_build_diff_pdf": self._tool_app_build_diff_pdf,
+                    "app_get_diff_page_svg": self._tool_app_get_diff_page_svg,
                     "app_get_page_svg": self._tool_app_get_page_svg,
                     "app_get_page_png": self._tool_app_get_page_png,
                     "app_get_text_layer": self._tool_app_get_text_layer,

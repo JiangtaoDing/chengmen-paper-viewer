@@ -1,0 +1,934 @@
+#!/usr/bin/env node
+/**
+ * Chengmen Paper Viewer — Multi-User Real-Time & Async Collaboration Server (v0.6.0)
+ *
+ * Zero npm dependencies (pure Node.js 18+/20+ ESM + Python mcp_server.py worker).
+ * Features:
+ *   - Multi-project rooms with cryptographic role tokens (owner / editor / commenter / viewer)
+ *   - RFC 6455 WebSocket live OT co-editing + online collaborator presence & cursor tracking
+ *   - TeXPage-style Async Personal Drafts + Isolated Personal Preview PDF + 3-Way Merge Commit
+ *   - Live broadcasts for review comments, PDF recompilation, and Diff PDF generation
+ *   - Hardened `-no-shell-escape` + `openin_any=p` / `openout_any=p` local or Docker sandbox compilation
+ *
+ * Usage:
+ *   node collab_server/server.mjs --pdf /path/to/main.pdf --host 0.0.0.0 --port 8790
+ */
+
+import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+import { RoomCollabEngine } from './collab_engine.mjs';
+import { authorizeAndScopeToolCall, roleAtLeast, RoomRegistry, safeTokenEqual } from './rooms.mjs';
+import { compileDraftPreviewInSandbox, compileSharedInSandbox } from './sandbox_compiler.mjs';
+import { attachWebSocketServer } from './ws_lite.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = resolve(__dirname, '..');
+const MCP_SERVER_PY = join(PLUGIN_ROOT, 'mcp_server.py');
+const COLLAB_BRIDGE_JS = join(__dirname, 'collab_bridge.js');
+
+function resolvePythonExe() {
+  if (process.env.CHENGMEN_PYTHON && process.env.CHENGMEN_PYTHON.trim()) {
+    return process.env.CHENGMEN_PYTHON.trim();
+  }
+  const candidates = [];
+  if (process.env.CONDA_PREFIX) {
+    candidates.push(
+      join(process.env.CONDA_PREFIX, 'python.exe'),
+      join(process.env.CONDA_PREFIX, 'bin', 'python'),
+    );
+  }
+  candidates.push('python', 'python3');
+  for (const cand of candidates) {
+    try {
+      execFileSync(cand, ['-c', 'import pymupdf'], {
+        stdio: 'ignore',
+        timeout: 4000,
+        windowsHide: true,
+      });
+      return cand;
+    } catch {
+      // try next
+    }
+  }
+  return 'python';
+}
+
+function sendJson(res, status, obj) {
+  const buf = Buffer.from(JSON.stringify(obj), 'utf-8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(buf.length),
+  });
+  res.end(buf);
+}
+
+function readBody(req, limitBytes = 12 * 1024 * 1024) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > limitBytes) {
+        rejectBody(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolveBody(Buffer.concat(chunks)));
+    req.on('error', rejectBody);
+  });
+}
+
+function buildRequestOrigin(req, fallbackHost, fallbackPort) {
+  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `${fallbackHost}:${fallbackPort}`).split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function buildWsOrigin(httpOrigin) {
+  return httpOrigin.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+}
+
+function discoverPdfsInDir(dirPath) {
+  const out = [];
+  if (!dirPath || !existsSync(dirPath)) return out;
+  for (const ent of readdirSync(dirPath, { withFileTypes: true })) {
+    const full = join(dirPath, ent.name);
+    if (ent.isFile() && ent.name.toLowerCase().endsWith('.pdf') && !ent.name.endsWith('_diff.pdf')) {
+      out.push(full);
+    } else if (ent.isDirectory() && !ent.name.startsWith('.') && ent.name !== 'node_modules') {
+      for (const sub of readdirSync(full, { withFileTypes: true })) {
+        if (sub.isFile() && sub.name.toLowerCase().endsWith('.pdf') && !sub.name.endsWith('_diff.pdf')) {
+          out.push(join(full, sub.name));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+class PythonMcpWorker {
+  constructor({ pythonExe, dataDir }) {
+    this.pythonExe = pythonExe;
+    this.dataDir = dataDir;
+    this.proc = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.closed = false;
+  }
+
+  ensure() {
+    if (this.closed) throw new Error('Worker is shut down');
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) return this.proc;
+
+    mkdirSync(this.dataDir, { recursive: true });
+    const child = spawn(this.pythonExe, ['-B', MCP_SERVER_PY, '--data-dir', this.dataDir], {
+      cwd: PLUGIN_ROOT,
+      env: {
+        ...process.env,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUTF8: '1',
+        CHENGMEN_BRIDGE_JS_PATH: COLLAB_BRIDGE_JS,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const msg = JSON.parse(trimmed);
+        if (msg && msg.id !== undefined && this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+      } catch (err) {
+        console.error('[chengmen-collab] invalid JSON from mcp_server.py:', err);
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      const s = chunk.toString('utf-8').trim();
+      if (s) console.error('[chengmen-collab][py]', s);
+    });
+
+    child.on('exit', (code, sig) => {
+      if (this.proc === child) this.proc = null;
+      for (const [id, entry] of this.pending.entries()) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`mcp_server.py exited (code=${code}, sig=${sig})`));
+      }
+    });
+
+    this.proc = child;
+    return child;
+  }
+
+  call(method, params = {}, timeoutMs = 65000) {
+    return new Promise((resolveRpc, rejectRpc) => {
+      let child;
+      try {
+        child = this.ensure();
+      } catch (err) {
+        rejectRpc(err);
+        return;
+      }
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectRpc(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve: resolveRpc, reject: rejectRpc, timer });
+      const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+      child.stdin.write(payload, 'utf-8', (err) => {
+        if (err) {
+          this.pending.delete(id);
+          clearTimeout(timer);
+          rejectRpc(err);
+        }
+      });
+    });
+  }
+
+  close() {
+    this.closed = true;
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error('Collab server shutting down'));
+    }
+    if (this.proc && !this.proc.killed) {
+      try { this.proc.kill(); } catch {}
+    }
+    this.proc = null;
+  }
+}
+
+export async function startCollabServer({
+  host = process.env.CHENGMEN_COLLAB_HOST || '127.0.0.1',
+  port = parseInt(process.env.CHENGMEN_COLLAB_PORT || '8790', 10),
+  pdfPath = '',
+  paperDir = '',
+  roomId = '',
+  dataDir = process.env.CHENGMEN_COLLAB_DATA_DIR || join(homedir(), '.chengmen_collab_server'),
+  sandboxMode = (process.env.CHENGMEN_COMPILE_SANDBOX || 'local').toLowerCase(),
+  dockerImage = process.env.CHENGMEN_TEX_DOCKER_IMAGE || 'chengmen-texlive:latest',
+  adminToken = process.env.CHENGMEN_ADMIN_TOKEN || randomBytes(20).toString('hex'),
+  pythonExe = resolvePythonExe(),
+  heartbeatMs = 25000,
+  quiet = false,
+} = {}) {
+  const absDataDir = resolve(dataDir);
+  mkdirSync(absDataDir, { recursive: true });
+
+  const registry = new RoomRegistry(absDataDir);
+  const engines = new Map(); // roomId -> RoomCollabEngine
+  const worker = new PythonMcpWorker({ pythonExe, dataDir: join(absDataDir, 'worker_data') });
+
+  const getOrCreateEngine = (room) => {
+    let eng = engines.get(room.roomId);
+    if (!eng) {
+      eng = new RoomCollabEngine({
+        roomId: room.roomId,
+        paperDir: room.paperDir,
+        pdfPath: room.pdfPath,
+      });
+      engines.set(room.roomId, eng);
+    }
+    return eng;
+  };
+
+  // Bootstrap initial room(s)
+  const initialRooms = [];
+  if (pdfPath) {
+    const absPdf = resolve(pdfPath);
+    if (!existsSync(absPdf)) {
+      throw new Error(`Initial PDF not found: ${absPdf}`);
+    }
+    initialRooms.push(registry.createOrGetRoom({ pdfPath: absPdf, roomId }));
+  } else if (paperDir) {
+    for (const p of discoverPdfsInDir(resolve(paperDir))) {
+      initialRooms.push(registry.createOrGetRoom({ pdfPath: p }));
+    }
+  }
+
+  let cachedViewerHtml = null;
+  let cachedViewerMtime = 0;
+
+  async function getBaseViewerHtml() {
+    let curMtime = 0;
+    try {
+      curMtime = Math.max(
+        statSync(MCP_SERVER_PY).mtimeMs,
+        statSync(join(PLUGIN_ROOT, 'paper_viewer.py')).mtimeMs,
+        statSync(COLLAB_BRIDGE_JS).mtimeMs,
+      );
+    } catch {
+      curMtime = Date.now();
+    }
+    if (cachedViewerHtml && curMtime <= cachedViewerMtime) {
+      return cachedViewerHtml;
+    }
+    const resp = await worker.call('resources/read', { uri: 'ui://chengmen/viewer.html' }, 20000);
+    const html = resp?.result?.contents?.[0]?.text || '';
+    if (!html) throw new Error('Empty viewer HTML returned by mcp_server.py');
+    cachedViewerHtml = html;
+    cachedViewerMtime = curMtime;
+    return html;
+  }
+
+  function extractRoomToken(req, url) {
+    const hdr = req.headers['x-collab-token'];
+    if (typeof hdr === 'string' && hdr.trim()) return hdr.trim();
+    const auth = req.headers.authorization;
+    if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+      return auth.slice(7).trim();
+    }
+    return (url.searchParams.get('token') || '').trim();
+  }
+
+  function authenticateRoomRequest(roomIdParam, req, url) {
+    const room = registry.getRoom(roomIdParam);
+    if (!room) return { ok: false, status: 404, error: `Room '${roomIdParam}' not found` };
+    const token = extractRoomToken(req, url);
+    const role = registry.authenticate(room, token);
+    if (!role) return { ok: false, status: 403, error: 'Forbidden: invalid or missing room token' };
+    return { ok: true, room, role, token };
+  }
+
+  const httpServer = createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
+    const pathname = reqUrl.pathname;
+
+    // ---- Health check ----
+    if (req.method === 'GET' && pathname === '/healthz') {
+      sendJson(res, 200, {
+        ok: true,
+        service: 'chengmen-collab-server',
+        version: '0.6.0',
+        sandboxMode,
+        roomCount: registry.rooms.size,
+      });
+      return;
+    }
+
+    // ---- Landing page (does not expose tokens) ----
+    if (req.method === 'GET' && pathname === '/') {
+      const roomsSummary = registry.listRooms();
+      const body = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>Chengmen Collab Server</title>` +
+        `<style>body{font-family:system-ui,sans-serif;background:#181a20;color:#eaecef;max-width:720px;margin:48px auto;padding:0 20px;line-height:1.6}` +
+        `code{background:#262a34;padding:2px 6px;border-radius:4px;color:#7cb7ff}.card{background:#22252d;border:1px solid #363b47;border-radius:10px;padding:18px;margin-top:16px}</style></head>` +
+        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v0.6.0)</h1>` +
+        `<div class="card"><div>当前在线论文房间数：<strong>${roomsSummary.length}</strong> · 编译沙箱模式：<code>${sandboxMode}</code></div>` +
+        `<p style="color:#98a0ad;margin-bottom:0">请使用房主分享的带权限邀请链接 <code>/r/&lt;roomId&gt;?token=&lt;role_token&gt;</code> 访问对应论文协同空间。</p></div></body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(body);
+      return;
+    }
+
+    // ---- Admin Room Management API (/api/rooms) ----
+    if (pathname === '/api/rooms') {
+      const admHdr = String(req.headers['x-admin-token'] || reqUrl.searchParams.get('admin_token') || '').trim();
+      if (!safeTokenEqual(admHdr, adminToken)) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: invalid X-Admin-Token' });
+        return;
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, { ok: true, rooms: registry.listRooms() });
+        return;
+      }
+      if (req.method === 'POST') {
+        try {
+          const raw = await readBody(req, 1024 * 1024);
+          const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+          if (!data.pdfPath || !existsSync(resolve(String(data.pdfPath)))) {
+            sendJson(res, 400, { ok: false, error: 'pdfPath is required and must exist on server' });
+            return;
+          }
+          const room = registry.createOrGetRoom({
+            pdfPath: String(data.pdfPath),
+            roomId: String(data.roomId || ''),
+            title: String(data.title || ''),
+          });
+          const origin = buildRequestOrigin(req, host, httpServer.address()?.port || port);
+          sendJson(res, 200, {
+            ok: true,
+            room: { roomId: room.roomId, title: room.title, pdfPath: room.pdfPath },
+            inviteLinks: registry.buildInviteLinks(room, origin, 'owner'),
+          });
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+    }
+
+    // ---- Room Routes: /r/<roomId>/* ----
+    const roomMatch = pathname.match(/^\/r\/([^/]+)(\/.*)?$/);
+    if (roomMatch) {
+      const targetRoomId = decodeURIComponent(roomMatch[1]);
+      const subPath = roomMatch[2] || '/';
+      const auth = authenticateRoomRequest(targetRoomId, req, reqUrl);
+      if (!auth.ok) {
+        if (req.method === 'GET' && (subPath === '/' || subPath === '')) {
+          res.writeHead(auth.status, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>访问受限</title></head><body style="font-family:system-ui;background:#181a20;color:#eaecef;padding:40px"><h2>无法进入协同房间</h2><p>${auth.error}</p></body></html>`);
+        } else {
+          sendJson(res, auth.status, { ok: false, error: { code: auth.status, message: auth.error } });
+        }
+        return;
+      }
+
+      const { room, role, token } = auth;
+      const engine = getOrCreateEngine(room);
+      const origin = buildRequestOrigin(req, host, httpServer.address()?.port || port);
+      const wsOrigin = buildWsOrigin(origin);
+
+      // 1. Room HTML page
+      if (req.method === 'GET' && (subPath === '/' || subPath === '')) {
+        try {
+          const rawHtml = await getBaseViewerHtml();
+          const collabConfig = {
+            roomId: room.roomId,
+            roomTitle: room.title,
+            role,
+            token,
+            rpcUrl: `/r/${encodeURIComponent(room.roomId)}/rpc`,
+            wsUrl: `${wsOrigin}/r/${encodeURIComponent(room.roomId)}/ws`,
+            apiBase: `/r/${encodeURIComponent(room.roomId)}/api`,
+            sandboxMode,
+            inviteLinks: registry.buildInviteLinks(room, origin, role),
+          };
+          const injectScript = `<script>window.__CHENGMEN_COLLAB__ = ${JSON.stringify(collabConfig).replace(/</g, '\\u003c')};</script>`;
+          const html = rawHtml.replace('<meta charset="UTF-8" />', `<meta charset="UTF-8" />\n  ${injectScript}`);
+          const buf = Buffer.from(html, 'utf-8');
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            'Content-Length': String(buf.length),
+          });
+          res.end(buf);
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Failed to render collaborative viewer: ' + String(err?.message || err));
+        }
+        return;
+      }
+
+      // 2. Room metadata & online presence
+      if (req.method === 'GET' && subPath === '/api/room') {
+        const userKey = String(reqUrl.searchParams.get('user') || '').trim();
+        sendJson(res, 200, {
+          ok: true,
+          roomId: room.roomId,
+          title: room.title,
+          role,
+          sandboxMode,
+          members: engine.listPresence(),
+          inviteLinks: registry.buildInviteLinks(room, origin, role),
+          drafts: userKey ? engine.listDrafts(userKey) : [],
+        });
+        return;
+      }
+
+      // 3. TeXPage-style Async Personal Draft API
+      if (req.method === 'POST' && subPath === '/api/draft') {
+        if (!roleAtLeast(role, 'editor')) {
+          sendJson(res, 403, { ok: false, error: `权限不足：当前角色 '${role}' 不能编辑个人草稿（需要 editor）` });
+          return;
+        }
+        try {
+          const raw = await readBody(req, 12 * 1024 * 1024);
+          const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+          const action = String(data.action || 'get').trim();
+          const user = String(data.user || 'Collaborator').trim();
+          const relPath = String(data.rel_path || '').trim();
+
+          if (action === 'list') {
+            sendJson(res, 200, { ok: true, drafts: engine.listDrafts(user) });
+            return;
+          }
+          if (action === 'get') {
+            sendJson(res, 200, engine.getDraft(user, relPath));
+            return;
+          }
+          if (action === 'save') {
+            const resObj = engine.saveDraft(user, relPath, String(data.content ?? ''), { user });
+            sendJson(res, 200, resObj);
+            return;
+          }
+          if (action === 'preview_merge') {
+            sendJson(res, 200, engine.previewMergeDraft(user, relPath));
+            return;
+          }
+          if (action === 'discard') {
+            sendJson(res, 200, engine.discardDraft(user, relPath));
+            return;
+          }
+          if (action === 'commit') {
+            const commitRes = engine.commitDraft(user, relPath, {
+              mergedContent: typeof data.merged_content === 'string' ? data.merged_content : null,
+              clientId: String(data.client_id || 'draft-merge'),
+              user,
+            });
+            if (commitRes.ok && commitRes.changed) {
+              engine.broadcast({
+                type: 'doc_sync',
+                file: commitRes.relPath,
+                rev: commitRes.rev,
+                content: commitRes.content,
+                reason: `${user} 合并提交了个人草稿`,
+              });
+            }
+            sendJson(res, commitRes.ok ? 200 : 409, commitRes);
+            return;
+          }
+          if (action === 'compile_preview') {
+            // Ensure latest saved draft is on disk if content was sent inline
+            if (relPath && typeof data.content === 'string') {
+              engine.saveDraft(user, relPath, data.content, { user });
+            }
+            engine.flushAll();
+            const overlay = engine.collectDraftOverlay(user);
+            const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
+            const buildRes = await compileDraftPreviewInSandbox({
+              paperDir: room.paperDir,
+              rootTexName,
+              userKey: user,
+              overlayMap: overlay,
+              engine: String(data.engine || 'pdflatex'),
+              runBibtex: data.run_bibtex === true || data.run_bibtex === 'true',
+              sandboxMode,
+              dockerImage,
+            });
+            if (buildRes.ok && buildRes.previewPdfPath) {
+              // Fetch page geometry via Python worker so frontend can render preview pages cleanly
+              try {
+                const metaResp = await worker.call('tools/call', {
+                  name: 'app_get_meta',
+                  arguments: { pdf_path: buildRes.previewPdfPath },
+                }, 20000);
+                const metaSc = metaResp?.result?.structuredContent;
+                if (metaSc && Array.isArray(metaSc.pages)) {
+                  buildRes.pages = metaSc.pages;
+                  buildRes.page_count = metaSc.pages.length;
+                }
+              } catch {
+                // non-fatal
+              }
+            }
+            sendJson(res, 200, buildRes);
+            return;
+          }
+          sendJson(res, 400, { ok: false, error: `Unknown draft action: ${action}` });
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+
+      // 4. Personal Draft Preview PDF SVG Page Endpoint
+      const draftSvgMatch = subPath.match(/^\/api\/draft_preview\/page\/(\d+)\.svg$/);
+      if (req.method === 'GET' && draftSvgMatch) {
+        if (!roleAtLeast(role, 'editor')) {
+          sendJson(res, 403, { ok: false, error: 'Forbidden' });
+          return;
+        }
+        const pageIdx = parseInt(draftSvgMatch[1], 10);
+        const user = String(reqUrl.searchParams.get('user') || 'Collaborator').trim();
+        const safeSlug = user.toLowerCase().replace(/[^a-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'anon';
+        const previewPdf = join(room.paperDir, '.paper_viewer', 'collab_drafts', safeSlug, 'preview.pdf');
+        if (!existsSync(previewPdf)) {
+          sendJson(res, 404, { ok: false, error: 'Personal draft preview PDF not built yet' });
+          return;
+        }
+        try {
+          const svgResp = await worker.call('tools/call', {
+            name: 'app_get_page_svg',
+            arguments: { pdf_path: previewPdf, page_idx: pageIdx },
+          }, 30000);
+          sendJson(res, 200, svgResp?.result?.structuredContent || {});
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+
+      // 5. Room-Authenticated & RBAC-Protected MCP RPC (/r/<roomId>/rpc)
+      if (req.method === 'POST' && subPath === '/rpc') {
+        try {
+          const raw = await readBody(req);
+          const body = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+          const toolName = String(body?.name || '').trim();
+          if (!toolName) {
+            sendJson(res, 400, { error: { code: 400, message: 'Missing tool name' } });
+            return;
+          }
+
+          const check = authorizeAndScopeToolCall(room, role, toolName, body.arguments || {});
+          if (!check.ok) {
+            sendJson(res, check.status, { error: { code: check.status, message: check.error } });
+            return;
+          }
+
+          // Local-only state isolation in multi-user mode
+          if (toolName === 'app_save_state') {
+            sendJson(res, 200, { jsonrpc: '2.0', result: { structuredContent: { ok: true, local_only: true } } });
+            return;
+          }
+          if (toolName === 'app_get_state') {
+            sendJson(res, 200, {
+              jsonrpc: '2.0',
+              result: {
+                structuredContent: {
+                  ok: true,
+                  last_pdf: room.pdfPath,
+                  recent_papers: [{ pdf_path: room.pdfPath, name: basename(room.pdfPath) }],
+                  ui_state: {},
+                },
+              },
+            });
+            return;
+          }
+
+          // Flush OT edits before reading/compiling/diffing/git-syncing
+          if (['app_compile_tex', 'app_git_sync', 'app_git_history', 'app_build_diff_pdf', 'app_get_tex'].includes(toolName)) {
+            engine.flushAll();
+          }
+
+          // Hardened Docker sandbox compile when sandboxMode === 'docker'
+          if (toolName === 'app_compile_tex' && sandboxMode === 'docker') {
+            if (typeof check.scopedArgs.content === 'string') {
+              await worker.call('tools/call', {
+                name: 'app_save_tex',
+                arguments: {
+                  pdf_path: room.pdfPath,
+                  tex_rel: check.scopedArgs.tex_rel,
+                  content: check.scopedArgs.content,
+                  expected_mtime: check.scopedArgs.expected_mtime,
+                  force: Boolean(check.scopedArgs.force),
+                },
+              }, 20000);
+            }
+            const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
+            const compiled = await compileSharedInSandbox({
+              paperDir: room.paperDir,
+              rootTexName,
+              engine: String(check.scopedArgs.engine || 'pdflatex'),
+              runBibtex: check.scopedArgs.run_bibtex === true || check.scopedArgs.run_bibtex === 'true',
+              sandboxMode: 'docker',
+              dockerImage,
+            });
+            if (compiled.ok) {
+              engine.broadcast({ type: 'pdf_updated', by: role, ts: Date.now() });
+            }
+            sendJson(res, 200, { jsonrpc: '2.0', result: { structuredContent: compiled } });
+            return;
+          }
+
+          const rpcTimeout = ['app_compile_tex', 'app_git_sync', 'app_build_diff_pdf'].includes(toolName) ? 130000 : 65000;
+          const rpcResp = await worker.call('tools/call', {
+            name: toolName,
+            arguments: check.scopedArgs,
+          }, rpcTimeout);
+
+          // Broadcast real-time side effects to all room collaborators
+          const sc = rpcResp?.result?.structuredContent;
+          if (toolName === 'app_save_tex' && sc && sc.ok) {
+            const rel = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
+            try {
+              const synced = engine.syncDocFromDisk(rel);
+              if (synced) {
+                engine.broadcast({
+                  type: 'doc_sync',
+                  file: rel,
+                  rev: synced.rev,
+                  content: synced.content,
+                  reason: '远端保存了源文件',
+                });
+              }
+            } catch {
+              // ignore if file wasn't open in OT map yet
+            }
+          } else if (toolName === 'app_compile_tex' && sc && sc.ok) {
+            engine.broadcast({ type: 'pdf_updated', by: role, ts: Date.now() });
+          } else if (toolName === 'app_comments' && sc && sc.ok) {
+            const act = String(check.scopedArgs.action || '');
+            if (['create_thread', 'reply', 'resolve', 'reopen', 'delete_thread'].includes(act)) {
+              engine.broadcast({ type: 'comments_updated', action: act, by: role, ts: Date.now() });
+            }
+          } else if (toolName === 'app_git_history' && check.scopedArgs.action === 'restore_file' && sc && sc.ok) {
+            const rel = String(check.scopedArgs.rel_path || '');
+            try {
+              const synced = engine.syncDocFromDisk(rel);
+              if (synced) {
+                engine.broadcast({
+                  type: 'doc_sync',
+                  file: rel,
+                  rev: synced.rev,
+                  content: synced.content,
+                  reason: '历史版本回滚',
+                });
+              }
+            } catch {}
+          }
+
+          sendJson(res, 200, rpcResp);
+        } catch (err) {
+          sendJson(res, 500, { error: { code: 500, message: String(err?.message || err) } });
+        }
+        return;
+      }
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  });
+
+  // ---- WebSocket Live Collaboration Server (/r/<roomId>/ws) ----
+  const wss = attachWebSocketServer(httpServer, {
+    heartbeatMs,
+    onUpgrade(req) {
+      const reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
+      const m = reqUrl.pathname.match(/^\/r\/([^/]+)\/ws$/);
+      if (!m) return { ok: false, status: 404, error: 'Unknown WebSocket endpoint' };
+      const targetRoomId = decodeURIComponent(m[1]);
+      const auth = authenticateRoomRequest(targetRoomId, req, reqUrl);
+      if (!auth.ok) return { ok: false, status: auth.status, error: auth.error };
+      const user = String(reqUrl.searchParams.get('user') || '').trim() || `User-${randomBytes(2).toString('hex')}`;
+      return {
+        ok: true,
+        context: {
+          room: auth.room,
+          role: auth.role,
+          user,
+          origin: buildRequestOrigin(req, host, httpServer.address()?.port || port),
+        },
+      };
+    },
+    onConnection(ws, _req, ctx) {
+      const { room, role, user, origin } = ctx;
+      const engine = getOrCreateEngine(room);
+      const clientId = `cli_${randomBytes(6).toString('hex')}`;
+      const client = engine.addClient({ clientId, user, role, ws });
+
+      ws.send({
+        type: 'welcome',
+        clientId,
+        roomId: room.roomId,
+        roomTitle: room.title,
+        role,
+        user: client.user,
+        color: client.color,
+        sandboxMode,
+        members: engine.listPresence(),
+        inviteLinks: registry.buildInviteLinks(room, origin, role),
+      });
+      engine.broadcast({ type: 'presence', members: engine.listPresence() }, clientId);
+
+      ws.on('message', (raw) => {
+        if (typeof raw !== 'string') return;
+        let msg;
+        try {
+          msg = JSON.parse(raw);
+        } catch {
+          ws.send({ type: 'error', message: 'Invalid JSON frame' });
+          return;
+        }
+        const type = String(msg?.type || '');
+
+        if (type === 'ping') {
+          ws.send({ type: 'pong', ts: Date.now() });
+          return;
+        }
+
+        if (type === 'join_file') {
+          const rel = String(msg.file || '').trim();
+          if (!rel) return;
+          try {
+            const doc = engine.openDoc(rel);
+            engine.updatePresence(clientId, { file: doc.relPath });
+            const draftInfo = roleAtLeast(role, 'editor') ? engine.getDraft(client.user, doc.relPath) : null;
+            ws.send({
+              type: 'doc_init',
+              file: doc.relPath,
+              rev: doc.rev,
+              content: doc.content,
+              draft: draftInfo && draftInfo.hasDraft ? draftInfo : null,
+            });
+            engine.broadcast({ type: 'presence', members: engine.listPresence() });
+          } catch (err) {
+            ws.send({ type: 'error', message: String(err?.message || err) });
+          }
+          return;
+        }
+
+        if (type === 'op') {
+          if (!roleAtLeast(role, 'editor')) {
+            ws.send({ type: 'error', code: 403, message: `权限不足：当前角色 '${role}' 为只读/批注权限，无法实时修改源码` });
+            return;
+          }
+          const rel = String(msg.file || client.file || '').trim();
+          if (!rel || !Array.isArray(msg.op)) {
+            ws.send({ type: 'error', message: 'Malformed op message' });
+            return;
+          }
+          try {
+            const resObj = engine.applyClientOp(rel, Number(msg.baseRev), msg.op, {
+              clientId,
+              user: client.user,
+            });
+            if (!resObj.ok) {
+              ws.send({
+                type: 'doc_sync',
+                file: rel,
+                rev: resObj.rev,
+                content: resObj.content,
+                reason: resObj.error || 'Revision sync required',
+              });
+              return;
+            }
+            ws.send({ type: 'ack', file: resObj.relPath, rev: resObj.rev, seq: msg.seq ?? null });
+            if (!resObj.noop) {
+              engine.broadcast(
+                {
+                  type: 'op',
+                  file: resObj.relPath,
+                  rev: resObj.rev,
+                  op: resObj.op,
+                  clientId,
+                  user: client.user,
+                },
+                clientId,
+              );
+            }
+          } catch (err) {
+            ws.send({ type: 'error', message: String(err?.message || err) });
+          }
+          return;
+        }
+
+        if (type === 'cursor') {
+          engine.updatePresence(clientId, {
+            user: msg.user,
+            file: msg.file,
+            line: msg.line,
+            col: msg.col,
+            selStart: msg.selStart,
+            selEnd: msg.selEnd,
+            mode: msg.mode,
+          });
+          engine.broadcast({ type: 'presence', members: engine.listPresence() });
+          return;
+        }
+
+        if (type === 'flush') {
+          if (roleAtLeast(role, 'editor')) {
+            if (msg.file) engine.flushDoc(String(msg.file));
+            else engine.flushAll();
+            ws.send({ type: 'flushed', file: msg.file || '*' });
+          }
+          return;
+        }
+      });
+
+      ws.on('close', () => {
+        engine.removeClient(clientId);
+        engine.broadcast({ type: 'presence', members: engine.listPresence() });
+      });
+    },
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    httpServer.once('error', rejectListen);
+    httpServer.listen(port, host, () => {
+      httpServer.removeListener('error', rejectListen);
+      resolveListen();
+    });
+  });
+
+  const addr = httpServer.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+  const baseUrl = `http://${displayHost}:${actualPort}`;
+
+  if (!quiet) {
+    console.log(`[chengmen-collab] Server running at http://${host}:${actualPort} (sandbox=${sandboxMode})`);
+    console.log(`[chengmen-collab] Admin Token: ${adminToken}`);
+    for (const room of initialRooms) {
+      const links = registry.buildInviteLinks(room, baseUrl, 'owner');
+      console.log(`[chengmen-collab] Room '${room.roomId}' (${basename(room.pdfPath)}):`);
+      console.log(`  Owner:     ${links.owner}`);
+      console.log(`  Editor:    ${links.editor}`);
+      console.log(`  Commenter: ${links.commenter}`);
+      console.log(`  Viewer:    ${links.viewer}`);
+    }
+  }
+
+  async function close() {
+    for (const eng of engines.values()) eng.flushAll();
+    wss.closeAll();
+    await new Promise((r) => httpServer.close(() => r()));
+    worker.close();
+  }
+
+  return {
+    httpServer,
+    port: actualPort,
+    baseUrl,
+    adminToken,
+    registry,
+    engines,
+    initialRooms,
+    close,
+  };
+}
+
+// ---- CLI entry point ----
+function parseCliArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--host' && argv[i + 1]) opts.host = argv[++i];
+    else if (a === '--port' && argv[i + 1]) opts.port = parseInt(argv[++i], 10);
+    else if (a === '--pdf' && argv[i + 1]) opts.pdfPath = argv[++i];
+    else if (a === '--paper-dir' && argv[i + 1]) opts.paperDir = argv[++i];
+    else if (a === '--room' && argv[i + 1]) opts.roomId = argv[++i];
+    else if (a === '--data-dir' && argv[i + 1]) opts.dataDir = argv[++i];
+    else if (a === '--sandbox' && argv[i + 1]) opts.sandboxMode = argv[++i].toLowerCase();
+    else if (a === '--docker-image' && argv[i + 1]) opts.dockerImage = argv[++i];
+    else if (a === '--admin-token' && argv[i + 1]) opts.adminToken = argv[++i];
+  }
+  return opts;
+}
+
+const isDirectRun = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+  const cliOpts = parseCliArgs(process.argv.slice(2));
+  startCollabServer(cliOpts)
+    .then((handle) => {
+      const onSig = () => {
+        handle.close().finally(() => process.exit(0));
+      };
+      process.on('SIGINT', onSig);
+      process.on('SIGTERM', onSig);
+    })
+    .catch((err) => {
+      console.error('[chengmen-collab] Startup failed:', err?.message || err);
+      process.exit(1);
+    });
+}

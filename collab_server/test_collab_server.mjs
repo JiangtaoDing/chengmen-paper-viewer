@@ -1,0 +1,559 @@
+/**
+ * Comprehensive Phase 3 Automated Test & Concurrent Co-Editing Stress Suite.
+ * Zero external dependencies — runs with built-in `node --test collab_server/test_collab_server.mjs`.
+ */
+
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import {
+  applyOp,
+  computeMinimalOp,
+  RoomCollabEngine,
+  threeWayMerge,
+  transformIndex,
+  transformOps,
+} from './collab_engine.mjs';
+import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
+import { buildSandboxCommand } from './sandbox_compiler.mjs';
+import { startCollabServer } from './server.mjs';
+import { attachWebSocketServer, connectWebSocket } from './ws_lite.mjs';
+
+function waitForWsMessage(ws, predicate, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.removeListener('message', onMsg);
+      reject(new Error(`Timed out waiting for WS message (${timeoutMs}ms)`));
+    }, timeoutMs);
+    const onMsg = (raw) => {
+      let parsed = raw;
+      if (typeof raw === 'string') {
+        try { parsed = JSON.parse(raw); } catch {}
+      }
+      if (predicate(parsed)) {
+        clearTimeout(timer);
+        ws.removeListener('message', onMsg);
+        resolve(parsed);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+}
+
+function makeMinimalTexAndPdf(dir) {
+  const texPath = join(dir, 'paper.tex');
+  const secPath = join(dir, 'intro.tex');
+  const tex = [
+    '\\documentclass{article}',
+    '\\begin{document}',
+    '\\title{Collab Test Paper}',
+    '\\maketitle',
+    '\\section{Introduction}',
+    'Hello collaborative world.',
+    '\\input{intro}',
+    '\\end{document}',
+    '',
+  ].join('\n');
+  const intro = [
+    'Line 1: Shared baseline paragraph.',
+    'Line 2: Second stable sentence.',
+    'Line 3: Third stable sentence.',
+    'Line 4: Fourth stable sentence.',
+    'Line 5: Ending sentence.',
+    '',
+  ].join('\n');
+  writeFileSync(texPath, tex, 'utf-8');
+  writeFileSync(secPath, intro, 'utf-8');
+
+  // Compile a real PDF via pdflatex if available, else generate a valid 1-page PDF via PyMuPDF
+  const pdfPath = join(dir, 'paper.pdf');
+  let hasPdflatex = false;
+  try {
+    execFileSync('pdflatex', ['-no-shell-escape', '-interaction=nonstopmode', 'paper.tex'], {
+      cwd: dir,
+      timeout: 30000,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    hasPdflatex = existsSync(pdfPath);
+  } catch {
+    hasPdflatex = false;
+  }
+  if (!hasPdflatex) {
+    execFileSync('python', [
+      '-c',
+      'import fitz, sys; d=fitz.open(); p=d.new_page(); p.insert_text((72,72),"Collab Test Paper"); d.save(sys.argv[1]); d.close()',
+      pdfPath,
+    ], { stdio: 'ignore', windowsHide: true });
+  }
+  return { texPath, secPath, pdfPath, hasPdflatex };
+}
+
+// ============================================================================
+// 1. RFC 6455 ws_lite.mjs unit tests
+// ============================================================================
+
+test('ws_lite: handshake, masked echo, >64KB large payload, and ping/pong', async () => {
+  const httpServer = createServer();
+  const wss = attachWebSocketServer(httpServer, {
+    heartbeatMs: 0,
+    onUpgrade: (req) => {
+      if (req.url === '/reject') return { ok: false, status: 403, error: 'nope' };
+      return { ok: true, context: { tag: 'ok' } };
+    },
+    onConnection: (ws) => {
+      ws.on('message', (msg) => {
+        ws.send(`echo:${msg}`);
+      });
+    },
+  });
+
+  await new Promise((r) => httpServer.listen(0, '127.0.0.1', r));
+  const { port } = httpServer.address();
+
+  try {
+    // Rejected upgrade returns HTTP 403
+    await assert.rejects(
+      () => connectWebSocket(`ws://127.0.0.1:${port}/reject`),
+      /HTTP 403/,
+    );
+
+    const client = await connectWebSocket(`ws://127.0.0.1:${port}/ws`);
+    const p1 = waitForWsMessage(client, (m) => m === 'echo:hello-utf8-你好');
+    client.send('hello-utf8-你好');
+    assert.equal(await p1, 'echo:hello-utf8-你好');
+
+    // >64KB frame (exercises 127 / 64-bit length framing)
+    const big = 'X'.repeat(80_000);
+    const p2 = waitForWsMessage(client, (m) => typeof m === 'string' && m.length === big.length + 5);
+    client.send(big);
+    assert.equal(await p2, `echo:${big}`);
+
+    // Ping / pong control frames
+    const pongP = new Promise((r) => client.once('pong', r));
+    client.ping('check');
+    const pongBuf = await pongP;
+    assert.equal(pongBuf.toString('utf-8'), 'check');
+
+    client.close(1000, 'done');
+  } finally {
+    wss.closeAll();
+    await new Promise((r) => httpServer.close(r));
+  }
+});
+
+// ============================================================================
+// 2. OT TP1 Convergence Stress Test (200 randomized concurrent pairs)
+// ============================================================================
+
+test('collab_engine: OT TP1 convergence holds across 200 randomized concurrent edit pairs', () => {
+  let seed = 421337;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const randInt = (n) => Math.floor(rand() * n);
+  const alphabet = ['a', 'b', 'c', '\\alpha', ' ', '\n', 'X', '中文'];
+
+  for (let trial = 0; trial < 200; trial++) {
+    const baseLen = 5 + randInt(40);
+    let doc = '';
+    for (let i = 0; i < baseLen; i++) doc += alphabet[randInt(alphabet.length)];
+
+    const makeRandomEdit = (s) => {
+      const start = randInt(s.length + 1);
+      const del = randInt(Math.min(12, s.length - start + 1));
+      const insCount = randInt(5);
+      let ins = '';
+      for (let k = 0; k < insCount; k++) ins += alphabet[randInt(alphabet.length)];
+      const next = s.slice(0, start) + ins + s.slice(start + del);
+      return { op: computeMinimalOp(s, next), next };
+    };
+
+    const eA = makeRandomEdit(doc);
+    const eB = makeRandomEdit(doc);
+    assert.equal(applyOp(doc, eA.op), eA.next);
+    assert.equal(applyOp(doc, eB.op), eB.next);
+
+    const [aPrime, bPrime] = transformOps(eA.op, eB.op);
+    const path1 = applyOp(eA.next, bPrime);
+    const path2 = applyOp(eB.next, aPrime);
+    assert.equal(path1, path2, `TP1 divergence on trial ${trial}`);
+
+    // Cursor transformation stays strictly within bounds [0, targetLen]
+    for (const pos of [0, Math.floor(doc.length / 2), doc.length]) {
+      const mapped = transformIndex(pos, eA.op);
+      assert.ok(mapped >= 0 && mapped <= eA.next.length);
+    }
+  }
+});
+
+// ============================================================================
+// 3. Pure-JS 3-Way Merge (Clean Merge & Conflict Markers)
+// ============================================================================
+
+test('collab_engine: threeWayMerge merges non-overlapping edits cleanly and marks overlapping conflicts', () => {
+  const base = ['L1: title', 'L2: intro', 'L3: method', 'L4: exp', 'L5: conclusion'].join('\n');
+  const ours = ['L1: title', 'L2: intro (Alice polish)', 'L3: method', 'L4: exp', 'L5: conclusion'].join('\n');
+  const theirs = ['L1: title', 'L2: intro', 'L3: method', 'L4: exp (Bob table)', 'L5: conclusion'].join('\n');
+
+  const clean = threeWayMerge(base, ours, theirs);
+  assert.equal(clean.hasConflicts, false);
+  assert.equal(clean.conflictCount, 0);
+  assert.equal(
+    clean.merged,
+    ['L1: title', 'L2: intro (Alice polish)', 'L3: method', 'L4: exp (Bob table)', 'L5: conclusion'].join('\n'),
+  );
+
+  // Overlapping divergent edits on L3
+  const oursConflict = ['L1: title', 'L2: intro', 'L3: method Alice v2', 'L4: exp', 'L5: conclusion'].join('\n');
+  const theirsConflict = ['L1: title', 'L2: intro', 'L3: method Bob v2', 'L4: exp', 'L5: conclusion'].join('\n');
+  const conflicted = threeWayMerge(base, oursConflict, theirsConflict);
+  assert.equal(conflicted.hasConflicts, true);
+  assert.equal(conflicted.conflictCount, 1);
+  assert.match(conflicted.merged, /<<<<<<< /);
+  assert.match(conflicted.merged, /=======/);
+  assert.match(conflicted.merged, />>>>>>> /);
+});
+
+// ============================================================================
+// 4. RBAC & Path Confinement + Hardened Sandbox Commands
+// ============================================================================
+
+test('rooms & sandbox_compiler: enforces strict RBAC, path confinement, and sandbox flags', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-rbac-'));
+  try {
+    const paperDir = join(tmp, 'paper');
+    mkdirSync(paperDir, { recursive: true });
+    const pdfPath = join(paperDir, 'main.pdf');
+    writeFileSync(pdfPath, '%PDF-1.4\n', 'utf-8');
+
+    const reg = new RoomRegistry(join(tmp, 'data'));
+    const room = reg.createOrGetRoom({ pdfPath, roomId: 'icml2027' });
+
+    assert.equal(reg.authenticate(room, room.tokens.owner), 'owner');
+    assert.equal(reg.authenticate(room, room.tokens.editor), 'editor');
+    assert.equal(reg.authenticate(room, room.tokens.commenter), 'commenter');
+    assert.equal(reg.authenticate(room, room.tokens.viewer), 'viewer');
+    assert.equal(reg.authenticate(room, 'wrong_token'), null);
+
+    // Viewer blocked from writing or commenting
+    assert.equal(authorizeAndScopeToolCall(room, 'viewer', 'app_save_tex', { content: 'x' }).ok, false);
+    assert.equal(authorizeAndScopeToolCall(room, 'viewer', 'app_comments', { action: 'create_thread' }).ok, false);
+    assert.equal(authorizeAndScopeToolCall(room, 'viewer', 'app_comments', { action: 'list' }).ok, true);
+
+    // Commenter can add comments & build diff pdf, but NOT save/compile tex
+    assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_comments', { action: 'create_thread' }).ok, true);
+    assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_build_diff_pdf', {}).ok, true);
+    assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_compile_tex', {}).ok, false);
+
+    // Editor can save/compile tex, but NOT git push or restore history or toggle locks
+    assert.equal(authorizeAndScopeToolCall(room, 'editor', 'app_save_tex', { content: 'ok' }).ok, true);
+    assert.equal(authorizeAndScopeToolCall(room, 'editor', 'app_git_sync', { action: 'push' }).ok, false);
+    assert.equal(authorizeAndScopeToolCall(room, 'editor', 'app_git_history', { action: 'restore_file' }).ok, false);
+    assert.equal(authorizeAndScopeToolCall(room, 'editor', 'app_update_locks', { action: 'unlock' }).ok, false);
+
+    // Owner allowed all; path escape strictly clamped to room.pdfPath
+    const scoped = authorizeAndScopeToolCall(room, 'viewer', 'app_get_tex', { pdf_path: '/etc/passwd' });
+    assert.equal(scoped.ok, true);
+    assert.equal(scoped.scopedArgs.pdf_path, room.pdfPath);
+
+    // Sandbox command hardening
+    const localCmd = buildSandboxCommand({ workDir: paperDir, rootTexName: 'main.tex', engine: 'pdflatex', sandboxMode: 'local' });
+    assert.equal(localCmd.command, 'pdflatex');
+    assert.ok(localCmd.args.includes('-no-shell-escape'));
+    assert.equal(localCmd.env.openin_any, 'p');
+    assert.equal(localCmd.env.openout_any, 'p');
+    assert.equal(localCmd.env.shell_escape, 'f');
+
+    const dockerCmd = buildSandboxCommand({ workDir: paperDir, rootTexName: 'main.tex', engine: 'xelatex', sandboxMode: 'docker' });
+    assert.equal(dockerCmd.command, 'docker');
+    assert.ok(dockerCmd.args.includes('--network=none'));
+    assert.ok(dockerCmd.args.includes('--pids-limit=96'));
+    assert.ok(dockerCmd.args.includes('--memory=1g'));
+    assert.ok(dockerCmd.args.includes('--cap-drop=ALL'));
+    assert.ok(dockerCmd.args.includes('--security-opt=no-new-privileges'));
+    assert.ok(dockerCmd.args.includes('-no-shell-escape'));
+
+    assert.throws(() => buildSandboxCommand({ workDir: paperDir, rootTexName: 'main.tex', engine: 'bash' }));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 5. Live End-to-End 2-User Concurrent OT + Async Draft + Personal Preview PDF
+// ============================================================================
+
+test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & async draft 3-way merge', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-e2e-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath, secPath, hasPdflatex } = makeMinimalTexAndPdf(paperDir);
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'demo',
+    dataDir,
+    heartbeatMs: 0,
+    quiet: true,
+  });
+
+  let wsAlice = null;
+  let wsBob = null;
+  let wsViewer = null;
+
+  try {
+    const room = srv.initialRooms[0];
+    const base = srv.baseUrl;
+
+    // 1. Health check & Room HTML page
+    const health = await fetch(`${base}/healthz`).then((r) => r.json());
+    assert.equal(health.ok, true);
+    assert.equal(health.version, '0.6.0');
+
+    const badRoomResp = await fetch(`${base}/r/demo?token=bad`);
+    assert.equal(badRoomResp.status, 403);
+
+    const htmlResp = await fetch(`${base}/r/demo?token=${room.tokens.editor}`);
+    assert.equal(htmlResp.status, 200);
+    const htmlText = await htmlResp.text();
+    assert.ok(htmlText.includes('window.__CHENGMEN_COLLAB__'));
+    assert.ok(htmlText.includes('collabMenuBtn'));
+
+    // 2. Connect Alice (editor), Bob (editor), Viewer (viewer) over real WebSockets
+    const wsBase = base.replace(/^http:/, 'ws:');
+    wsAlice = await connectWebSocket(`${wsBase}/r/demo/ws?token=${room.tokens.editor}&user=Alice`);
+    const welcomeAlice = await waitForWsMessage(wsAlice, (m) => m.type === 'welcome');
+    assert.equal(welcomeAlice.role, 'editor');
+
+    wsBob = await connectWebSocket(`${wsBase}/r/demo/ws?token=${room.tokens.editor}&user=Bob`);
+    await waitForWsMessage(wsBob, (m) => m.type === 'welcome');
+
+    wsViewer = await connectWebSocket(`${wsBase}/r/demo/ws?token=${room.tokens.viewer}&user=Reviewer`);
+    const welcomeViewer = await waitForWsMessage(wsViewer, (m) => m.type === 'welcome');
+    assert.equal(welcomeViewer.role, 'viewer');
+
+    // Join `intro.tex` on all three clients
+    const initA = waitForWsMessage(wsAlice, (m) => m.type === 'doc_init' && m.file === 'intro.tex');
+    const initB = waitForWsMessage(wsBob, (m) => m.type === 'doc_init' && m.file === 'intro.tex');
+    const initV = waitForWsMessage(wsViewer, (m) => m.type === 'doc_init' && m.file === 'intro.tex');
+    wsAlice.send({ type: 'join_file', file: 'intro.tex' });
+    wsBob.send({ type: 'join_file', file: 'intro.tex' });
+    wsViewer.send({ type: 'join_file', file: 'intro.tex' });
+    const [docA, docB, docV] = await Promise.all([initA, initB, initV]);
+    assert.equal(docA.content, docB.content);
+    assert.equal(docA.content, docV.content);
+    const origText = docA.content;
+
+    // 3. Viewer attempting to send an op MUST be rejected with 403
+    const errV = waitForWsMessage(wsViewer, (m) => m.type === 'error' && m.code === 403);
+    wsViewer.send({ type: 'op', file: 'intro.tex', baseRev: 0, op: ['HACK', origText.length] });
+    await errV;
+
+    // 4. TRUE CONCURRENT OT RACE: Alice and Bob BOTH edit against baseRev = 0 simultaneously!
+    const aliceTarget = origText.replace('Line 1: Shared baseline paragraph.', 'Line 1: Alice edited start.');
+    const bobTarget = origText.replace('Line 5: Ending sentence.', 'Line 5: Bob edited ending.');
+    const opAlice = computeMinimalOp(origText, aliceTarget);
+    const opBob = computeMinimalOp(origText, bobTarget);
+
+    let textA = aliceTarget;
+    let textB = bobTarget;
+    let textV = origText;
+
+    const aliceAckP = waitForWsMessage(wsAlice, (m) => m.type === 'ack' && m.seq === 1);
+    const bobAckP = waitForWsMessage(wsBob, (m) => m.type === 'ack' && m.seq === 2);
+    const aliceGotBobP = waitForWsMessage(wsAlice, (m) => m.type === 'op' && m.user === 'Bob');
+    const bobGotAliceP = waitForWsMessage(wsBob, (m) => m.type === 'op' && m.user === 'Alice');
+    const viewerOps = [];
+    const viewerGot2P = new Promise((resolve) => {
+      const onM = (raw) => {
+        const m = JSON.parse(raw);
+        if (m.type === 'op') {
+          textV = applyOp(textV, m.op);
+          viewerOps.push(m);
+          if (viewerOps.length === 2) {
+            wsViewer.removeListener('message', onM);
+            resolve();
+          }
+        }
+      };
+      wsViewer.on('message', onM);
+    });
+
+    wsAlice.send({ type: 'op', file: 'intro.tex', baseRev: 0, op: opAlice, seq: 1 });
+    wsBob.send({ type: 'op', file: 'intro.tex', baseRev: 0, op: opBob, seq: 2 });
+
+    const [ackA, ackB, opFromBob, opFromAlice] = await Promise.all([
+      aliceAckP, bobAckP, aliceGotBobP, bobGotAliceP, viewerGot2P,
+    ]);
+
+    // Apply incoming server-transformed op on whichever client won/lost the race
+    if (ackA.rev < ackB.rev) {
+      // Alice committed first at rev 1, Bob transformed to rev 2
+      textA = applyOp(textA, opFromBob.op);
+      const [alicePrime] = transformOps(opFromAlice.op, opBob);
+      textB = applyOp(textB, alicePrime);
+    } else {
+      textB = applyOp(textB, opFromAlice.op);
+      const [bobPrime] = transformOps(opFromBob.op, opAlice);
+      textA = applyOp(textA, bobPrime);
+    }
+
+    // Flush to disk and verify ALL THREE clients + disk converged identically!
+    const flushedP = waitForWsMessage(wsAlice, (m) => m.type === 'flushed');
+    wsAlice.send({ type: 'flush', file: 'intro.tex' });
+    await flushedP;
+    const diskText = readFileSync(secPath, 'utf-8').replace(/\r\n/g, '\n');
+
+    assert.equal(textA, diskText);
+    assert.equal(textB, diskText);
+    assert.equal(textV, diskText);
+    assert.ok(diskText.includes('Line 1: Alice edited start.'));
+    assert.ok(diskText.includes('Line 5: Bob edited ending.'));
+
+    // 5. Live comment broadcast via /r/demo/rpc with Commenter token
+    const commentBroadcastP = waitForWsMessage(wsBob, (m) => m.type === 'comments_updated' && m.action === 'create_thread');
+    const cmtResp = await fetch(`${base}/r/demo/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Collab-Token': room.tokens.commenter,
+      },
+      body: JSON.stringify({
+        name: 'app_comments',
+        arguments: {
+          action: 'create_thread',
+          item_id: '1-P1',
+          author: 'Reviewer',
+          text: 'Please clarify equation 1.',
+        },
+      }),
+    });
+    assert.equal(cmtResp.status, 200);
+    await commentBroadcastP;
+
+    // 6. TeXPage-Style Async Personal Draft + Isolated Preview PDF + 3-Way Merge Commit
+    const sharedPdfBeforeMtime = statSync(pdfPath).mtimeMs;
+    const aliceDraftText = diskText.replace('Line 2: Second stable sentence.', 'Line 2: Alice private draft rewrite.');
+    const saveDraftRes = await fetch(`${base}/r/demo/api/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'save', user: 'Alice', rel_path: 'intro.tex', content: aliceDraftText }),
+    }).then((r) => r.json());
+    assert.equal(saveDraftRes.ok, true);
+
+    // Compile personal draft preview PDF if pdflatex exists (never touches shared paper.pdf!)
+    if (hasPdflatex) {
+      const prevRes = await fetch(`${base}/r/demo/api/draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+        body: JSON.stringify({ action: 'compile_preview', user: 'Alice', rel_path: 'intro.tex', engine: 'pdflatex' }),
+      }).then((r) => r.json());
+      assert.equal(prevRes.ok, true, `Draft preview compile failed: ${prevRes.error}`);
+      assert.ok(prevRes.page_count >= 1);
+      // Shared PDF must remain completely untouched
+      assert.equal(statSync(pdfPath).mtimeMs, sharedPdfBeforeMtime);
+
+      const svgRes = await fetch(`${base}/r/demo/api/draft_preview/page/0.svg?user=Alice`, {
+        headers: { 'X-Collab-Token': room.tokens.editor },
+      }).then((r) => r.json());
+      assert.ok(svgRes.svg || svgRes.svg_gz_b64);
+    }
+
+    // While Alice is in draft mode, Bob live-edits Line 4 on the shared doc!
+    const bobLine4Target = diskText.replace('Line 4: Fourth stable sentence.', 'Line 4: Bob live update during Alice draft.');
+    const bobOp2 = computeMinimalOp(diskText, bobLine4Target);
+    const bobAck2P = waitForWsMessage(wsBob, (m) => m.type === 'ack' && m.seq === 99);
+    wsBob.send({ type: 'op', file: 'intro.tex', baseRev: Math.max(ackA.rev, ackB.rev), op: bobOp2, seq: 99 });
+    await bobAck2P;
+
+    // Alice commits her personal draft -> pure-JS 3-way merge combines Line 2 (Alice) + Line 4 (Bob) cleanly & broadcasts doc_sync to Bob!
+    const bobSyncP = waitForWsMessage(wsBob, (m) => m.type === 'doc_sync' && m.file === 'intro.tex');
+    const mergeCommitRes = await fetch(`${base}/r/demo/api/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'commit', user: 'Alice', rel_path: 'intro.tex' }),
+    }).then((r) => r.json());
+    assert.equal(mergeCommitRes.ok, true);
+    assert.equal(mergeCommitRes.changed, true);
+    assert.ok(mergeCommitRes.content.includes('Line 2: Alice private draft rewrite.'));
+    assert.ok(mergeCommitRes.content.includes('Line 4: Bob live update during Alice draft.'));
+
+    const syncMsg = await bobSyncP;
+    assert.equal(syncMsg.content, mergeCommitRes.content);
+
+    // 7. Conflicting Async Draft returns 409 with conflict markers & blocks unresolved commit
+    const baseRevBeforeConflict = mergeCommitRes.rev;
+    const conflictDraft = mergeCommitRes.content.replace('Line 3: Third stable sentence.', 'Line 3: Alice conflict edit.');
+    await fetch(`${base}/r/demo/api/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'save', user: 'Alice', rel_path: 'intro.tex', content: conflictDraft }),
+    });
+    const bobConflictTarget = mergeCommitRes.content.replace('Line 3: Third stable sentence.', 'Line 3: Bob conflict edit.');
+    const bobAck3P = waitForWsMessage(wsBob, (m) => m.type === 'ack' && m.seq === 100);
+    wsBob.send({
+      type: 'op',
+      file: 'intro.tex',
+      baseRev: baseRevBeforeConflict,
+      op: computeMinimalOp(mergeCommitRes.content, bobConflictTarget),
+      seq: 100,
+    });
+    await bobAck3P;
+
+    const conflictResp = await fetch(`${base}/r/demo/api/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'commit', user: 'Alice', rel_path: 'intro.tex' }),
+    });
+    assert.equal(conflictResp.status, 409);
+    const conflictJson = await conflictResp.json();
+    assert.equal(conflictJson.hasConflicts, true);
+    assert.match(conflictJson.merged, /<<<<<<< /);
+
+    // Submitting with unresolved markers is also rejected (409)
+    const stillBadResp = await fetch(`${base}/r/demo/api/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({
+        action: 'commit',
+        user: 'Alice',
+        rel_path: 'intro.tex',
+        merged_content: conflictJson.merged,
+      }),
+    });
+    assert.equal(stillBadResp.status, 409);
+
+    // Resolving markers commits cleanly (200)
+    const resolved = mergeCommitRes.content.replace('Line 3: Third stable sentence.', 'Line 3: Alice + Bob combined edit.');
+    const resolvedResp = await fetch(`${base}/r/demo/api/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({
+        action: 'commit',
+        user: 'Alice',
+        rel_path: 'intro.tex',
+        merged_content: resolved,
+      }),
+    });
+    assert.equal(resolvedResp.status, 200);
+    const resolvedJson = await resolvedResp.json();
+    assert.equal(resolvedJson.ok, true);
+    assert.ok(readFileSync(secPath, 'utf-8').includes('Line 3: Alice + Bob combined edit.'));
+  } finally {
+    try { wsAlice?.close(); } catch {}
+    try { wsBob?.close(); } catch {}
+    try { wsViewer?.close(); } catch {}
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

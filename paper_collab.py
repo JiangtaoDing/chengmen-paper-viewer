@@ -1,0 +1,1055 @@
+"""Chengmen Paper Viewer — Phase 2 Review & Collaboration Engine.
+
+Provides zero-extra-dependency (Python 3.9+ stdlib + PyMuPDF):
+  1. Paragraph / line threaded review comments stored in `.paper_viewer/<stem>.comments.json`
+  2. Git version history timeline, commit/revision diff viewer, single-file preview & safe rollback
+  3. Two-tier Track-Changes Diff PDF builder (`latexdiff` when healthy + built-in pure-Python
+     LaTeX-aware word-level fallback that compiles cleanly even on MiKTeX without Perl/ulem).
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pymupdf
+
+import paper_lock
+
+_comments_io_lock = threading.RLock()
+_REV_RE = re.compile(r"^[A-Za-z0-9._/~^@\{\}\-]+$")
+_PROTECTED_ENV_NAMES = frozenset({
+    "equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*",
+    "eqnarray", "eqnarray*", "split", "verbatim", "lstlisting", "minted", "tikzpicture",
+    "algorithm", "algorithmic", "tabular", "tabular*", "tabularx", "array", "matrix",
+    "bmatrix", "pmatrix", "cases",
+})
+
+
+def _now_str() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+
+def _safe_git_rev(rev: str, *, allow_worktree: bool = False) -> str:
+    s = (rev or "").strip()
+    if allow_worktree and s.upper() == "WORKTREE":
+        return "WORKTREE"
+    if not s or s.startswith("-") or ".." in s or not _REV_RE.match(s):
+        raise ValueError(f"Invalid git revision identifier: {rev!r}")
+    return s
+
+
+def _run_git(cwd: Path, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise RuntimeError("系统未安装 Git，无法读取版本历史。")
+    return subprocess.run(
+        [git_bin, *args],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _find_confined_git_root(work_dir: Path) -> Path | None:
+    """Only attach to a Git repo rooted at work_dir or its immediate parent."""
+    wd = Path(work_dir).resolve()
+    if not ((wd / ".git").exists() or (wd.parent != wd and (wd.parent / ".git").exists())):
+        return None
+    if not shutil.which("git"):
+        return None
+    top = _run_git(wd, ["rev-parse", "--show-toplevel"], timeout=6)
+    if top.returncode != 0:
+        return None
+    top_p = Path(top.stdout.strip()).resolve()
+    if top_p not in (wd, wd.parent):
+        return None
+    return top_p
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        last_err: OSError | None = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.015 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+# =====================================================================
+# 2A. Paragraph / Line Threaded Review Comments
+# =====================================================================
+
+def comments_path_for(pdf_path: Path) -> Path:
+    """Resolve `<stem>.comments.json`, preferring `.paper_viewer/` when present."""
+    p = Path(pdf_path).resolve()
+    name = f"{p.stem}.comments.json"
+    pv_dir = p.parent / ".paper_viewer"
+    pv_path = pv_dir / name
+    root_path = p.parent / name
+    if pv_path.exists():
+        return pv_path
+    if root_path.exists():
+        return root_path
+    if pv_dir.is_dir():
+        return pv_path
+    return pv_path  # default into .paper_viewer/ to keep submission folder spotless
+
+
+def load_comments(pdf_path: Path) -> dict[str, Any]:
+    p = Path(pdf_path).resolve()
+    cpath = comments_path_for(p)
+    base: dict[str, Any] = {
+        "version": 1,
+        "file": p.name,
+        "threads": [],
+    }
+    with _comments_io_lock:
+        if not cpath.is_file():
+            return base
+        try:
+            raw = json.loads(cpath.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict) and isinstance(raw.get("threads"), list):
+                base["threads"] = [t for t in raw["threads"] if isinstance(t, dict) and t.get("id")]
+                return base
+        except Exception:
+            pass
+    return base
+
+
+def _comments_summary(pdf_path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    cpath = comments_path_for(pdf_path)
+    threads = data.get("threads") or []
+    open_cnt = sum(1 for t in threads if t.get("status", "open") != "resolved")
+    resolved_cnt = len(threads) - open_cnt
+    return {
+        "ok": True,
+        "file": Path(pdf_path).name,
+        "comments_path": str(cpath),
+        "threads": threads,
+        "open_count": open_cnt,
+        "resolved_count": resolved_cnt,
+        "total_count": len(threads),
+        "mtime": cpath.stat().st_mtime if cpath.is_file() else 0.0,
+    }
+
+
+def manage_comments_for(
+    pdf_path: Path,
+    *,
+    action: str = "list",
+    thread_id: str | None = None,
+    item_id: str | None = None,
+    tex_rel: str | None = None,
+    line_start: int | None = None,
+    line_end: int | None = None,
+    quote: str | None = None,
+    author: str | None = None,
+    text: str | None = None,
+    include_resolved: bool = False,
+) -> dict[str, Any]:
+    """Create, reply, resolve/reopen, delete, or export Markdown for threaded review comments."""
+    p = Path(pdf_path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"PDF not found: {p.name}")
+
+    act = (action or "list").strip().lower()
+    with _comments_io_lock:
+        data = load_comments(p)
+        threads: list[dict[str, Any]] = list(data.get("threads") or [])
+
+        if act == "list":
+            return _comments_summary(p, data)
+
+        if act == "export_markdown":
+            sel = [t for t in threads if include_resolved or t.get("status", "open") != "resolved"]
+            md_lines = [f"# Review Comments — {p.name}", ""]
+            if not sel:
+                md_lines.append("_No open review comments._")
+            for idx, t in enumerate(sel, 1):
+                loc_parts = []
+                if t.get("item_id"):
+                    loc_parts.append(str(t["item_id"]))
+                if t.get("tex_rel"):
+                    ln_s = f":L{t['line_start']}" + (f"-{t['line_end']}" if t.get("line_end") and t["line_end"] != t.get("line_start") else "") if t.get("line_start") else ""
+                    loc_parts.append(f"`{t['tex_rel']}{ln_s}`")
+                loc_str = " · ".join(loc_parts) or "General"
+                st_badge = "[RESOLVED]" if t.get("status") == "resolved" else "[OPEN]"
+                md_lines.append(f"## {idx}. {st_badge} {loc_str} (`{t['id']}`)")
+                if t.get("quote"):
+                    md_lines.append(f"> {t['quote']}")
+                for m in t.get("messages") or []:
+                    md_lines.append(f"- **{m.get('author', 'Reviewer')}** ({m.get('created_at', '')}): {m.get('text', '')}")
+                md_lines.append("")
+            out = _comments_summary(p, data)
+            out["markdown"] = "\n".join(md_lines)
+            return out
+
+        if act == "create_thread":
+            msg_text = (text or "").strip()
+            if not msg_text:
+                raise ValueError("Comment 'text' cannot be empty.")
+            auth = (author or "Author").strip()[:48] or "Author"
+            now = _now_str()
+            tid = f"c_{secrets.token_hex(4)}"
+            mid = f"m_{secrets.token_hex(4)}"
+            ls = int(line_start) if isinstance(line_start, int) and line_start >= 1 else None
+            le = int(line_end) if isinstance(line_end, int) and line_end >= 1 else ls
+            thread = {
+                "id": tid,
+                "item_id": (item_id or "").strip()[:80],
+                "tex_rel": (tex_rel or "").strip().replace("\\", "/")[:200],
+                "line_start": ls,
+                "line_end": le,
+                "quote": (quote or "").strip()[:300],
+                "status": "open",
+                "created_at": now,
+                "updated_at": now,
+                "messages": [{"id": mid, "author": auth, "text": msg_text[:4000], "created_at": now}],
+            }
+            threads.insert(0, thread)
+            data["threads"] = threads
+            _atomic_write_json(comments_path_for(p), data)
+            out = _comments_summary(p, data)
+            out["thread"] = thread
+            return out
+
+        tid_clean = (thread_id or "").strip()
+        if not tid_clean:
+            raise ValueError(f"'thread_id' is required for action '{act}'.")
+        target_idx = next((i for i, t in enumerate(threads) if t.get("id") == tid_clean), -1)
+        if target_idx == -1:
+            raise KeyError(f"Comment thread not found: {tid_clean}")
+        target = threads[target_idx]
+
+        if act == "reply":
+            msg_text = (text or "").strip()
+            if not msg_text:
+                raise ValueError("Reply 'text' cannot be empty.")
+            auth = (author or "Author").strip()[:48] or "Author"
+            now = _now_str()
+            msgs = list(target.get("messages") or [])
+            msgs.append({"id": f"m_{secrets.token_hex(4)}", "author": auth, "text": msg_text[:4000], "created_at": now})
+            target["messages"] = msgs
+            target["updated_at"] = now
+        elif act == "resolve":
+            target["status"] = "resolved"
+            target["updated_at"] = _now_str()
+        elif act == "reopen":
+            target["status"] = "open"
+            target["updated_at"] = _now_str()
+        elif act == "delete_thread":
+            threads.pop(target_idx)
+        else:
+            raise ValueError(f"Unsupported comment action: {action!r}")
+
+        data["threads"] = threads
+        _atomic_write_json(comments_path_for(p), data)
+        out = _comments_summary(p, data)
+        if act != "delete_thread":
+            out["thread"] = target
+        return out
+
+
+# =====================================================================
+# 2B. Git Version History Timeline, Diff Compare & Safe Rollback
+# =====================================================================
+
+def _repo_rel_for(work_dir: Path, repo_root: Path, rel_path: str) -> str:
+    p = (work_dir / rel_path).resolve()
+    return p.relative_to(repo_root).as_posix()
+
+
+def git_history_for(
+    pdf_path: Path,
+    *,
+    root_tex: Path,
+    action: str = "timeline",
+    rev: str | None = None,
+    rev_a: str | None = None,
+    rev_b: str | None = None,
+    rel_path: str | None = None,
+    limit: int = 25,
+    force: bool = False,
+    resolve_project_file_fn: Any = None,
+    save_tex_fn: Any = None,
+) -> dict[str, Any]:
+    """Inspect commit history, compare revisions, preview files at a revision, or safely restore a file."""
+    work_dir = Path(root_tex).resolve().parent
+    repo_root = _find_confined_git_root(work_dir)
+    if repo_root is None:
+        return {"ok": True, "is_repo": False, "commits": [], "branches": [], "tags": [], "error": "当前论文目录未初始化 Git 仓库。"}
+
+    act = (action or "timeline").strip().lower()
+
+    if act == "timeline":
+        lim = max(1, min(80, int(limit or 25)))
+        fmt = "%H\t%h\t%ad\t%ar\t%an\t%s"
+        lp = _run_git(work_dir, ["log", f"-n{lim}", f"--pretty=format:{fmt}", "--date=short", "--", "."], timeout=10)
+        commits: list[dict[str, Any]] = []
+        if lp.returncode == 0:
+            for ln in (lp.stdout or "").splitlines():
+                parts = ln.split("\t", 5)
+                if len(parts) == 6:
+                    commits.append({
+                        "hash": parts[0],
+                        "short_hash": parts[1],
+                        "date": parts[2],
+                        "relative": parts[3],
+                        "author": parts[4],
+                        "subject": parts[5],
+                    })
+        br_p = _run_git(work_dir, ["branch", "--format=%(refname:short)"], timeout=6)
+        branches = [b.strip() for b in (br_p.stdout or "").splitlines() if b.strip()] if br_p.returncode == 0 else []
+        tg_p = _run_git(work_dir, ["tag", "--sort=-creatordate"], timeout=6)
+        tags = [t.strip() for t in (tg_p.stdout or "").splitlines() if t.strip()][:20] if tg_p.returncode == 0 else []
+        cur_br = _run_git(work_dir, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=6).stdout.strip()
+        return {
+            "ok": True,
+            "is_repo": True,
+            "branch": cur_br,
+            "commits": commits,
+            "branches": branches,
+            "tags": tags,
+        }
+
+    if act == "show_commit":
+        r = _safe_git_rev(rev or "HEAD")
+        ns_p = _run_git(work_dir, ["show", "--name-status", "--pretty=format:", r, "--", "."], timeout=10)
+        if ns_p.returncode != 0:
+            raise ValueError(f"Unable to inspect commit {r}: {(ns_p.stderr or '').strip()[:200]}")
+        files: list[dict[str, str]] = []
+        for ln in (ns_p.stdout or "").splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 2:
+                st_code = parts[0].strip()
+                fpath = parts[-1].strip()
+                # Convert repo-relative to work_dir-relative if needed
+                try:
+                    rel_w = (repo_root / fpath).resolve().relative_to(work_dir).as_posix()
+                except ValueError:
+                    rel_w = fpath
+                files.append({"status": st_code, "path": rel_w})
+        diff_args = ["show", "--pretty=format:%h %ad %an — %s%n", "--date=short", r, "--"]
+        if rel_path:
+            if resolve_project_file_fn:
+                _, clean_rel = resolve_project_file_fn(root_tex, rel_path, allowed_kind="any_project")
+            else:
+                clean_rel = rel_path.strip().replace("\\", "/")
+            diff_args.append(clean_rel)
+        else:
+            diff_args.append(".")
+        dp = _run_git(work_dir, diff_args, timeout=12)
+        diff_txt = dp.stdout or ""
+        return {
+            "ok": True,
+            "is_repo": True,
+            "rev": r,
+            "files": files,
+            "diff": diff_txt[:120_000],
+            "truncated": len(diff_txt) > 120_000,
+        }
+
+    if act == "file_at_rev":
+        if not rel_path:
+            raise ValueError("'rel_path' is required for file_at_rev.")
+        if resolve_project_file_fn:
+            target_p, clean_rel = resolve_project_file_fn(root_tex, rel_path, allowed_kind="editable")
+        else:
+            clean_rel = rel_path.strip().replace("\\", "/")
+            target_p = (work_dir / clean_rel).resolve()
+        r = _safe_git_rev(rev or "HEAD", allow_worktree=True)
+        if r == "WORKTREE":
+            if not target_p.is_file():
+                raise FileNotFoundError(f"File not found in working tree: {clean_rel}")
+            content = target_p.read_text(encoding="utf-8-sig", errors="replace")
+        else:
+            repo_rel = _repo_rel_for(work_dir, repo_root, clean_rel)
+            sp = _run_git(repo_root, ["show", f"{r}:{repo_rel}"], timeout=10)
+            if sp.returncode != 0:
+                raise FileNotFoundError(f"{clean_rel} not found at revision {r}")
+            content = sp.stdout or ""
+        return {
+            "ok": True,
+            "is_repo": True,
+            "rev": r,
+            "rel": clean_rel,
+            "content": content,
+            "line_count": len(content.splitlines()) if content else 0,
+        }
+
+    if act == "compare_revs":
+        ra = _safe_git_rev(rev_a or "HEAD~1")
+        rb = _safe_git_rev(rev_b or "WORKTREE", allow_worktree=True)
+        if rb == "WORKTREE":
+            ns_args = ["diff", "--name-status", ra, "--", "."]
+            df_args = ["diff", ra, "--", "."]
+        else:
+            ns_args = ["diff", "--name-status", ra, rb, "--", "."]
+            df_args = ["diff", ra, rb, "--", "."]
+        ns_p = _run_git(work_dir, ns_args, timeout=10)
+        if ns_p.returncode != 0:
+            raise ValueError(f"Git diff failed ({ra}..{rb}): {(ns_p.stderr or '').strip()[:200]}")
+        files = []
+        for ln in (ns_p.stdout or "").splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 2:
+                fpath = parts[-1].strip()
+                try:
+                    rel_w = (repo_root / fpath).resolve().relative_to(work_dir).as_posix()
+                except ValueError:
+                    rel_w = fpath
+                files.append({"status": parts[0].strip(), "path": rel_w})
+        dp = _run_git(work_dir, df_args, timeout=12)
+        diff_txt = dp.stdout or ""
+        return {
+            "ok": True,
+            "is_repo": True,
+            "rev_a": ra,
+            "rev_b": rb,
+            "files": files,
+            "diff": diff_txt[:120_000],
+            "truncated": len(diff_txt) > 120_000,
+        }
+
+    if act == "restore_file":
+        if not rel_path:
+            raise ValueError("'rel_path' is required for restore_file.")
+        r = _safe_git_rev(rev or "HEAD")
+        if resolve_project_file_fn:
+            target_p, clean_rel = resolve_project_file_fn(root_tex, rel_path, allowed_kind="editable")
+        else:
+            clean_rel = rel_path.strip().replace("\\", "/")
+            target_p = (work_dir / clean_rel).resolve()
+
+        # Respect active paragraph/section locks unless explicitly overridden
+        ldata = paper_lock.load_locks(pdf_path)
+        locked_in_file = [
+            cid for cid, entry in (ldata.get("locks") or {}).items()
+            if isinstance(entry, dict)
+            and str(entry.get("tex_rel") or root_tex.name).replace("\\", "/") == clean_rel
+        ]
+        if locked_in_file and not force:
+            return {
+                "ok": False,
+                "locked_conflict": True,
+                "locked_ids": locked_in_file,
+                "rel": clean_rel,
+                "error": f"{clean_rel} 包含已锁定段落 ({', '.join(locked_in_file[:4])})，请先解锁或再次确认强制回滚。",
+            }
+
+        repo_rel = _repo_rel_for(work_dir, repo_root, clean_rel)
+        sp = _run_git(repo_root, ["show", f"{r}:{repo_rel}"], timeout=10)
+        if sp.returncode != 0:
+            raise FileNotFoundError(f"Cannot restore {clean_rel} from revision {r}: {(sp.stderr or '').strip()[:160]}")
+        restored_txt = sp.stdout or ""
+        if save_tex_fn is not None:
+            save_res = save_tex_fn(pdf_path, restored_txt, force=True, tex_rel=clean_rel)
+            return {
+                "ok": bool(save_res.get("ok")),
+                "is_repo": True,
+                "action": "restore_file",
+                "rev": r,
+                "rel": clean_rel,
+                "mtime": save_res.get("mtime"),
+                "mtime_str": save_res.get("mtime_str"),
+            }
+        target_p.parent.mkdir(parents=True, exist_ok=True)
+        target_p.write_text(restored_txt, encoding="utf-8")
+        return {"ok": True, "is_repo": True, "action": "restore_file", "rev": r, "rel": clean_rel}
+
+    raise ValueError(f"Unsupported git history action: {action!r}")
+
+
+# =====================================================================
+# 2C. Track-Changes Diff PDF Engine (latexdiff + Pure-Python Fallback)
+# =====================================================================
+
+_INPUT_CMD_RE = re.compile(r"^([ \t]*)\\(input|include)\s*\{([^}]+)\}(.*)$")
+
+
+def _read_tex_at_rev(work_dir: Path, repo_root: Path | None, rel_path: str, rev: str) -> str | None:
+    norm = rel_path.strip().replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    cands = [norm] if norm.lower().endswith(".tex") else [f"{norm}.tex", norm]
+    if rev == "WORKTREE":
+        for c in cands:
+            fp = (work_dir / c).resolve()
+            try:
+                fp.relative_to(work_dir.resolve())
+            except ValueError:
+                continue
+            if fp.is_file():
+                return fp.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n")
+        return None
+    if repo_root is None:
+        return None
+    for c in cands:
+        try:
+            rrel = _repo_rel_for(work_dir, repo_root, c)
+        except ValueError:
+            continue
+        sp = _run_git(repo_root, ["show", f"{rev}:{rrel}"], timeout=8)
+        if sp.returncode == 0:
+            return (sp.stdout or "").replace("\r\n", "\n")
+    return None
+
+
+def flatten_tex_at_rev(
+    work_dir: Path,
+    repo_root: Path | None,
+    root_rel: str,
+    rev: str,
+    *,
+    _seen: set[str] | None = None,
+) -> str:
+    """Recursively expand top-level \\input / \\include files at a given Git rev or WORKTREE."""
+    seen = set(_seen or set())
+    norm = root_rel.strip().replace("\\", "/")
+    if norm in seen or len(seen) > 80:
+        return ""
+    seen.add(norm)
+    text = _read_tex_at_rev(work_dir, repo_root, norm, rev)
+    if text is None:
+        return ""
+    out_lines: list[str] = []
+    for ln in text.splitlines():
+        stripped = ln.lstrip()
+        if stripped.startswith("%"):
+            out_lines.append(ln)
+            continue
+        m = _INPUT_CMD_RE.match(ln)
+        if m:
+            child_target = m.group(3).strip()
+            trailing = m.group(4) or ""
+            # Avoid expanding if trailing is not just whitespace/comment
+            if not trailing.strip() or trailing.strip().startswith("%"):
+                child_txt = flatten_tex_at_rev(work_dir, repo_root, child_target, rev, _seen=seen)
+                if child_txt:
+                    if m.group(2) == "include":
+                        out_lines.append("\\clearpage")
+                    out_lines.append(f"% >>> BEGIN {child_target}")
+                    out_lines.append(child_txt)
+                    out_lines.append(f"% <<< END {child_target}")
+                    if m.group(2) == "include":
+                        out_lines.append("\\clearpage")
+                    continue
+        out_lines.append(ln)
+    return "\n".join(out_lines) + "\n"
+
+
+_DIFF_PREAMBLE_SNIPPET = r"""
+% === Chengmen Track-Changes Macros ===
+\makeatletter
+\@ifpackageloaded{xcolor}{}{\IfFileExists{xcolor.sty}{\usepackage{xcolor}}{}}
+\IfFileExists{ulem.sty}{%
+  \usepackage[normalem]{ulem}%
+  \long\def\CMadd#1{{\color[rgb]{0,0.36,0.84}\uline{#1}}}%
+  \long\def\CMdel#1{{\color[rgb]{0.78,0.12,0.12}\sout{#1}}}%
+}{%
+  \long\def\CMadd#1{{\color[rgb]{0,0.36,0.84}#1}}%
+  \long\def\CMdel#1{{\color[rgb]{0.78,0.12,0.12}\emph{[\,--\,#1\,]}}}%
+}
+\makeatother
+"""
+
+# Atomic LaTeX prose tokens: inline math $...$, escaped chars, macros with up to 1 balanced brace arg, words, punctuation
+_LATEX_WORD_TOKEN_RE = re.compile(
+    r"\$\$[\s\S]*?\$\$"
+    r"|\$(?:\\.|[^$\\])+\$"
+    r"|\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{(?:[^{}]|\{[^{}]*\})*\})?"
+    r"|\\[^a-zA-Z\s]"
+    r"|[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*"
+    r"|\s+"
+    r"|."
+)
+
+_UNSAFE_WRAP_CMD_RE = re.compile(
+    r"\\(?:begin|end|section|subsection|subsubsection|chapter|paragraph|label|ref|cref|Cref|cite|citep|citet|"
+    r"includegraphics|input|include|bibliography|bibliographystyle|caption|item|hline|toprule|midrule|bottomrule|"
+    r"multicolumn|cmidrule|FloatBarrier|clearpage|newpage|vspace|hspace|centering|noindent|footnote|def|newcommand|"
+    r"renewcommand|setlength|arrayrulecolor|abovestrut|belowstrut)\b"
+)
+
+
+def _is_safe_prose_chunk(chunk: str) -> bool:
+    if not chunk or not chunk.strip():
+        return False
+    if "%" in chunk or "&" in chunk or "\\\\" in chunk or "\n\n" in chunk:
+        return False
+    if _UNSAFE_WRAP_CMD_RE.search(chunk):
+        return False
+    # Verify balanced braces and $ signs inside chunk
+    depth = 0
+    dollars = 0
+    i = 0
+    while i < len(chunk):
+        ch = chunk[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif ch == "$":
+            dollars += 1
+        i += 1
+    return depth == 0 and (dollars % 2 == 0)
+
+
+def _diff_prose_text(old_text: str, new_text: str) -> tuple[str, int, int]:
+    """Word-level LaTeX-safe diff between two prose blocks, returning (marked_tex, add_words, del_words)."""
+    if old_text == new_text:
+        return new_text, 0, 0
+    old_toks = _LATEX_WORD_TOKEN_RE.findall(old_text)
+    new_toks = _LATEX_WORD_TOKEN_RE.findall(new_text)
+    sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
+    out: list[str] = []
+    add_w = 0
+    del_w = 0
+
+    def _emit_wrapped(macro: str, raw: str) -> None:
+        if not raw.strip():
+            out.append(raw)
+            return
+        # Split leading/trailing whitespace outside the color/underline macro
+        lead = raw[: len(raw) - len(raw.lstrip())]
+        trail = raw[len(raw.rstrip()):]
+        core = raw.strip()
+        if _is_safe_prose_chunk(core):
+            out.append(f"{lead}\\{macro}{{{core}}}{trail}")
+        else:
+            # Fall back to token-by-token wrapping for safe tokens only
+            for tk in _LATEX_WORD_TOKEN_RE.findall(raw):
+                if tk.strip() and _is_safe_prose_chunk(tk) and not tk.startswith("\\"):
+                    out.append(f"\\{macro}{{{tk}}}")
+                elif macro == "CMadd":
+                    out.append(tk)
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            out.append("".join(new_toks[j1:j2]))
+        elif tag == "insert":
+            seg = "".join(new_toks[j1:j2])
+            add_w += len(re.findall(r"[A-Za-z0-9]+", seg))
+            _emit_wrapped("CMadd", seg)
+        elif tag == "delete":
+            seg = "".join(old_toks[i1:i2])
+            del_w += len(re.findall(r"[A-Za-z0-9]+", seg))
+            _emit_wrapped("CMdel", seg)
+        elif tag == "replace":
+            dseg = "".join(old_toks[i1:i2])
+            aseg = "".join(new_toks[j1:j2])
+            del_w += len(re.findall(r"[A-Za-z0-9]+", dseg))
+            add_w += len(re.findall(r"[A-Za-z0-9]+", aseg))
+            _emit_wrapped("CMdel", dseg)
+            _emit_wrapped("CMadd", aseg)
+
+    return "".join(out), add_w, del_w
+
+
+def _split_latex_body_blocks(body: str) -> list[tuple[str, str]]:
+    """Split LaTeX document body into [('protected'|'heading'|'prose', text)] blocks."""
+    blocks: list[tuple[str, str]] = []
+    lines = body.splitlines(keepends=True)
+    env_stack: list[str] = []
+    buf: list[str] = []
+    buf_kind = "prose"
+    begin_re = re.compile(r"\\begin\{([^}]+)\}")
+    end_re = re.compile(r"\\end\{([^}]+)\}")
+    heading_re = re.compile(r"^\s*\\(?:chapter|section|subsection|subsubsection|paragraph|icmltitle|title)\*?(?:\[[^\]]*\])?\{")
+
+    def _flush() -> None:
+        nonlocal buf
+        if buf:
+            blocks.append((buf_kind, "".join(buf)))
+            buf = []
+
+    for ln in lines:
+        s = ln.strip()
+        # Track protected environments
+        b_matches = begin_re.findall(ln)
+        e_matches = end_re.findall(ln)
+        entering_prot = any(en in _PROTECTED_ENV_NAMES for en in b_matches) and not env_stack
+        if entering_prot:
+            _flush()
+            buf_kind = "protected"
+        for en in b_matches:
+            if en in _PROTECTED_ENV_NAMES or env_stack:
+                env_stack.append(en)
+        if env_stack:
+            buf.append(ln)
+            for en in e_matches:
+                if env_stack and env_stack[-1] == en:
+                    env_stack.pop()
+            if not env_stack:
+                _flush()
+                buf_kind = "prose"
+            continue
+
+        if not s:
+            buf.append(ln)
+            _flush()
+            buf_kind = "prose"
+        elif s.startswith("%") or s.startswith("\\label") or s.startswith("\\FloatBarrier") or s.startswith("\\begin{") or s.startswith("\\end{") or s.startswith("\\includegraphics") or s.startswith("\\bibliography"):
+            _flush()
+            blocks.append(("protected", ln))
+        elif heading_re.match(ln):
+            _flush()
+            blocks.append(("heading", ln))
+        else:
+            buf.append(ln)
+    _flush()
+    return blocks
+
+
+def _diff_heading_line(old_ln: str, new_ln: str) -> tuple[str, int, int]:
+    """Diff inside the balanced `{...}` of a heading command safely."""
+    if old_ln == new_ln:
+        return new_ln, 0, 0
+    m_old = re.match(r"^(\s*\\(?:chapter|section|subsection|subsubsection|paragraph|icmltitle|title)\*?(?:\[[^\]]*\])?\{)(.*)(\}\s*(?:%.*)?\r?\n?)$", old_ln)
+    m_new = re.match(r"^(\s*\\(?:chapter|section|subsection|subsubsection|paragraph|icmltitle|title)\*?(?:\[[^\]]*\])?\{)(.*)(\}\s*(?:%.*)?\r?\n?)$", new_ln)
+    if not m_old or not m_new:
+        return new_ln, 0, 0
+    marked, aw, dw = _diff_prose_text(m_old.group(2), m_new.group(2))
+    return m_new.group(1) + marked + m_new.group(3), aw, dw
+
+
+def build_python_latex_diff(old_tex: str, new_tex: str) -> tuple[str, dict[str, int]]:
+    """Pure-Python LaTeX-aware word-level Track-Changes diff (zero Perl/ulem dependency)."""
+    doc_re = re.compile(r"\\begin\{document\}")
+    end_re = re.compile(r"\\end\{document\}")
+    m_new_b = doc_re.search(new_tex)
+    m_old_b = doc_re.search(old_tex)
+    if not m_new_b or not m_old_b:
+        return new_tex, {"added_words": 0, "deleted_words": 0, "changed_blocks": 0}
+
+    preamble = new_tex[: m_new_b.start()]
+    new_tail = new_tex[m_new_b.end():]
+    old_tail = old_tex[m_old_b.end():]
+    m_new_e = end_re.search(new_tail)
+    m_old_e = end_re.search(old_tail)
+    new_body = new_tail[: m_new_e.start()] if m_new_e else new_tail
+    new_epilogue = new_tail[m_new_e.start():] if m_new_e else "\n\\end{document}\n"
+    old_body = old_tail[: m_old_e.start()] if m_old_e else old_tail
+
+    old_blocks = _split_latex_body_blocks(old_body)
+    new_blocks = _split_latex_body_blocks(new_body)
+    old_keys = [b[1].strip() for b in old_blocks]
+    new_keys = [b[1].strip() for b in new_blocks]
+
+    sm = difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+    out_parts: list[str] = []
+    total_add = 0
+    total_del = 0
+    changed_blocks = 0
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(j1, j2):
+                out_parts.append(new_blocks[k][1])
+        elif tag == "insert":
+            changed_blocks += (j2 - j1)
+            for k in range(j1, j2):
+                kind, txt = new_blocks[k]
+                if kind == "prose":
+                    marked, aw, _ = _diff_prose_text("", txt)
+                    total_add += aw
+                    out_parts.append(marked)
+                elif kind == "heading":
+                    marked, aw, _ = _diff_heading_line(txt.split("{", 1)[0] + "{}\n", txt)
+                    total_add += aw
+                    out_parts.append(marked)
+                else:
+                    total_add += len(re.findall(r"[A-Za-z0-9]+", txt))
+                    out_parts.append(txt)
+        elif tag == "delete":
+            changed_blocks += (i2 - i1)
+            for k in range(i1, i2):
+                kind, txt = old_blocks[k]
+                if kind == "prose":
+                    marked, _, dw = _diff_prose_text(txt, "")
+                    total_del += dw
+                    out_parts.append(marked)
+                else:
+                    total_del += len(re.findall(r"[A-Za-z0-9]+", txt))
+        elif tag == "replace":
+            old_slice = old_blocks[i1:i2]
+            new_slice = new_blocks[j1:j2]
+            changed_blocks += max(len(old_slice), len(new_slice))
+            n_pair = min(len(old_slice), len(new_slice))
+            for idx in range(n_pair):
+                okind, otxt = old_slice[idx]
+                nkind, ntxt = new_slice[idx]
+                if okind == "prose" and nkind == "prose":
+                    marked, aw, dw = _diff_prose_text(otxt, ntxt)
+                    total_add += aw
+                    total_del += dw
+                    out_parts.append(marked)
+                elif okind == "heading" and nkind == "heading":
+                    marked, aw, dw = _diff_heading_line(otxt, ntxt)
+                    total_add += aw
+                    total_del += dw
+                    out_parts.append(marked)
+                else:
+                    out_parts.append(ntxt)
+            for idx in range(n_pair, len(new_slice)):
+                nkind, ntxt = new_slice[idx]
+                if nkind == "prose":
+                    marked, aw, _ = _diff_prose_text("", ntxt)
+                    total_add += aw
+                    out_parts.append(marked)
+                else:
+                    out_parts.append(ntxt)
+            for idx in range(n_pair, len(old_slice)):
+                okind, otxt = old_slice[idx]
+                if okind == "prose":
+                    marked, _, dw = _diff_prose_text(otxt, "")
+                    total_del += dw
+                    out_parts.append(marked)
+
+    diff_tex = preamble + _DIFF_PREAMBLE_SNIPPET + "\\begin{document}" + "".join(out_parts) + new_epilogue
+    return diff_tex, {"added_words": total_add, "deleted_words": total_del, "changed_blocks": changed_blocks}
+
+
+def _latexdiff_is_healthy() -> str | None:
+    ld = shutil.which("latexdiff")
+    if not ld:
+        return None
+    # Also require ulem.sty since latexdiff UNDERLINE emits \usepackage{ulem}
+    kpse = shutil.which("kpsewhich")
+    if kpse:
+        try:
+            kp = subprocess.run([kpse, "ulem.sty"], capture_output=True, text=True, timeout=4)
+            if kp.returncode != 0 or not (kp.stdout or "").strip():
+                return None
+        except Exception:
+            return None
+    try:
+        p = subprocess.run([ld, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
+        if p.returncode == 0:
+            return ld
+    except Exception:
+        pass
+    return None
+
+
+def diff_pdf_path_for(pdf_path: Path) -> Path:
+    p = Path(pdf_path).resolve()
+    return p.parent / ".paper_viewer" / f"{p.stem}_diff.pdf"
+
+
+def build_diff_pdf_for(
+    pdf_path: Path,
+    *,
+    root_tex: Path,
+    rev_a: str = "HEAD~1",
+    rev_b: str = "WORKTREE",
+    engine: str = "auto",
+) -> dict[str, Any]:
+    """Build a visual Track-Changes Diff PDF between two Git revisions (or vs WORKTREE)."""
+    p = Path(pdf_path).resolve()
+    root_p = Path(root_tex).resolve()
+    work_dir = root_p.parent
+    repo_root = _find_confined_git_root(work_dir)
+    if repo_root is None:
+        return {"ok": False, "error": "当前论文目录未初始化 Git 仓库，无法对比历史版本生成 Diff PDF。"}
+
+    ra = _safe_git_rev(rev_a)
+    rb = _safe_git_rev(rev_b, allow_worktree=True)
+
+    old_flat = flatten_tex_at_rev(work_dir, repo_root, root_p.name, ra)
+    if not old_flat.strip():
+        return {"ok": False, "error": f"未能从版本 `{ra}` 读取主文件 `{root_p.name}`。"}
+    new_flat = flatten_tex_at_rev(work_dir, repo_root, root_p.name, rb)
+    if not new_flat.strip():
+        return {"ok": False, "error": f"未能从版本 `{rb}` 读取主文件 `{root_p.name}`。"}
+
+    chosen = (engine or "auto").strip().lower()
+    if chosen not in ("auto", "pdflatex", "xelatex", "lualatex"):
+        raise ValueError(f"Unsupported engine: {engine!r}")
+    if chosen == "auto":
+        header_head = "\n".join(ln for ln in new_flat.splitlines()[:120] if not ln.lstrip().startswith("%"))
+        chosen = "xelatex" if re.search(r"\\usepackage(?:\[[^\]]*\])?\{(?:xeCJK|fontspec)\}", header_head) else "pdflatex"
+
+    bin_path = shutil.which(chosen)
+    if not bin_path:
+        return {"ok": False, "error": f"未在系统 PATH 中找到编译器 `{chosen}`。"}
+
+    t0 = time.monotonic()
+    diff_engine = "python-latex-diff"
+    stats = {"added_words": 0, "deleted_words": 0, "changed_blocks": 0}
+
+    with tempfile.TemporaryDirectory(prefix="chengmen_diff_") as td:
+        tmp_dir = Path(td)
+        old_file = tmp_dir / "old_flat.tex"
+        new_file = tmp_dir / "new_flat.tex"
+        diff_file = tmp_dir / "diff_build.tex"
+        old_file.write_text(old_flat, encoding="utf-8")
+        new_file.write_text(new_flat, encoding="utf-8")
+
+        ld_bin = _latexdiff_is_healthy()
+        used_ld = False
+        if ld_bin:
+            try:
+                ldp = subprocess.run(
+                    [ld_bin, "--encoding=utf8", "--math-markup=coarse", str(old_file), str(new_file)],
+                    cwd=str(tmp_dir),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=25,
+                )
+                if ldp.returncode == 0 and "\\begin{document}" in (ldp.stdout or ""):
+                    diff_file.write_text(ldp.stdout, encoding="utf-8")
+                    diff_engine = "latexdiff"
+                    used_ld = True
+                    _, stats = build_python_latex_diff(old_flat, new_flat)
+            except Exception:
+                used_ld = False
+
+        if not used_ld:
+            diff_tex, stats = build_python_latex_diff(old_flat, new_flat)
+            diff_file.write_text(diff_tex, encoding="utf-8")
+
+        # Copy prebuilt .bbl if present so citations resolve immediately without extra bibtex delay
+        orig_bbl = work_dir / f"{root_p.stem}.bbl"
+        if orig_bbl.is_file():
+            try:
+                shutil.copy2(orig_bbl, tmp_dir / "diff_build.bbl")
+            except OSError:
+                pass
+        # Copy .bib files for fallback bibtex if needed
+        for bf in work_dir.glob("*.bib"):
+            try:
+                shutil.copy2(bf, tmp_dir / bf.name)
+            except OSError:
+                pass
+
+        # Hardened TeX environment pointing TEXINPUTS/BSTINPUTS at manuscript dir so figures & styles resolve
+        env = dict(os.environ)
+        sep = os.pathsep
+        tex_prefix = f"{work_dir}{os.sep}//{sep}{work_dir}{sep}"
+        env["TEXINPUTS"] = tex_prefix + env.get("TEXINPUTS", "")
+        env["BSTINPUTS"] = tex_prefix + env.get("BSTINPUTS", "")
+        env["BIBINPUTS"] = tex_prefix + env.get("BIBINPUTS", "")
+
+        cmd = [bin_path, "-no-shell-escape", "-interaction=nonstopmode", "diff_build.tex"]
+        proc_rc = 0
+        log_tail = ""
+        try:
+            for pass_idx in range(2):
+                cp = subprocess.run(
+                    cmd,
+                    cwd=str(tmp_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=55,
+                )
+                proc_rc = cp.returncode
+                log_p = tmp_dir / "diff_build.log"
+                log_txt = log_p.read_text(encoding="utf-8", errors="replace") if log_p.is_file() else (cp.stdout or "")
+                log_tail = "\n".join(log_txt.splitlines()[-45:])
+                if pass_idx == 0 and not (tmp_dir / "diff_build.bbl").is_file():
+                    bib_bin = shutil.which("bibtex")
+                    if bib_bin and (tmp_dir / "diff_build.aux").is_file():
+                        aux_txt = (tmp_dir / "diff_build.aux").read_text(encoding="utf-8", errors="replace")
+                        if "\\bibdata{" in aux_txt:
+                            subprocess.run(
+                                [bib_bin, "diff_build"],
+                                cwd=str(tmp_dir),
+                                env=env,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                timeout=20,
+                            )
+                if pass_idx == 0 and proc_rc != 0 and not (tmp_dir / "diff_build.pdf").is_file():
+                    break
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"{chosen} 编译 Diff PDF 超时（>55s）。", "diff_engine": diff_engine}
+
+        built_pdf = tmp_dir / "diff_build.pdf"
+        if not built_pdf.is_file():
+            return {
+                "ok": False,
+                "error": f"Diff PDF 生成失败（{chosen} rc={proc_rc}）。",
+                "diff_engine": diff_engine,
+                "log_tail": log_tail,
+            }
+
+        out_pdf = diff_pdf_path_for(p)
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built_pdf, out_pdf)
+
+    page_count = 0
+    with pymupdf.open(str(out_pdf)) as doc:
+        page_count = len(doc)
+
+    elapsed = round(time.monotonic() - t0, 2)
+    return {
+        "ok": True,
+        "diff_pdf_path": str(out_pdf.resolve()),
+        "diff_pdf_name": out_pdf.name,
+        "rev_a": ra,
+        "rev_b": rb,
+        "engine": chosen,
+        "diff_engine": diff_engine,
+        "page_count": page_count,
+        "elapsed_sec": elapsed,
+        "added_words": stats["added_words"],
+        "deleted_words": stats["deleted_words"],
+        "changed_blocks": stats["changed_blocks"],
+        "returncode": proc_rc,
+    }

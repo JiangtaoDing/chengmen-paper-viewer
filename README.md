@@ -10,7 +10,15 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Key Features / 核心特性
 
-1. **TeXPage-Grade Local LaTeX IDE, In-Card Inline Editor, Bidirectional SyncTeX & Built-in Git Sync (New in v0.5.0)**
+1. **Multi-User Real-Time OT, TeXPage-Style Async Drafts, Review Comments, Git History & Visual Diff PDF (New in v0.6.0)**
+   - **Threaded Review Comments (`💬 批注`)**: Anchor review threads to any paragraph card, selected PDF text, or LaTeX line range (`.paper_viewer/<stem>.comments.json`); supports replies, resolve/reopen, Markdown export, and 1-click **`✨ 交 AI 按批注修改`**.
+   - **Git Version History Timeline & Lock-Aware Rollback (`🕒 历史`)**: Browse recent commits, inspect colorized commit or revision-to-revision code diffs, and safely roll back any single `.tex` chapter (automatically refusing overwrite if locked paragraphs exist in that file).
+   - **Visual Track-Changes Diff PDF (`📑 生成审阅 Diff PDF`)**: Two-tier engine (`latexdiff` when healthy + pure-Python LaTeX-aware word-level fallback working out-of-the-box without Perl/`ulem.sty`) that flattens `\input` sub-files across any two Git revisions (or `HEAD` vs `WORKTREE`) and renders the red/blue Track-Changes Diff PDF directly in the left vector viewer.
+   - **Self-Hosted Zero-Dependency Multi-User Collab Server (`collab_server/`) & `🌐 协同` Panel**:
+     - Pure Node.js RFC 6455 WebSocket + TP1-convergent Jupiter/TextOp Operational Transformation (OT) for real-time multi-author co-editing, live presence chips (click to jump to a peer's line), and live comment/PDF update broadcasts.
+     - **TeXPage-Style Async Personal Draft + 3-Way Merge**: Work in an isolated personal draft branch, compile a private preview PDF without touching the shared manuscript, and commit via automatic pure-JS 3-way merge (with `<<<<<<< / ======= / >>>>>>>` conflict detection when lines overlap).
+     - **4-Role Room RBAC & Hardened Compilation Sandbox**: Cryptographic invite links for `owner` / `editor` / `commenter` / `viewer`, strict path confinement, `-no-shell-escape` + `openin_any=p` / `openout_any=p`, and production `Dockerfile` + `docker-compose.yml` + `Caddyfile.example` (plus `--sandbox docker` `--network=none` container compile isolation).
+2. **TeXPage-Grade Local LaTeX IDE, In-Card Inline Editor, Bidirectional SyncTeX & Built-in Git Sync (v0.5.0)**
    - **Pro Self-Contained LaTeX Editor (Zero CDN)**: Real-time syntax highlighting (`%` comments, sectioning, `\begin/\end`, `\cite/\cref/\ref/\label`, macros, `$...$` math, `.bib` fields), active-line highlight, balanced bracket matching, inline Find & Replace (`Ctrl+F` / `Ctrl+H`), and context-aware autocomplete (`Ctrl+Space` or automatic for `\cite{`, `\cref{`/`\ref{`, `\begin{`, `\includegraphics{`, and project macros).
    - **In-Card Inline Heading & Prose Editor (`中文对照` 卡片内就地直改)**: Click **`📝 改英文`** on any Chinese companion card to expand an inline editor right inside that card—keeping the PDF and Chinese translation visible side-by-side! Automatically extracts `\section`/`\subsection`/`\subsubsection`/`\paragraph`/`\icmltitle` into a dedicated single-line title input box, clips trailing table/figure LaTeX noise (with 1-click **`展开全段`**), and saves/recompiles (`Ctrl+S` / `Ctrl+Enter`) in place.
    - **Modular Project File Tree & Figure Asset Manager**: Collapsible left file tree grouped by `.tex`, `.bib`, styles (`.sty`/`.cls`/`.bst`), and `figures/` assets; supports editing non-`.tex` text files, creating/renaming unlocked files, uploading figures (button or drag-and-drop), and inline thumbnail preview (including `.pdf` figures) with 1-click `\includegraphics` insertion.
@@ -68,7 +76,7 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
   - `open_paper` — open or jump to a paper/paragraph (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, all optional).
   - `list_paper_locks` — inspect locked sections and lock mode.
   - `sync_paper_companion` — audit PDF region & `.tex` span alignment for `*_zh.json`.
-  - App-only tools (`app_select_paper`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
+  - App-only tools (`app_select_paper`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_get_diff_page_svg`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
 - **Built-in `PreToolUse` Lock Guard** (`hooks.json`), **Workspace Rules** (`rules/AGENTS.md`), and **Agent Skill** (`skills/chengmen-paper-viewer/SKILL.md`).
 
 > **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the MCP server. To rebuild `mcp_app/dist/mcp_bridge.js` after editing `mcp_app/bridge.mjs`, run `cd mcp_app && npm install && npm run build`.
@@ -79,19 +87,21 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
 
 | Path | Description |
 |---|---|
-| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.4.1) |
+| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.6.0) |
 | `mcp_config.json` | MCP server registration (`chengmen_viewer` over stdio) |
 | `hooks.json` | Bundled Antigravity `PreToolUse` paragraph-lock hook |
 | `sidecars/paper_viewer/` | Native Antigravity UI Sidecar (`sidecar.json`, `server.mjs`, `sidecar_bridge.js`) |
+| `collab_server/` | Zero-dependency Node.js multi-user live OT + async draft server, sandbox compiler, Dockerfile & Compose bundle |
 | `mcp_server.py` | Zero-extra-dependency MCP JSON-RPC 2.0 stdio server + `ui://chengmen/viewer.html` resource |
 | `mcp_app/` | Official `@modelcontextprotocol/ext-apps` bridge source & prebuilt `dist/mcp_bridge.js` |
-| `paper_viewer.py` | Dual-mode vector-SVG viewer + in-place `.tex` editor & compiler engine |
+| `paper_viewer.py` | Dual-mode vector-SVG viewer + in-place `.tex` editor, SyncTeX & compiler engine |
+| `paper_collab.py` | Threaded review comments, Git history & lock-aware rollback, and 2-tier Track-Changes Diff PDF engine |
 | `paper_lock.py` | Paragraph/section lock engine + `PreToolUse` hook guard (Antigravity & Claude Code) |
 | `assets/logo.svg` | 128×128 high-contrast plugin icon |
 | `rules/AGENTS.md` | Bundled Antigravity workspace rules |
 | `skills/chengmen-paper-viewer/SKILL.md` | Bundled Antigravity plugin skill |
 | `skill/bilingual-paper-workflow/SKILL.md` | Standalone agent skill prompt for non-plugin setups |
-| `tests/` | Automated unit & Node-VM integration test suite (`56` tests) |
+| `tests/` | Automated Python unittest & Node-VM + live WebSocket OT/Draft test suites (`77` tests total) |
 | `start_viewer.ps1` | Windows PowerShell launcher with pre-flight path/port/Python checks |
 | `zh_template.json` | Starter schema for a new paper's bilingual companion JSON |
 | `requirements.txt` | Python dependencies (`pymupdf>=1.24.0,<2.0`) |

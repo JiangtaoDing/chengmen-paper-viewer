@@ -1,0 +1,32 @@
+services:
+  chengmen-collab:
+    build:
+      context: ..
+      dockerfile: collab_server/Dockerfile
+    image: chengmen-paper-collab:0.6.0
+    container_name: chengmen-paper-collab
+    restart: unless-stopped
+    ports:
+      - "${CHENGMEN_PORT:-8790}:8790"
+    environment:
+      CHENGMEN_COLLAB_HOST: "0.0.0.0"
+      CHENGMEN_COLLAB_PORT: "8790"
+      CHENGMEN_COLLAB_DATA_DIR: "/data"
+      CHENGMEN_COMPILE_SANDBOX: "local"
+      # Set a strong random token in .env before exposing to a lab network or VPS
+      CHENGMEN_ADMIN_TOKEN: "${CHENGMEN_ADMIN_TOKEN:-change-me-in-production}"
+    volumes:
+      # Mount your papers directory (each subfolder or PDF becomes an isolated room)
+      - "${PAPERS_DIR:-./papers}:/papers:rw"
+      # Persist room tokens and worker state across container restarts
+      - chengmen_collab_data:/data
+    # Container-level hardening
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 2g
+
+volumes:
+  chengmen_collab_data:
