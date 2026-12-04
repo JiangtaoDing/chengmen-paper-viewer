@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.6.3")
+        self.assertEqual(pj["version"], "0.6.4")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -1150,6 +1150,101 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 })
                 self.assertFalse(r2["result"]["isError"])
                 self.assertFalse(r2["result"]["structuredContent"]["running"])
+
+    def test_stdio_concurrent_dispatch_not_blocked_by_slow_proxy(self) -> None:
+        """Verify a hung/slow app_collab_proxy NEVER blocks resources/read (GET /) or ping in stdio server."""
+        import socket
+        import threading
+        import time
+
+        # Start a local TCP blackhole server that accepts TCP but stalls for 4s before replying
+        stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stall_srv.bind(("127.0.0.1", 0))
+        stall_srv.listen(4)
+        stall_port = stall_srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def _accept_and_stall() -> None:
+            stall_srv.settimeout(0.5)
+            conns: list[socket.socket] = []
+            try:
+                while not stop_ev.is_set():
+                    try:
+                        c, _ = stall_srv.accept()
+                        conns.append(c)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+            finally:
+                for c in conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+        t_stall = threading.Thread(target=_accept_and_stall, daemon=True)
+        t_stall.start()
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(REPO_ROOT / "mcp_server.py"), "--data-dir", td],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                # 1. Send slow proxy call (timeout=3s against stalled socket)
+                req_slow = {
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": {
+                        "name": "app_collab_proxy",
+                        "arguments": {
+                            "url": f"http://127.0.0.1:{stall_port}/r/demo/api/relay",
+                            "method": "POST",
+                            "payload": {"action": "poll"},
+                            "timeout": 3,
+                        },
+                    },
+                }
+                # 2. Immediately send resources/read (GET /) & ping right behind it!
+                req_html = {
+                    "jsonrpc": "2.0", "id": 102, "method": "resources/read",
+                    "params": {"uri": "ui://chengmen/viewer.html"},
+                }
+                req_ping = {"jsonrpc": "2.0", "id": 103, "method": "ping"}
+
+                t0 = time.monotonic()
+                proc.stdin.write(json.dumps(req_slow) + "\n")
+                proc.stdin.write(json.dumps(req_html) + "\n")
+                proc.stdin.write(json.dumps(req_ping) + "\n")
+                proc.stdin.flush()
+
+                # First two responses MUST be id 102 (HTML) and id 103 (ping) in < 1.5s — NOT waiting 3s for id 101!
+                first = json.loads(proc.stdout.readline())
+                second = json.loads(proc.stdout.readline())
+                dt_fast = time.monotonic() - t0
+                self.assertEqual({first["id"], second["id"]}, {102, 103})
+                self.assertLess(dt_fast, 1.8, f"Fast UI RPCs were blocked by slow proxy ({dt_fast:.2f}s)")
+
+                # Third response is the timed-out slow proxy returning cleanly with ok=False
+                third = json.loads(proc.stdout.readline())
+                self.assertEqual(third["id"], 101)
+                self.assertFalse(third["result"]["structuredContent"]["ok"])
+            finally:
+                stop_ev.set()
+                try:
+                    stall_srv.close()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.wait(timeout=8)
 
 
 if __name__ == "__main__":

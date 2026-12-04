@@ -1245,6 +1245,29 @@ class LanRoomManager:
                 else (Path.home() / ".chengmen_collab_server")
             )
             store_dir.mkdir(parents=True, exist_ok=True)
+            pid_file = store_dir / "lan_server.pid"
+
+            # Clean up any stale orphaned collab_server PID recorded by a previous hot-reloaded worker
+            if pid_file.is_file():
+                try:
+                    old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    if old_pid > 0 and old_pid != os.getpid():
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(old_pid), "/F"],
+                                capture_output=True,
+                                timeout=3,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
+                        else:
+                            os.kill(old_pid, 15)
+                        time.sleep(0.25)
+                except Exception:
+                    pass
+                try:
+                    pid_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
             cmd = [
                 node_bin,
@@ -1254,6 +1277,7 @@ class LanRoomManager:
                 "--port", str(req_port),
                 "--auto-port",
                 "--json-ready",
+                "--parent-pid", str(os.getpid()),
                 "--data-dir", str(store_dir),
             ]
             env = os.environ.copy()
@@ -1322,6 +1346,10 @@ class LanRoomManager:
                 return {"ok": False, "running": False, "error": f"局域网协同服务启动失败: {detail}"}
 
             self._proc = proc
+            try:
+                pid_file.write_text(str(proc.pid), encoding="utf-8")
+            except Exception:
+                pass
             self._host = bind_host
             self._port = int(ready_data.get("port") or req_port)
             self._admin_token = str(ready_data.get("adminToken") or "")
@@ -1404,6 +1432,64 @@ def _is_lan_or_loopback_host(host: str) -> bool:
     return False
 
 
+_PROXY_POOL_LOCK = threading.Lock()
+_PROXY_CONN_POOL: dict[tuple[str, str, int], list[tuple[float, http.client.HTTPConnection]]] = {}
+_PROXY_POOL_MAX_PER_KEY = 4
+_PROXY_POOL_TTL_SEC = 25.0
+
+
+def _borrow_keepalive_conn(
+    scheme: str,
+    host: str,
+    port: int,
+    connect_timeout: float,
+) -> tuple[http.client.HTTPConnection, bool]:
+    """Borrow an idle HTTP(S) keep-alive connection or establish a fresh one with a fast TCP connect timeout."""
+    key = (scheme, host, port)
+    now = time.monotonic()
+    with _PROXY_POOL_LOCK:
+        bucket = _PROXY_CONN_POOL.get(key)
+        while bucket:
+            ts, conn = bucket.pop()
+            if (now - ts) <= _PROXY_POOL_TTL_SEC and conn.sock is not None:
+                return conn, True
+            try:
+                conn.close()
+            except Exception:
+                pass
+    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=connect_timeout)
+    conn.connect()
+    return conn, False
+
+
+def _return_keepalive_conn(scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+    key = (scheme, host, port)
+    with _PROXY_POOL_LOCK:
+        bucket = _PROXY_CONN_POOL.setdefault(key, [])
+        if len(bucket) >= _PROXY_POOL_MAX_PER_KEY:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        bucket.append((time.monotonic(), conn))
+
+
+def _close_all_proxy_conns() -> None:
+    with _PROXY_POOL_LOCK:
+        for bucket in _PROXY_CONN_POOL.values():
+            for _ts, conn in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        _PROXY_CONN_POOL.clear()
+
+
+atexit.register(_close_all_proxy_conns)
+
+
 def collab_http_proxy(
     target_url: str,
     *,
@@ -1412,7 +1498,8 @@ def collab_http_proxy(
     payload: dict[str, Any] | None = None,
     timeout: float = 25.0,
 ) -> dict[str, Any]:
-    """Strictly scoped HTTP relay for HTTPS webviews talking to local/LAN HTTP collab rooms."""
+    """Strictly scoped HTTP Keep-Alive relay with fast TCP connect timeout for HTTPS webviews."""
+    import socket
     import urllib.error
     import urllib.request
 
@@ -1427,7 +1514,10 @@ def collab_http_proxy(
     if meth not in ("GET", "POST"):
         raise ValueError(f"Unsupported method: {meth!r}")
 
-    headers: dict[str, str] = {"Accept": "application/json"}
+    read_timeout = max(2.0, min(float(timeout or 25.0), 120.0))
+    connect_timeout = min(4.5, read_timeout)
+
+    headers: dict[str, str] = {"Accept": "application/json", "Connection": "keep-alive"}
     if token:
         headers["X-Collab-Token"] = str(token).strip()
     body_bytes: bytes | None = None
@@ -1435,14 +1525,88 @@ def collab_http_proxy(
         headers["Content-Type"] = "application/json"
         body_bytes = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
 
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path_qs = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+
+    # Fast direct Keep-Alive connection pool for LAN / Tailscale / loopback hosts
+    # (avoids system proxy hijacking AND cuts TCP handshakes to zero across high-RTT DERP links)
+    if _is_lan_or_loopback_host(host):
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn: http.client.HTTPConnection | None = None
+            reused = False
+            try:
+                conn, reused = _borrow_keepalive_conn(parsed.scheme, host, port, connect_timeout)
+                if conn.sock is not None:
+                    conn.sock.settimeout(read_timeout)
+                conn.request(meth, path_qs, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                status_code = resp.status
+                keep_open = (resp.getheader("Connection") or "").lower() != "close"
+                if keep_open and not resp.will_close:
+                    _return_keepalive_conn(parsed.scheme, host, port, conn)
+                else:
+                    conn.close()
+                try:
+                    data = json.loads(raw) if raw.strip() else {}
+                except Exception:
+                    data = {"ok": False, "error": raw[:300] or f"HTTP {status_code}"}
+                if 200 <= status_code < 300:
+                    return {"ok": True, "status": status_code, "data": data}
+                return {"ok": False, "status": status_code, "data": data, "error": str(data.get("error") or f"HTTP {status_code}")}
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                last_exc = exc
+                if reused and attempt == 0:
+                    continue
+                break
+            except ConnectionRefusedError:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return {
+                    "ok": False,
+                    "status": 0,
+                    "data": {},
+                    "error": f"连接被拒绝：房主 {host}:{port} 未开启协同房间或端口已变更",
+                }
+            except (TimeoutError, socket.timeout) as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if reused and attempt == 0:
+                    last_exc = exc
+                    continue
+                return {
+                    "ok": False,
+                    "status": 0,
+                    "data": {},
+                    "error": f"连接超时 ({connect_timeout:g}s)：无法连通 {host}:{port}（请检查房主是否开房、防火墙是否放行端口 {port} 或网络/Tailscale 是否畅通）",
+                }
+            except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                last_exc = exc
+                break
+        return {"ok": False, "status": 0, "data": {}, "error": f"无法连接协同房间 ({host}:{port}): {last_exc}"}
+
+    # Public/domain collab servers: standard opener with connect/read timeout
     req = urllib.request.Request(raw_url, data=body_bytes, headers=headers, method=meth)
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if _is_lan_or_loopback_host(parsed.hostname or "")
-        else urllib.request.build_opener()
-    )
     try:
-        with opener.open(req, timeout=max(2.0, min(float(timeout or 25.0), 120.0))) as resp:
+        with urllib.request.urlopen(req, timeout=read_timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip() else {}
             return {"ok": True, "status": resp.status, "data": data}

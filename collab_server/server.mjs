@@ -297,6 +297,7 @@ export async function startCollabServer({
   port = parseInt(process.env.CHENGMEN_COLLAB_PORT || '8790', 10),
   autoPort = false,
   jsonReady = false,
+  parentPid = 0,
   pdfPath = '',
   paperDir = '',
   roomId = '',
@@ -523,7 +524,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.6.1',
+        version: '0.6.4',
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',
@@ -1066,7 +1067,21 @@ export async function startCollabServer({
     await listenOn(port);
   } catch (err) {
     if (autoPort && err && err.code === 'EADDRINUSE' && port !== 0) {
-      await listenOn(0);
+      // Try a small deterministic nearby range (e.g. 8791..8799) before falling back to random port 0
+      let bound = false;
+      const maxProbe = Math.min(65535, port + 9);
+      for (let cand = port + 1; cand <= maxProbe; cand++) {
+        try {
+          await listenOn(cand);
+          bound = true;
+          break;
+        } catch (e2) {
+          if (!e2 || e2.code !== 'EADDRINUSE') throw e2;
+        }
+      }
+      if (!bound) {
+        await listenOn(0);
+      }
     } else {
       throw err;
     }
@@ -1119,7 +1134,27 @@ export async function startCollabServer({
     }
   }
 
+  let parentWatchTimer = null;
+  if (Number.isInteger(parentPid) && parentPid > 0) {
+    parentWatchTimer = setInterval(() => {
+      try {
+        process.kill(parentPid, 0);
+      } catch (e) {
+        if (e && e.code === 'ESRCH') {
+          clearInterval(parentWatchTimer);
+          parentWatchTimer = null;
+          close().finally(() => process.exit(0));
+        }
+      }
+    }, 3000);
+    if (typeof parentWatchTimer.unref === 'function') parentWatchTimer.unref();
+  }
+
   async function close() {
+    if (parentWatchTimer) {
+      clearInterval(parentWatchTimer);
+      parentWatchTimer = null;
+    }
     clearInterval(relayReaper);
     relayClients.clear();
     for (const eng of engines.values()) eng.flushAll();
@@ -1152,6 +1187,7 @@ function parseCliArgs(argv) {
     else if (a === '--port' && argv[i + 1]) opts.port = parseInt(argv[++i], 10);
     else if (a === '--auto-port') opts.autoPort = true;
     else if (a === '--json-ready') { opts.jsonReady = true; opts.quiet = true; }
+    else if (a === '--parent-pid' && argv[i + 1]) opts.parentPid = parseInt(argv[++i], 10);
     else if (a === '--pdf' && argv[i + 1]) opts.pdfPath = argv[++i];
     else if (a === '--paper-dir' && argv[i + 1]) opts.paperDir = argv[++i];
     else if (a === '--room' && argv[i + 1]) opts.roomId = argv[++i];

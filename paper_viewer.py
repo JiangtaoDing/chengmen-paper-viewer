@@ -14108,7 +14108,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function scheduleNextPoll() {
       if (pollTimer) clearTimeout(pollTimer);
-      const intervalMs = IS_MCP_APP ? 3000 : 1500;
+      const isRemote = Boolean(typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl);
+      const intervalMs = isRemote ? 12000 : (IS_MCP_APP ? 3000 : 1500);
       pollTimer = setTimeout(async () => {
         if (!document.hidden && (!IS_MCP_APP || currentPdfPath || currentFile)) {
           await Promise.all([loadMeta(true, true), loadZh(true)]);
@@ -15022,7 +15023,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.reconnectTimer = null;
       }
       if (collabState.relayPollTimer) {
-        clearInterval(collabState.relayPollTimer);
+        clearTimeout(collabState.relayPollTimer);
         collabState.relayPollTimer = null;
       }
       if (collabState.transport === 'relay' && collabState.clientId && collabState.apiBase) {
@@ -15173,28 +15174,52 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabUpdateUi();
         if (currentTex && currentTex.available) collabJoinActiveFile();
 
-        let polling = false;
-        collabState.relayPollTimer = setInterval(async () => {
-          if (polling || document.hidden || !collabState.connected || collabState.transport !== 'relay') return;
-          polling = true;
-          try {
-            const p = await collabProxyRequest(collabState.apiBase + '/relay', {
-              method: 'POST',
-              payload: { action: 'poll', clientId: collabState.clientId },
-              timeout: 10,
-            });
-            if (p && p.expired) {
-              disconnectCollabRoom(false);
+        let consecutiveFails = 0;
+        const scheduleRelayPoll = (delayMs) => {
+          if (!collabState.connected || collabState.transport !== 'relay') return;
+          collabState.relayPollTimer = setTimeout(async () => {
+            collabState.relayPollTimer = null;
+            if (!collabState.connected || collabState.transport !== 'relay') return;
+            if (document.hidden) {
+              scheduleRelayPoll(1200);
               return;
             }
-            if (p && Array.isArray(p.messages)) {
-              for (const m of p.messages) collabHandleServerMsg(m);
+            const t0 = Date.now();
+            try {
+              const p = await collabProxyRequest(collabState.apiBase + '/relay', {
+                method: 'POST',
+                payload: { action: 'poll', clientId: collabState.clientId },
+                timeout: 8,
+              });
+              if (p && p.expired) {
+                disconnectCollabRoom(false);
+                showToast('协同会话已过期，请重新加入房间');
+                return;
+              }
+              if (p && p.ok === false && !Array.isArray(p.messages)) {
+                consecutiveFails += 1;
+              } else {
+                consecutiveFails = 0;
+                if (p && Array.isArray(p.messages)) {
+                  for (const m of p.messages) collabHandleServerMsg(m);
+                }
+              }
+            } catch (_) {
+              consecutiveFails += 1;
             }
-          } catch (_) {
-          } finally {
-            polling = false;
-          }
-        }, 450);
+            if (consecutiveFails >= 4) {
+              disconnectCollabRoom(true);
+              showToast('⚠ 与房主协同通道连续超时，已自动停止轮询（请确认房主房间在线后重连）');
+              return;
+            }
+            const rtt = Date.now() - t0;
+            const nextDelay = consecutiveFails > 0
+              ? 1800
+              : (rtt > 350 ? Math.min(2200, Math.max(1200, Math.round(rtt * 1.5))) : 500);
+            scheduleRelayPoll(nextDelay);
+          }, delayMs);
+        };
+        scheduleRelayPoll(500);
       } catch (err) {
         collabState.connecting = false;
         collabState.connected = false;

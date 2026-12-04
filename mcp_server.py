@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import OrderedDict
+import concurrent.futures
 import gzip
 import hashlib
 import json
@@ -37,7 +38,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.6.3"
+SERVER_VERSION = "0.6.4"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -716,6 +717,7 @@ class ChengmenMcpServer:
         self.store = StateStore(data_dir)
         self._svg_chunk_lock = threading.RLock()
         self._svg_chunk_cache: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
+        self._stdout_lock = threading.Lock()
 
     # ---- Path & companion resolution helpers ----
 
@@ -1867,23 +1869,52 @@ class ChengmenMcpServer:
     def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
-    def serve_stdio(self) -> int:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                resp = self._jsonrpc_error(None, -32700, f"Parse error: {exc}")
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
-                sys.stdout.flush()
-                continue
+    def _write_jsonrpc(self, resp: dict[str, Any] | None) -> None:
+        if resp is None:
+            return
+        line = json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self._stdout_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
 
-            resp = self.handle_message(msg)
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
-                sys.stdout.flush()
+    def serve_stdio(self) -> int:
+        # Three-lane concurrency prevents slow remote proxies or LaTeX compiles from ever
+        # blocking `resources/read` (GET /), `ping`, or local UI responsiveness:
+        #   - Lane 0 (main thread): fast protocol control & `resources/read`
+        #   - Lane 1 (local_pool): local PDF/SVG/TeX/compile/LAN room tools
+        #   - Lane 2 (proxy_pool): remote `app_collab_proxy` calls (isolated from local tools)
+        local_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="cm-local")
+        proxy_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="cm-proxy")
+
+        def _run_async(msg_obj: dict[str, Any]) -> None:
+            try:
+                resp = self.handle_message(msg_obj)
+            except Exception as exc:
+                _log(f"Async RPC dispatch error: {type(exc).__name__}: {exc}")
+                resp = self._jsonrpc_error(msg_obj.get("id"), -32603, f"Internal error: {exc}")
+            self._write_jsonrpc(resp)
+
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    self._write_jsonrpc(self._jsonrpc_error(None, -32700, f"Parse error: {exc}"))
+                    continue
+
+                if isinstance(msg, dict) and msg.get("method") == "tools/call":
+                    params = msg.get("params")
+                    tname = params.get("name") if isinstance(params, dict) else ""
+                    pool = proxy_pool if tname == "app_collab_proxy" else local_pool
+                    pool.submit(_run_async, msg)
+                else:
+                    self._write_jsonrpc(self.handle_message(msg))
+        finally:
+            local_pool.shutdown(wait=True)
+            proxy_pool.shutdown(wait=True)
         return 0
 
 
