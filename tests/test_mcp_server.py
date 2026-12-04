@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.6.0")
+        self.assertEqual(pj["version"], "0.6.1")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -190,7 +190,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "app_select_paper", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
-                "app_comments", "app_git_history", "app_build_diff_pdf", "app_get_diff_page_svg",
+                "app_comments", "app_git_history", "app_build_diff_pdf", "app_get_diff_page_svg", "app_lan_room",
                 "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
                 "app_update_locks", "app_get_state", "app_save_state",
             }
@@ -1040,6 +1040,54 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 self.assertFalse(r_svg["result"]["isError"])
                 sc_svg = r_svg["result"]["structuredContent"]
                 self.assertTrue(bool(sc_svg.get("svg") or sc_svg.get("svg_gz_b64")))
+
+    def test_phase3_one_click_lan_room_start_status_stop(self) -> None:
+        import shutil
+        import urllib.request
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir(parents=True)
+            pdf, _tex, _zh = _make_sample_paper(pdir, use_paper_viewer_dir=True)
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
+            })
+            try:
+                r0 = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "app_lan_room", "arguments": {"action": "status"}},
+                })
+                self.assertFalse(r0["result"]["isError"])
+                self.assertFalse(r0["result"]["structuredContent"]["running"])
+
+                r1 = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "app_lan_room", "arguments": {"action": "start", "port": 0, "host": "127.0.0.1"}},
+                })
+                self.assertFalse(r1["result"]["isError"], r1)
+                sc1 = r1["result"]["structuredContent"]
+                self.assertTrue(sc1["running"])
+                self.assertGreater(sc1["port"], 0)
+                self.assertTrue(sc1["local_ws_url"].startswith("ws://127.0.0.1:"))
+                self.assertIn("editor", sc1["invite_links"])
+
+                # Direct loopback fetch bypassing any host HTTP proxy
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                local_link = sc1["links_by_ip"]["127.0.0.1"]["editor"]
+                with opener.open(local_link, timeout=8) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("window.__CHENGMEN_COLLAB__", resp.read().decode("utf-8"))
+            finally:
+                r2 = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "app_lan_room", "arguments": {"action": "stop"}},
+                })
+                self.assertFalse(r2["result"]["isError"])
+                self.assertFalse(r2["result"]["structuredContent"]["running"])
 
 
 if __name__ == "__main__":

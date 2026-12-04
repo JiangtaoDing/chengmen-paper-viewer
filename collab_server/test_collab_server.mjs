@@ -315,10 +315,18 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     const room = srv.initialRooms[0];
     const base = srv.baseUrl;
 
-    // 1. Health check & Room HTML page
+    // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.6.0');
+    assert.equal(health.version, '0.6.1');
+    assert.ok(Array.isArray(health.lanIps));
+
+    const corsResp = await fetch(`${base}/r/demo/api/draft`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://127.0.0.1:18788' },
+    });
+    assert.equal(corsResp.status, 204);
+    assert.equal(corsResp.headers.get('access-control-allow-origin'), 'http://127.0.0.1:18788');
 
     const badRoomResp = await fetch(`${base}/r/demo?token=bad`);
     assert.equal(badRoomResp.status, 403);

@@ -37,7 +37,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -632,6 +632,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "file": {"type": "string"},
             },
             "required": ["page_idx"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_lan_room",
+        "title": "Start/Stop One-Click LAN Collab Room (App)",
+        "description": "Start, query, or stop a local LAN multi-user collaboration room (collab_server/server.mjs) for the active manuscript with auto-detected LAN IPv4 invite links.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "start", "stop"]},
+                "port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "host": {"type": "string", "enum": ["0.0.0.0", "127.0.0.1"]},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
         "_meta": _APP_ONLY_META,
@@ -1554,6 +1572,35 @@ class ChengmenMcpServer:
             structured,
         )
 
+    def _tool_app_lan_room(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").strip().lower()
+        port_raw = args.get("port", 8790)
+        port = int(port_raw) if isinstance(port_raw, int) and not isinstance(port_raw, bool) else 8790
+        host = str(args.get("host") or "0.0.0.0").strip()
+        pdf_path = None
+        if action != "stop":
+            try:
+                pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=(action == "status"))
+            except Exception:
+                if action == "start":
+                    raise
+                pdf_path = None
+        res = paper_viewer.manage_lan_room_for(
+            pdf_path,
+            action=action,
+            port=port,
+            host=host,
+            data_dir=self.store.data_dir / "lan_collab",
+        )
+        if not res.get("ok"):
+            return self._tool_err(str(res.get("error") or "LAN room operation failed"))
+        summary = (
+            f"LAN collab room running on {res.get('primary_ip')}:{res.get('port')} (room={res.get('room_id')})"
+            if res.get("running")
+            else "LAN collab room is stopped"
+        )
+        return self._tool_ok(summary, res)
+
     def _tool_app_get_page_png(self, args: dict[str, Any]) -> dict[str, Any]:
         page_idx = args.get("page_idx")
         if isinstance(page_idx, bool) or not isinstance(page_idx, int) or page_idx < 0:
@@ -1753,6 +1800,7 @@ class ChengmenMcpServer:
                     "app_git_history": self._tool_app_git_history,
                     "app_build_diff_pdf": self._tool_app_build_diff_pdf,
                     "app_get_diff_page_svg": self._tool_app_get_diff_page_svg,
+                    "app_lan_room": self._tool_app_lan_room,
                     "app_get_page_svg": self._tool_app_get_page_svg,
                     "app_get_page_png": self._tool_app_get_page_png,
                     "app_get_text_layer": self._tool_app_get_text_layer,

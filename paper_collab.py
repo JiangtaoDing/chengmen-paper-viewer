@@ -1053,3 +1053,323 @@ def build_diff_pdf_for(
         "changed_blocks": stats["changed_blocks"],
         "returncode": proc_rc,
     }
+
+
+# =============================================================================
+# 4. One-Click LAN Collab Room Manager (spawns & manages collab_server/server.mjs)
+# =============================================================================
+
+import atexit  # noqa: E402
+import http.client  # noqa: E402
+import queue  # noqa: E402
+import sys  # noqa: E402
+import urllib.parse  # noqa: E402
+
+
+def _build_links_by_ip(
+    room_id: str,
+    tokens: dict[str, str],
+    port: int,
+    lan_ips: list[dict[str, Any]],
+) -> dict[str, dict[str, str]]:
+    rid_q = urllib.parse.quote(room_id, safe="")
+    out: dict[str, dict[str, str]] = {}
+    ips = [str(x.get("ip") or "").strip() for x in (lan_ips or []) if isinstance(x, dict)]
+    if "127.0.0.1" not in ips:
+        ips.append("127.0.0.1")
+    for ip in ips:
+        if not ip:
+            continue
+        base = f"http://{ip}:{port}/r/{rid_q}"
+        out[ip] = {
+            role: f"{base}?token={tok}"
+            for role, tok in (tokens or {}).items()
+            if isinstance(tok, str) and tok
+        }
+    return out
+
+
+def _firewall_hint_for(port: int) -> str:
+    if os.name == "nt":
+        return (
+            f'netsh advfirewall firewall add rule name="Chengmen Collab {port}" '
+            f"dir=in action=allow protocol=TCP localport={port}"
+        )
+    return f"sudo ufw allow {port}/tcp"
+
+
+class LanRoomManager:
+    """Thread-safe lifecycle manager for a local one-click LAN collab_server instance."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._port: int = 0
+        self._host: str = "0.0.0.0"
+        self._admin_token: str = ""
+        self._primary_ip: str = "127.0.0.1"
+        self._lan_ips: list[dict[str, Any]] = []
+        self._sandbox_mode: str = "local"
+        self._rooms: dict[str, dict[str, Any]] = {}  # abs_pdf_str -> room info
+        self._active_pdf: str = ""
+
+    def _is_alive_locked(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _reset_locked(self) -> None:
+        self._proc = None
+        self._port = 0
+        self._admin_token = ""
+        self._rooms.clear()
+        self._active_pdf = ""
+
+    def _format_room_payload_locked(self, pdf_key: str) -> dict[str, Any]:
+        room = self._rooms.get(pdf_key) or (
+            self._rooms.get(self._active_pdf) if self._active_pdf else None
+        )
+        if not room and self._rooms:
+            room = next(iter(self._rooms.values()))
+        links_by_ip = (
+            _build_links_by_ip(
+                str(room.get("roomId") or ""),
+                room.get("tokens") or {},
+                self._port,
+                self._lan_ips,
+            )
+            if room
+            else {}
+        )
+        primary_links = links_by_ip.get(self._primary_ip) or links_by_ip.get("127.0.0.1") or {}
+        room_id = str(room.get("roomId") or "") if room else ""
+        rid_q = urllib.parse.quote(room_id, safe="") if room_id else ""
+        owner_tok = str((room.get("tokens") or {}).get("owner") or "") if room else ""
+        return {
+            "ok": True,
+            "running": True,
+            "host": self._host,
+            "port": self._port,
+            "sandbox_mode": self._sandbox_mode,
+            "primary_ip": self._primary_ip,
+            "lan_ips": list(self._lan_ips),
+            "room_id": room_id,
+            "room_title": str(room.get("title") or room_id) if room else "",
+            "pdf_path": str(room.get("pdfPath") or "") if room else "",
+            "invite_links": primary_links,
+            "links_by_ip": links_by_ip,
+            "local_ws_url": f"ws://127.0.0.1:{self._port}/r/{rid_q}/ws" if rid_q else "",
+            "local_api_base": f"http://127.0.0.1:{self._port}/r/{rid_q}/api" if rid_q else "",
+            "owner_token": owner_tok,
+            "role": "owner",
+            "firewall_cmd": _firewall_hint_for(self._port),
+        }
+
+    def status(self, pdf_path: Path | str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if not self._is_alive_locked():
+                self._reset_locked()
+                return {
+                    "ok": True,
+                    "running": False,
+                    "port": 8790,
+                    "primary_ip": "",
+                    "lan_ips": [],
+                }
+            pdf_key = str(Path(pdf_path).resolve()) if pdf_path else self._active_pdf
+            return self._format_room_payload_locked(pdf_key)
+
+    def _register_room_on_running_locked(self, abs_pdf: Path) -> dict[str, Any]:
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=10)
+        try:
+            body = json.dumps({"pdfPath": str(abs_pdf)}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/rooms",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Admin-Token": self._admin_token,
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if resp.status != 200 or not data.get("ok"):
+                raise RuntimeError(data.get("error") or f"Failed to create room (HTTP {resp.status})")
+            if isinstance(data.get("lanIps"), list):
+                self._lan_ips = data["lanIps"]
+            if data.get("primaryIp"):
+                self._primary_ip = str(data["primaryIp"])
+            room_obj = dict(data.get("room") or {})
+            room_obj["tokens"] = dict(data.get("tokens") or {})
+            pdf_key = str(abs_pdf)
+            self._rooms[pdf_key] = room_obj
+            self._active_pdf = pdf_key
+            return self._format_room_payload_locked(pdf_key)
+        finally:
+            conn.close()
+
+    def start(
+        self,
+        pdf_path: Path | str,
+        *,
+        port: int = 8790,
+        host: str = "0.0.0.0",
+        data_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
+        abs_pdf = Path(pdf_path).resolve()
+        if not abs_pdf.is_file():
+            raise FileNotFoundError(f"PDF not found: {abs_pdf}")
+        bind_host = host if host in ("0.0.0.0", "127.0.0.1") else "0.0.0.0"
+        req_port = int(port) if isinstance(port, int) and not isinstance(port, bool) and 0 <= port <= 65535 else 8790
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return {"ok": False, "running": False, "error": "未找到 Node.js (node)，请先安装 Node 18+ 后再一键开房。"}
+
+        server_mjs = Path(__file__).resolve().parent / "collab_server" / "server.mjs"
+        if not server_mjs.is_file():
+            return {"ok": False, "running": False, "error": f"未找到协同服务端脚本: {server_mjs}"}
+
+        with self._lock:
+            if self._is_alive_locked():
+                pdf_key = str(abs_pdf)
+                if pdf_key in self._rooms:
+                    self._active_pdf = pdf_key
+                    return self._format_room_payload_locked(pdf_key)
+                return self._register_room_on_running_locked(abs_pdf)
+
+            self._reset_locked()
+            store_dir = (
+                Path(data_dir).resolve()
+                if data_dir
+                else (Path.home() / ".chengmen_collab_server")
+            )
+            store_dir.mkdir(parents=True, exist_ok=True)
+
+            cmd = [
+                node_bin,
+                str(server_mjs),
+                "--pdf", str(abs_pdf),
+                "--host", bind_host,
+                "--port", str(req_port),
+                "--auto-port",
+                "--json-ready",
+                "--data-dir", str(store_dir),
+            ]
+            env = os.environ.copy()
+            env["CHENGMEN_PYTHON"] = sys.executable
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(server_mjs.parent.parent),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+
+            ready_q: queue.Queue[tuple[str, str]] = queue.Queue()
+
+            def _drain_stream(stream: Any, tag: str) -> None:
+                try:
+                    for ln in iter(stream.readline, ""):
+                        if tag == "out" and ln.startswith("__CHENGMEN_READY__:"):
+                            ready_q.put(("ready", ln[len("__CHENGMEN_READY__:"):].strip()))
+                        elif tag == "err" and ln.strip():
+                            ready_q.put(("err", ln.strip()))
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_drain_stream, args=(proc.stdout, "out"), daemon=True).start()
+            threading.Thread(target=_drain_stream, args=(proc.stderr, "err"), daemon=True).start()
+
+            deadline = time.monotonic() + 15.0
+            ready_data: dict[str, Any] | None = None
+            err_lines: list[str] = []
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                rem = max(0.05, min(0.25, deadline - time.monotonic()))
+                try:
+                    kind, payload = ready_q.get(timeout=rem)
+                    if kind == "ready":
+                        ready_data = json.loads(payload)
+                        break
+                    if kind == "err":
+                        err_lines.append(payload)
+                except queue.Empty:
+                    continue
+
+            if not ready_data or not ready_data.get("ready"):
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                detail = "; ".join(err_lines[-4:]) or f"exit_code={proc.poll()}"
+                return {"ok": False, "running": False, "error": f"局域网协同服务启动失败: {detail}"}
+
+            self._proc = proc
+            self._host = bind_host
+            self._port = int(ready_data.get("port") or req_port)
+            self._admin_token = str(ready_data.get("adminToken") or "")
+            self._primary_ip = str(ready_data.get("primaryIp") or "127.0.0.1")
+            self._lan_ips = list(ready_data.get("lanIps") or [])
+            self._sandbox_mode = str(ready_data.get("sandboxMode") or "local")
+            room_obj = ready_data.get("room")
+            if isinstance(room_obj, dict):
+                pdf_key = str(abs_pdf)
+                self._rooms[pdf_key] = room_obj
+                self._active_pdf = pdf_key
+            return self._format_room_payload_locked(str(abs_pdf))
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            self._reset_locked()
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return {"ok": True, "running": False}
+
+
+_LAN_ROOM_MGR = LanRoomManager()
+atexit.register(_LAN_ROOM_MGR.stop)
+
+
+def manage_lan_room(
+    pdf_path: Path | str | None = None,
+    *,
+    action: str = "status",
+    port: int = 8790,
+    host: str = "0.0.0.0",
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    act = (action or "status").strip().lower()
+    if act == "status":
+        return _LAN_ROOM_MGR.status(pdf_path)
+    if act == "start":
+        if not pdf_path:
+            return {"ok": False, "running": False, "error": "请先打开一篇论文 PDF 再点击一键开房。"}
+        return _LAN_ROOM_MGR.start(pdf_path, port=port, host=host, data_dir=data_dir)
+    if act == "stop":
+        return _LAN_ROOM_MGR.stop()
+    raise ValueError(f"Unsupported lan_room action: {action!r}")

@@ -2675,12 +2675,16 @@ class TestPhase2And3CollaborationSuite(unittest.TestCase):
             'id="historyViewWrap"',
             'id="collabMenuBtn"',
             'id="collabPopover"',
+            'id="collabLanStartBtn"',
+            'id="collabLanStopBtn"',
+            'id="collabLanIpSelect"',
             'id="texCollabStrip"',
             'id="texDraftBanner"',
             "function collabTransformOps(",
             "function collabCompileDraftPreview(",
             "function collabMergeCommitDraft(",
             "function connectCollabRoom(",
+            "async function callLanRoomApi(",
         ):
             self.assertIn(marker, html)
         self.assertNotIn("scrollIntoView", html)

@@ -10,7 +10,8 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Key Features / 核心特性
 
-1. **Multi-User Real-Time OT, TeXPage-Style Async Drafts, Review Comments, Git History & Visual Diff PDF (New in v0.6.0)**
+1. **One-Click Lab LAN Room, Multi-User Real-Time OT, TeXPage-Style Async Drafts, Review Comments, Git History & Visual Diff PDF (New in v0.6.1)**
+   - **1-Click Lab LAN Room (`🌐 协同` → `🏠 一键开房`)**: Spin up a local LAN multi-user room directly from the toolbar with zero terminal commands; automatically detects your real lab LAN IPv4 (Ethernet/Wi-Fi) and Tailscale/ZeroTier VPN IP while filtering out virtual/proxy adapters, auto-connects you as `OWNER`, and generates 1-click copyable `Editor` / `Commenter` / `Viewer` invite links (plus 1-click Windows Firewall allow command).
    - **Threaded Review Comments (`💬 批注`)**: Anchor review threads to any paragraph card, selected PDF text, or LaTeX line range (`.paper_viewer/<stem>.comments.json`); supports replies, resolve/reopen, Markdown export, and 1-click **`✨ 交 AI 按批注修改`**.
    - **Git Version History Timeline & Lock-Aware Rollback (`🕒 历史`)**: Browse recent commits, inspect colorized commit or revision-to-revision code diffs, and safely roll back any single `.tex` chapter (automatically refusing overwrite if locked paragraphs exist in that file).
    - **Visual Track-Changes Diff PDF (`📑 生成审阅 Diff PDF`)**: Two-tier engine (`latexdiff` when healthy + pure-Python LaTeX-aware word-level fallback working out-of-the-box without Perl/`ulem.sty`) that flattens `\input` sub-files across any two Git revisions (or `HEAD` vs `WORKTREE`) and renders the red/blue Track-Changes Diff PDF directly in the left vector viewer.

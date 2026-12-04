@@ -3439,6 +3439,23 @@ def render_diff_pdf_page_svg_for(pdf_path: Path, page_idx: int) -> str:
     return render_page_svg_for(dp, int(page_idx))
 
 
+def manage_lan_room_for(
+    pdf_path: Path | None = None,
+    *,
+    action: str = "status",
+    port: int = 8790,
+    host: str = "0.0.0.0",
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    return _require_collab().manage_lan_room(
+        pdf_path,
+        action=action,
+        port=port,
+        host=host,
+        data_dir=data_dir,
+    )
+
+
 def render_viewer_html(
     *,
     mode: str = "http",
@@ -5526,6 +5543,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border: 1px solid var(--border);
       border-radius: 4px;
     }
+    .collab-lan-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: rgba(34, 197, 94, 0.08);
+      border: 1px solid rgba(34, 197, 94, 0.30);
+    }
+    .collab-lan-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .collab-lan-port {
+      width: 64px;
+      height: 25px;
+      font-size: 11px;
+      padding: 0 6px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .collab-lan-url-preview {
+      width: 100%;
+      box-sizing: border-box;
+      height: 24px;
+      font-size: 10.5px;
+      padding: 0 6px;
+      background: var(--bg);
+      color: var(--accent);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
     .tex-collab-strip {
       display: none;
       align-items: center;
@@ -5916,7 +5970,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
               </span>
               <span id="collabRoleBadge" class="collab-role-badge" style="display:none;">VIEWER</span>
             </div>
-            <div id="collabRoomMeta" class="muted" style="font-size:10.5px;">启动 collab_server/server.mjs 后，可将邀请链接粘贴到下方接入多人实时协同或异步草稿模式。</div>
+            <div id="collabRoomMeta" class="muted" style="font-size:10.5px;">同实验室局域网可直接点下方「🏠 一键局域网开房」，或粘贴他人分享的邀请链接加入。</div>
+            <div id="collabLanBox" class="collab-lan-box">
+              <div class="collab-lan-row">
+                <span id="collabLanStatus" style="font-weight:600;font-size:11px;flex:1;">🏠 局域网一键开房</span>
+                <input id="collabLanPortInput" class="collab-lan-port" type="number" min="1024" max="65535" value="8790" title="局域网协同监听端口（默认 8790）" />
+                <button id="collabLanStartBtn" class="tex-compile-btn" style="height:25px;font-size:11px;padding:0 10px;white-space:nowrap;">🏠 一键开房</button>
+                <button id="collabLanStopBtn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;border-color:rgba(239,68,68,0.5);color:#fca5a5;">⏹ 关房</button>
+              </div>
+              <div id="collabLanActivePanel" style="display:none;flex-direction:column;gap:5px;">
+                <div class="collab-lan-row">
+                  <span class="muted" style="font-size:10.5px;white-space:nowrap;">局域网地址:</span>
+                  <select id="collabLanIpSelect" style="flex:1;height:23px;font-size:11px;"></select>
+                </div>
+                <input id="collabLanEditorPreview" class="collab-lan-url-preview" type="text" readonly title="发给同实验室合作者的编辑链接（点击自动全选）" />
+                <div class="collab-lan-row" style="justify-content:space-between;">
+                  <span class="muted" style="font-size:10px;">若同学连不上，需放行本机端口：</span>
+                  <button id="collabLanFwBtn" style="height:20px;font-size:10px;padding:0 6px;white-space:nowrap;">📋 复制防火墙命令</button>
+                </div>
+              </div>
+            </div>
             <div id="collabOnlineSection" style="display:none;flex-direction:column;gap:7px;">
               <div class="collab-mode-seg">
                 <button id="collabModeLiveBtn" class="active" title="所有修改通过 OT 实时同步到全员屏幕">⚡ 实时同屏</button>
@@ -14920,7 +14993,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           collabState.color = msg.color || collabState.color;
           collabState.sandboxMode = msg.sandboxMode || collabState.sandboxMode;
           collabState.members = Array.isArray(msg.members) ? msg.members : [];
-          if (msg.inviteLinks) collabState.inviteLinks = msg.inviteLinks;
+          if (msg.inviteLinks && !(lanRoomState && lanRoomState.running && lanRoomState.links_by_ip)) {
+            collabState.inviteLinks = msg.inviteLinks;
+          }
           collabUpdateUi();
           if (currentTex && currentTex.available) collabJoinActiveFile();
         } else if (type === 'presence') {
@@ -15035,6 +15110,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabPopover.classList.toggle('open', opening);
         if (opening) {
           collabUpdateUi();
+          if (typeof refreshLanRoomStatus === 'function') refreshLanRoomStatus();
           positionPopoverBelow(collabMenuBtn, collabPopover);
         }
       };
@@ -15091,6 +15167,244 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           apiBase: `${parsed.origin}/r/${encodeURIComponent(rid)}/api`,
           user: collabState.user,
         });
+      };
+    }
+
+    // ---- One-Click Local LAN Collab Room Controller ----
+    const collabLanBox = document.getElementById('collabLanBox');
+    const collabLanStatus = document.getElementById('collabLanStatus');
+    const collabLanPortInput = document.getElementById('collabLanPortInput');
+    const collabLanStartBtn = document.getElementById('collabLanStartBtn');
+    const collabLanStopBtn = document.getElementById('collabLanStopBtn');
+    const collabLanActivePanel = document.getElementById('collabLanActivePanel');
+    const collabLanIpSelect = document.getElementById('collabLanIpSelect');
+    const collabLanEditorPreview = document.getElementById('collabLanEditorPreview');
+    const collabLanFwBtn = document.getElementById('collabLanFwBtn');
+
+    const lanRoomState = {
+      running: false,
+      busy: false,
+      port: 8790,
+      primaryIp: '',
+      selectedIp: '',
+      lanIps: [],
+      links_by_ip: null,
+      firewallCmd: '',
+      roomId: '',
+    };
+
+    if (collabLanBox && window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) {
+      collabLanBox.style.display = 'none';
+    }
+
+    async function callLanRoomApi(action, extra = {}) {
+      if (IS_MCP_APP) {
+        if (!MCP_BRIDGE) throw new Error('MCP bridge unavailable');
+        return await MCP_BRIDGE.callTool(
+          'app_lan_room',
+          {
+            action,
+            port: extra.port !== undefined ? extra.port : undefined,
+            host: extra.host || undefined,
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+          },
+          10,
+        );
+      }
+      if (action === 'status') {
+        const qs = currentFile ? ('?file=' + encodeURIComponent(currentFile)) : '';
+        const resp = await fetch('/api/lan_room' + qs, { cache: 'no-store' });
+        return await resp.json();
+      }
+      const resp = await fetch('/api/lan_room', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Viewer-Token': VIEWER_TOKEN,
+        },
+        body: JSON.stringify({
+          action,
+          file: currentFile || undefined,
+          port: extra.port || 8790,
+          host: extra.host || '0.0.0.0',
+        }),
+      });
+      return await resp.json();
+    }
+
+    function applyLanSelectedIpLinks() {
+      if (!lanRoomState.running || !lanRoomState.links_by_ip) return;
+      const ip = lanRoomState.selectedIp || lanRoomState.primaryIp || '127.0.0.1';
+      const links = lanRoomState.links_by_ip[ip] || lanRoomState.links_by_ip[lanRoomState.primaryIp] || {};
+      collabState.inviteLinks = links;
+      if (collabLanEditorPreview) {
+        collabLanEditorPreview.value = links.editor || links.viewer || '';
+      }
+      collabUpdateUi();
+    }
+
+    function renderLanRoomPanel() {
+      if (!collabLanBox || (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl)) return;
+      if (collabLanStatus) {
+        collabLanStatus.textContent = lanRoomState.running
+          ? `🟢 局域网房间已开 · 端口 ${lanRoomState.port}`
+          : (lanRoomState.busy ? '⏳ 正在启动局域网房间...' : '🏠 局域网一键开房');
+      }
+      if (collabLanStartBtn) {
+        collabLanStartBtn.style.display = lanRoomState.running ? 'none' : 'inline-flex';
+        collabLanStartBtn.disabled = lanRoomState.busy;
+      }
+      if (collabLanStopBtn) {
+        collabLanStopBtn.style.display = lanRoomState.running ? 'inline-flex' : 'none';
+        collabLanStopBtn.disabled = lanRoomState.busy;
+      }
+      if (collabLanPortInput) {
+        collabLanPortInput.style.display = lanRoomState.running ? 'none' : 'inline-block';
+        collabLanPortInput.disabled = lanRoomState.busy;
+      }
+      if (collabLanActivePanel) {
+        collabLanActivePanel.style.display = lanRoomState.running ? 'flex' : 'none';
+      }
+      if (lanRoomState.running && collabLanIpSelect) {
+        collabLanIpSelect.textContent = '';
+        const list = Array.isArray(lanRoomState.lanIps) && lanRoomState.lanIps.length
+          ? lanRoomState.lanIps
+          : [{ ip: lanRoomState.primaryIp || '127.0.0.1', label: '本机 (127.0.0.1)' }];
+        for (const item of list) {
+          const opt = document.createElement('option');
+          opt.value = item.ip;
+          opt.textContent = `${item.ip} · ${item.label || item.iface || 'LAN'}`;
+          collabLanIpSelect.appendChild(opt);
+        }
+        if (lanRoomState.selectedIp && list.some((x) => x.ip === lanRoomState.selectedIp)) {
+          collabLanIpSelect.value = lanRoomState.selectedIp;
+        } else {
+          lanRoomState.selectedIp = list[0].ip;
+          collabLanIpSelect.value = lanRoomState.selectedIp;
+        }
+      }
+    }
+
+    function applyLanStatusPayload(res) {
+      if (!res || !res.running) {
+        lanRoomState.running = false;
+        lanRoomState.links_by_ip = null;
+        renderLanRoomPanel();
+        return;
+      }
+      lanRoomState.running = true;
+      lanRoomState.port = Number(res.port) || 8790;
+      lanRoomState.primaryIp = res.primary_ip || '127.0.0.1';
+      lanRoomState.lanIps = Array.isArray(res.lan_ips) ? res.lan_ips : [];
+      lanRoomState.links_by_ip = res.links_by_ip || null;
+      lanRoomState.firewallCmd = res.firewall_cmd || '';
+      lanRoomState.roomId = res.room_id || '';
+      if (!lanRoomState.selectedIp || !(lanRoomState.links_by_ip && lanRoomState.links_by_ip[lanRoomState.selectedIp])) {
+        lanRoomState.selectedIp = lanRoomState.primaryIp;
+      }
+      renderLanRoomPanel();
+      applyLanSelectedIpLinks();
+    }
+
+    async function refreshLanRoomStatus() {
+      if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
+      try {
+        const res = await callLanRoomApi('status');
+        applyLanStatusPayload(res);
+      } catch (_) {}
+    }
+
+    if (collabLanStartBtn) {
+      collabLanStartBtn.onclick = async () => {
+        if (lanRoomState.busy) return;
+        const portVal = parseInt(collabLanPortInput && collabLanPortInput.value ? collabLanPortInput.value : '8790', 10);
+        const port = (Number.isFinite(portVal) && portVal >= 1024 && portVal <= 65535) ? portVal : 8790;
+        lanRoomState.busy = true;
+        renderLanRoomPanel();
+        try {
+          const res = await callLanRoomApi('start', { port, host: '0.0.0.0' });
+          if (!res || !res.ok || !res.running) {
+            showToast('一键开房失败: ' + (res?.error || 'unknown error'));
+            return;
+          }
+          applyLanStatusPayload(res);
+          if (res.local_ws_url && res.owner_token) {
+            const nick = (collabJoinNickInput && collabJoinNickInput.value.trim()) || collabState.user || 'Owner';
+            collabState.user = nick.slice(0, 40);
+            safeStorageSet('chengmen_collab_nick', collabState.user);
+            if (collabNickInput) collabNickInput.value = collabState.user;
+            const ip = lanRoomState.selectedIp || lanRoomState.primaryIp;
+            const lanLinks = (res.links_by_ip && res.links_by_ip[ip]) || res.invite_links || {};
+            connectCollabRoom({
+              roomId: res.room_id,
+              roomTitle: res.room_title || res.room_id,
+              role: 'owner',
+              token: res.owner_token,
+              wsUrl: res.local_ws_url,
+              apiBase: res.local_api_base || '',
+              sandboxMode: res.sandbox_mode || 'local',
+              inviteLinks: lanLinks,
+              user: collabState.user,
+            });
+          }
+          showToast(`🏠 局域网房间已开启 (${res.primary_ip}:${res.port})，点击下方按钮复制编辑链接发给合作者！`);
+        } catch (e) {
+          showToast('一键开房异常: ' + (e?.message || e));
+        } finally {
+          lanRoomState.busy = false;
+          renderLanRoomPanel();
+        }
+      };
+    }
+
+    if (collabLanStopBtn) {
+      collabLanStopBtn.onclick = async () => {
+        if (lanRoomState.busy) return;
+        lanRoomState.busy = true;
+        renderLanRoomPanel();
+        try {
+          disconnectCollabRoom(true);
+          await callLanRoomApi('stop');
+          lanRoomState.running = false;
+          lanRoomState.links_by_ip = null;
+          collabState.inviteLinks = {};
+          collabUpdateUi();
+          showToast('⏹ 已关闭局域网协同房间');
+        } catch (e) {
+          showToast('关闭房间失败: ' + (e?.message || e));
+        } finally {
+          lanRoomState.busy = false;
+          renderLanRoomPanel();
+        }
+      };
+    }
+
+    if (collabLanIpSelect) {
+      collabLanIpSelect.addEventListener('change', () => {
+        lanRoomState.selectedIp = collabLanIpSelect.value;
+        applyLanSelectedIpLinks();
+        showToast(`已切换邀请地址至 ${lanRoomState.selectedIp}`);
+      });
+    }
+
+    if (collabLanEditorPreview) {
+      collabLanEditorPreview.addEventListener('click', () => {
+        collabLanEditorPreview.select();
+      });
+    }
+
+    if (collabLanFwBtn) {
+      collabLanFwBtn.onclick = async () => {
+        const cmd = lanRoomState.firewallCmd || `netsh advfirewall firewall add rule name="Chengmen Collab ${lanRoomState.port}" dir=in action=allow protocol=TCP localport=${lanRoomState.port}`;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(cmd);
+            showToast('已复制防火墙放行命令（在管理员 PowerShell 中粘贴运行即可）');
+            return;
+          }
+        } catch (_) {}
+        showToast(cmd);
       };
     }
 
@@ -15166,8 +15480,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             f"default-src 'self'; "
             f"script-src 'nonce-{nonce}'; "
             f"style-src 'self' 'unsafe-inline'; "
-            f"img-src 'self' data:; "
-            f"connect-src 'self'; "
+            f"img-src 'self' data: blob:; "
+            f"connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; "
             f"object-src 'none'; "
             f"base-uri 'none'; "
             f"frame-ancestors 'self'"
@@ -15271,6 +15585,13 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 pdf_path = resolve_pdf(file_param)
                 data = get_diff_pdf_meta_for(pdf_path)
                 self._send_json(200, data)
+            elif parsed.path == "/api/lan_room":
+                try:
+                    pdf_path = resolve_pdf(file_param)
+                except Exception:
+                    pdf_path = None
+                data = manage_lan_room_for(pdf_path, action="status")
+                self._send_json(200, data)
             elif parsed.path.startswith("/api/diff_pdf/page/") and parsed.path.endswith(".svg"):
                 idx_str = parsed.path[len("/api/diff_pdf/page/"):-len(".svg")]
                 try:
@@ -15326,7 +15647,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/lan_room"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -15474,6 +15795,21 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     engine=str(payload.get("engine") or "auto"),
                     explicit_zh=EXPLICIT_ZH_PATH,
                     default_file=DEFAULT_FILE or None,
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/lan_room":
+                act = str(payload.get("action") or "status").strip().lower()
+                try:
+                    pdf_path = resolve_pdf(file_param) if act != "stop" else None
+                except Exception:
+                    pdf_path = None
+                out = manage_lan_room_for(
+                    pdf_path,
+                    action=act,
+                    port=int(payload.get("port") or 8790),
+                    host=str(payload.get("host") or "0.0.0.0"),
                 )
                 self._send_json(200, out)
                 return

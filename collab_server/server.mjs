@@ -18,7 +18,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,80 @@ function sendJson(res, status, obj) {
     'Content-Length': String(buf.length),
   });
   res.end(buf);
+}
+
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const VIRTUAL_IFACE_RE = /(vethernet|vmware|vmnet|virtualbox|vbox|hyper-v|wsl|docker|br-|veth|meta|clash|mihomo|sing-box|utun|wintun|loopback|isatap|teredo)/i;
+const MESH_VPN_IFACE_RE = /(tailscale|zerotier|wireguard|headscale)/i;
+const PHYSICAL_LAN_IFACE_RE = /(以太网|ethernet|wlan|wi-fi|wifi|^en\d+$|^eth\d+$|^ens\d|^enp\d|^wlp\d)/i;
+
+function isPrivateLanIpv4(ip) {
+  if (/^10\./.test(ip)) return true;
+  if (/^192\.168\./.test(ip)) return true;
+  const m172 = ip.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = parseInt(m172[1], 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function isCgnatMeshIpv4(ip) {
+  const m = ip.match(/^100\.(\d+)\./);
+  if (!m) return false;
+  const second = parseInt(m[1], 10);
+  return second >= 64 && second <= 127;
+}
+
+/**
+ * Detect reachable LAN & Mesh-VPN IPv4 addresses on this machine,
+ * ranking real lab Ethernet/Wi-Fi first, Tailscale/ZeroTier second,
+ * and filtering out proxy fake-IP (198.18.x.x) and VMware/Hyper-V virtual NICs.
+ */
+export function detectLanAddresses() {
+  const ifaces = networkInterfaces();
+  const candidates = [];
+  const seen = new Set();
+
+  for (const [name, list] of Object.entries(ifaces || {})) {
+    for (const info of list || []) {
+      const fam = typeof info.family === 'string' ? info.family : (info.family === 4 ? 'IPv4' : '');
+      if (fam !== 'IPv4' || info.internal || !info.address) continue;
+      const ip = String(info.address).trim();
+      if (!ip || seen.has(ip)) continue;
+      // Skip APIPA (169.254.x.x) and Clash/Mihomo fake-IP benchmark range (198.18.0.0/15)
+      if (/^169\.254\./.test(ip) || /^198\.(18|19)\./.test(ip)) continue;
+      seen.add(ip);
+
+      const isMesh = MESH_VPN_IFACE_RE.test(name) || isCgnatMeshIpv4(ip);
+      const isVirtual = !isMesh && VIRTUAL_IFACE_RE.test(name);
+      if (isVirtual) continue;
+
+      let priority = 30;
+      let kind = 'lan';
+      let label = name;
+      if (PHYSICAL_LAN_IFACE_RE.test(name) && isPrivateLanIpv4(ip)) {
+        priority = 10;
+        kind = 'lan';
+        label = `${name} (局域网)`;
+      } else if (isMesh) {
+        priority = 20;
+        kind = 'vpn';
+        label = `${name} (组网/VPN)`;
+      } else if (isPrivateLanIpv4(ip)) {
+        priority = 25;
+        kind = 'lan';
+        label = `${name} (局域网)`;
+      } else {
+        priority = 40;
+        kind = 'other';
+      }
+      candidates.push({ ip, iface: name, kind, label, priority });
+    }
+  }
+
+  candidates.sort((a, b) => (a.priority - b.priority) || a.ip.localeCompare(b.ip));
+  return candidates.map(({ ip, iface, kind, label }) => ({ ip, iface, kind, label }));
 }
 
 function readBody(req, limitBytes = 12 * 1024 * 1024) {
@@ -221,6 +295,8 @@ class PythonMcpWorker {
 export async function startCollabServer({
   host = process.env.CHENGMEN_COLLAB_HOST || '127.0.0.1',
   port = parseInt(process.env.CHENGMEN_COLLAB_PORT || '8790', 10),
+  autoPort = false,
+  jsonReady = false,
   pdfPath = '',
   paperDir = '',
   roomId = '',
@@ -314,14 +390,32 @@ export async function startCollabServer({
     const reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
     const pathname = reqUrl.pathname;
 
+    // Loopback-only CORS so local Antigravity Sidecar (127.0.0.1:18788) can call
+    // draft/preview endpoints on a local LAN room (127.0.0.1:8790) seamlessly.
+    const reqOrigin = String(req.headers.origin || '').trim();
+    if (reqOrigin && LOOPBACK_ORIGIN_RE.test(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Collab-Token, X-Admin-Token, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    }
+
     // ---- Health check ----
     if (req.method === 'GET' && pathname === '/healthz') {
+      const lanIps = detectLanAddresses();
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.6.0',
+        version: '0.6.1',
         sandboxMode,
         roomCount: registry.rooms.size,
+        primaryIp: lanIps[0]?.ip || '127.0.0.1',
+        lanIps,
       });
       return;
     }
@@ -364,11 +458,20 @@ export async function startCollabServer({
             roomId: String(data.roomId || ''),
             title: String(data.title || ''),
           });
-          const origin = buildRequestOrigin(req, host, httpServer.address()?.port || port);
+          const actualP = httpServer.address()?.port || port;
+          const lanIps = detectLanAddresses();
+          const primaryIp = lanIps[0]?.ip || '127.0.0.1';
+          const lanOrigin = `http://${primaryIp}:${actualP}`;
+          const origin = buildRequestOrigin(req, host, actualP);
           sendJson(res, 200, {
             ok: true,
+            port: actualP,
+            primaryIp,
+            lanIps,
             room: { roomId: room.roomId, title: room.title, pdfPath: room.pdfPath },
-            inviteLinks: registry.buildInviteLinks(room, origin, 'owner'),
+            tokens: room.tokens,
+            inviteLinks: registry.buildInviteLinks(room, host === '0.0.0.0' ? lanOrigin : origin, 'owner'),
+            localInviteLinks: registry.buildInviteLinks(room, `http://127.0.0.1:${actualP}`, 'owner'),
           });
         } catch (err) {
           sendJson(res, 500, { ok: false, error: String(err?.message || err) });
@@ -853,24 +956,64 @@ export async function startCollabServer({
     },
   });
 
-  await new Promise((resolveListen, rejectListen) => {
-    httpServer.once('error', rejectListen);
-    httpServer.listen(port, host, () => {
-      httpServer.removeListener('error', rejectListen);
-      resolveListen();
+  const listenOn = (tryPort) =>
+    new Promise((resolveListen, rejectListen) => {
+      httpServer.once('error', rejectListen);
+      httpServer.listen(tryPort, host, () => {
+        httpServer.removeListener('error', rejectListen);
+        resolveListen();
+      });
     });
-  });
+
+  try {
+    await listenOn(port);
+  } catch (err) {
+    if (autoPort && err && err.code === 'EADDRINUSE' && port !== 0) {
+      await listenOn(0);
+    } else {
+      throw err;
+    }
+  }
 
   const addr = httpServer.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-  const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
-  const baseUrl = `http://${displayHost}:${actualPort}`;
+  const lanIps = detectLanAddresses();
+  const primaryIp = lanIps[0]?.ip || '127.0.0.1';
+  const displayHost = host === '0.0.0.0' ? primaryIp : host;
+  const baseUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${actualPort}`;
+  const lanBaseUrl = `http://${displayHost}:${actualPort}`;
 
-  if (!quiet) {
+  if (jsonReady) {
+    const primaryRoom = initialRooms[0] || null;
+    const readyPayload = {
+      ready: true,
+      host,
+      port: actualPort,
+      sandboxMode,
+      adminToken,
+      primaryIp,
+      lanIps,
+      room: primaryRoom
+        ? {
+            roomId: primaryRoom.roomId,
+            title: primaryRoom.title,
+            pdfPath: primaryRoom.pdfPath,
+            tokens: primaryRoom.tokens,
+            inviteLinks: registry.buildInviteLinks(primaryRoom, lanBaseUrl, 'owner'),
+            localWsUrl: `ws://127.0.0.1:${actualPort}/r/${encodeURIComponent(primaryRoom.roomId)}/ws`,
+            localApiBase: `http://127.0.0.1:${actualPort}/r/${encodeURIComponent(primaryRoom.roomId)}/api`,
+          }
+        : null,
+    };
+    process.stdout.write(`__CHENGMEN_READY__:${JSON.stringify(readyPayload)}\n`);
+  } else if (!quiet) {
     console.log(`[chengmen-collab] Server running at http://${host}:${actualPort} (sandbox=${sandboxMode})`);
+    if (lanIps.length) {
+      console.log(`[chengmen-collab] Detected LAN IPs: ${lanIps.map((x) => `${x.ip} (${x.label})`).join(', ')}`);
+    }
     console.log(`[chengmen-collab] Admin Token: ${adminToken}`);
     for (const room of initialRooms) {
-      const links = registry.buildInviteLinks(room, baseUrl, 'owner');
+      const links = registry.buildInviteLinks(room, lanBaseUrl, 'owner');
       console.log(`[chengmen-collab] Room '${room.roomId}' (${basename(room.pdfPath)}):`);
       console.log(`  Owner:     ${links.owner}`);
       console.log(`  Editor:    ${links.editor}`);
@@ -890,6 +1033,9 @@ export async function startCollabServer({
     httpServer,
     port: actualPort,
     baseUrl,
+    lanBaseUrl,
+    primaryIp,
+    lanIps,
     adminToken,
     registry,
     engines,
@@ -905,6 +1051,8 @@ function parseCliArgs(argv) {
     const a = argv[i];
     if (a === '--host' && argv[i + 1]) opts.host = argv[++i];
     else if (a === '--port' && argv[i + 1]) opts.port = parseInt(argv[++i], 10);
+    else if (a === '--auto-port') opts.autoPort = true;
+    else if (a === '--json-ready') { opts.jsonReady = true; opts.quiet = true; }
     else if (a === '--pdf' && argv[i + 1]) opts.pdfPath = argv[++i];
     else if (a === '--paper-dir' && argv[i + 1]) opts.paperDir = argv[++i];
     else if (a === '--room' && argv[i + 1]) opts.roomId = argv[++i];
