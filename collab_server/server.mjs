@@ -313,7 +313,119 @@ export async function startCollabServer({
 
   const registry = new RoomRegistry(absDataDir);
   const engines = new Map(); // roomId -> RoomCollabEngine
+  const relayClients = new Map(); // clientId -> { room, role, engine, client, ws, queue, lastSeen }
   const worker = new PythonMcpWorker({ pythonExe, dataDir: join(absDataDir, 'worker_data') });
+
+  const relayReaper = setInterval(() => {
+    const cutoff = Date.now() - 45_000;
+    for (const [cid, entry] of relayClients.entries()) {
+      if (entry.lastSeen < cutoff) {
+        relayClients.delete(cid);
+        entry.engine.removeClient(cid);
+        entry.engine.broadcast({ type: 'presence', members: entry.engine.listPresence() });
+      }
+    }
+  }, 15_000);
+  if (typeof relayReaper.unref === 'function') relayReaper.unref();
+
+  function dispatchCollabMsg({ room, role, engine, client, ws, msg }) {
+    const clientId = client.clientId;
+    const type = String(msg?.type || '');
+
+    if (type === 'ping') {
+      ws.send({ type: 'pong', ts: Date.now() });
+      return;
+    }
+
+    if (type === 'join_file') {
+      const rel = String(msg.file || '').trim();
+      if (!rel) return;
+      try {
+        const doc = engine.openDoc(rel);
+        engine.updatePresence(clientId, { file: doc.relPath });
+        const draftInfo = roleAtLeast(role, 'editor') ? engine.getDraft(client.user, doc.relPath) : null;
+        ws.send({
+          type: 'doc_init',
+          file: doc.relPath,
+          rev: doc.rev,
+          content: doc.content,
+          draft: draftInfo && draftInfo.hasDraft ? draftInfo : null,
+        });
+        engine.broadcast({ type: 'presence', members: engine.listPresence() });
+      } catch (err) {
+        ws.send({ type: 'error', message: String(err?.message || err) });
+      }
+      return;
+    }
+
+    if (type === 'op') {
+      if (!roleAtLeast(role, 'editor')) {
+        ws.send({ type: 'error', code: 403, message: `权限不足：当前角色 '${role}' 为只读/批注权限，无法实时修改源码` });
+        return;
+      }
+      const rel = String(msg.file || client.file || '').trim();
+      if (!rel || !Array.isArray(msg.op)) {
+        ws.send({ type: 'error', message: 'Malformed op message' });
+        return;
+      }
+      try {
+        const resObj = engine.applyClientOp(rel, Number(msg.baseRev), msg.op, {
+          clientId,
+          user: client.user,
+        });
+        if (!resObj.ok) {
+          ws.send({
+            type: 'doc_sync',
+            file: rel,
+            rev: resObj.rev,
+            content: resObj.content,
+            reason: resObj.error || 'Revision sync required',
+          });
+          return;
+        }
+        ws.send({ type: 'ack', file: resObj.relPath, rev: resObj.rev, seq: msg.seq ?? null });
+        if (!resObj.noop) {
+          engine.broadcast(
+            {
+              type: 'op',
+              file: resObj.relPath,
+              rev: resObj.rev,
+              op: resObj.op,
+              clientId,
+              user: client.user,
+            },
+            clientId,
+          );
+        }
+      } catch (err) {
+        ws.send({ type: 'error', message: String(err?.message || err) });
+      }
+      return;
+    }
+
+    if (type === 'cursor') {
+      engine.updatePresence(clientId, {
+        user: msg.user,
+        file: msg.file,
+        line: msg.line,
+        col: msg.col,
+        selStart: msg.selStart,
+        selEnd: msg.selEnd,
+        mode: msg.mode,
+      });
+      engine.broadcast({ type: 'presence', members: engine.listPresence() });
+      return;
+    }
+
+    if (type === 'flush') {
+      if (roleAtLeast(role, 'editor')) {
+        if (msg.file) engine.flushDoc(String(msg.file));
+        else engine.flushAll();
+        ws.send({ type: 'flushed', file: msg.file || '*' });
+      }
+      return;
+    }
+  }
 
   const getOrCreateEngine = (room) => {
     let eng = engines.get(room.roomId);
@@ -545,6 +657,85 @@ export async function startCollabServer({
           inviteLinks: registry.buildInviteLinks(room, origin, role),
           drafts: userKey ? engine.listDrafts(userKey) : [],
         });
+        return;
+      }
+
+      // 2b. HTTPS-safe HTTP Relay transport (/r/<roomId>/api/relay) for HTTPS webviews
+      if (req.method === 'POST' && subPath === '/api/relay') {
+        try {
+          const raw = await readBody(req, 4 * 1024 * 1024);
+          const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
+          const action = String(data.action || '').trim();
+
+          if (action === 'connect') {
+            const user = String(data.user || '').trim() || `User-${randomBytes(2).toString('hex')}`;
+            const clientId = `rly_${randomBytes(6).toString('hex')}`;
+            const queue = [];
+            const virtualWs = {
+              send(payload) {
+                try {
+                  const obj = typeof payload === 'string' ? JSON.parse(payload) : payload;
+                  if (queue.length < 512) queue.push(obj);
+                } catch {}
+              },
+              close() {},
+            };
+            const client = engine.addClient({ clientId, user, role, ws: virtualWs });
+            const entry = { room, role, engine, client, ws: virtualWs, queue, lastSeen: Date.now() };
+            relayClients.set(clientId, entry);
+            virtualWs.send({
+              type: 'welcome',
+              clientId,
+              roomId: room.roomId,
+              roomTitle: room.title,
+              role,
+              user: client.user,
+              color: client.color,
+              sandboxMode,
+              members: engine.listPresence(),
+              inviteLinks: registry.buildInviteLinks(room, origin, role),
+            });
+            engine.broadcast({ type: 'presence', members: engine.listPresence() }, clientId);
+            const messages = queue.splice(0, queue.length);
+            sendJson(res, 200, { ok: true, clientId, messages });
+            return;
+          }
+
+          const clientId = String(data.clientId || '').trim();
+          const entry = relayClients.get(clientId);
+          if (!entry || entry.room.roomId !== room.roomId) {
+            sendJson(res, 404, { ok: false, expired: true, error: 'Relay session expired; please reconnect' });
+            return;
+          }
+          entry.lastSeen = Date.now();
+
+          if (action === 'poll') {
+            const messages = entry.queue.splice(0, entry.queue.length);
+            sendJson(res, 200, { ok: true, messages });
+            return;
+          }
+          if (action === 'send') {
+            const msgs = Array.isArray(data.messages) ? data.messages : (data.msg ? [data.msg] : []);
+            for (const m of msgs) {
+              if (m && typeof m === 'object') {
+                dispatchCollabMsg({ room, role, engine, client: entry.client, ws: entry.ws, msg: m });
+              }
+            }
+            const outMsgs = entry.queue.splice(0, entry.queue.length);
+            sendJson(res, 200, { ok: true, messages: outMsgs });
+            return;
+          }
+          if (action === 'disconnect') {
+            relayClients.delete(clientId);
+            engine.removeClient(clientId);
+            engine.broadcast({ type: 'presence', members: engine.listPresence() });
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          sendJson(res, 400, { ok: false, error: `Unknown relay action: ${action}` });
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        }
         return;
       }
 
@@ -852,101 +1043,7 @@ export async function startCollabServer({
           ws.send({ type: 'error', message: 'Invalid JSON frame' });
           return;
         }
-        const type = String(msg?.type || '');
-
-        if (type === 'ping') {
-          ws.send({ type: 'pong', ts: Date.now() });
-          return;
-        }
-
-        if (type === 'join_file') {
-          const rel = String(msg.file || '').trim();
-          if (!rel) return;
-          try {
-            const doc = engine.openDoc(rel);
-            engine.updatePresence(clientId, { file: doc.relPath });
-            const draftInfo = roleAtLeast(role, 'editor') ? engine.getDraft(client.user, doc.relPath) : null;
-            ws.send({
-              type: 'doc_init',
-              file: doc.relPath,
-              rev: doc.rev,
-              content: doc.content,
-              draft: draftInfo && draftInfo.hasDraft ? draftInfo : null,
-            });
-            engine.broadcast({ type: 'presence', members: engine.listPresence() });
-          } catch (err) {
-            ws.send({ type: 'error', message: String(err?.message || err) });
-          }
-          return;
-        }
-
-        if (type === 'op') {
-          if (!roleAtLeast(role, 'editor')) {
-            ws.send({ type: 'error', code: 403, message: `权限不足：当前角色 '${role}' 为只读/批注权限，无法实时修改源码` });
-            return;
-          }
-          const rel = String(msg.file || client.file || '').trim();
-          if (!rel || !Array.isArray(msg.op)) {
-            ws.send({ type: 'error', message: 'Malformed op message' });
-            return;
-          }
-          try {
-            const resObj = engine.applyClientOp(rel, Number(msg.baseRev), msg.op, {
-              clientId,
-              user: client.user,
-            });
-            if (!resObj.ok) {
-              ws.send({
-                type: 'doc_sync',
-                file: rel,
-                rev: resObj.rev,
-                content: resObj.content,
-                reason: resObj.error || 'Revision sync required',
-              });
-              return;
-            }
-            ws.send({ type: 'ack', file: resObj.relPath, rev: resObj.rev, seq: msg.seq ?? null });
-            if (!resObj.noop) {
-              engine.broadcast(
-                {
-                  type: 'op',
-                  file: resObj.relPath,
-                  rev: resObj.rev,
-                  op: resObj.op,
-                  clientId,
-                  user: client.user,
-                },
-                clientId,
-              );
-            }
-          } catch (err) {
-            ws.send({ type: 'error', message: String(err?.message || err) });
-          }
-          return;
-        }
-
-        if (type === 'cursor') {
-          engine.updatePresence(clientId, {
-            user: msg.user,
-            file: msg.file,
-            line: msg.line,
-            col: msg.col,
-            selStart: msg.selStart,
-            selEnd: msg.selEnd,
-            mode: msg.mode,
-          });
-          engine.broadcast({ type: 'presence', members: engine.listPresence() });
-          return;
-        }
-
-        if (type === 'flush') {
-          if (roleAtLeast(role, 'editor')) {
-            if (msg.file) engine.flushDoc(String(msg.file));
-            else engine.flushAll();
-            ws.send({ type: 'flushed', file: msg.file || '*' });
-          }
-          return;
-        }
+        dispatchCollabMsg({ room, role, engine, client, ws, msg });
       });
 
       ws.on('close', () => {
@@ -1023,6 +1120,8 @@ export async function startCollabServer({
   }
 
   async function close() {
+    clearInterval(relayReaper);
+    relayClients.clear();
     for (const eng of engines.values()) eng.flushAll();
     wss.closeAll();
     await new Promise((r) => httpServer.close(() => r()));

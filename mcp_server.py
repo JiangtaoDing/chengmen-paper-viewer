@@ -37,7 +37,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.6.2"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -650,6 +650,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "file": {"type": "string"},
             },
             "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_collab_proxy",
+        "title": "HTTPS-Safe Collab Room Relay Proxy (App)",
+        "description": "Relay strictly scoped Chengmen collab room API calls (/r/<id>/api/relay|draft|room|draft_preview) so HTTPS webviews avoid Mixed-Content blocks when joining LAN HTTP rooms.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "enum": ["GET", "POST"]},
+                "token": {"type": "string"},
+                "payload": {"type": "object"},
+                "timeout": {"type": "number", "minimum": 2, "maximum": 120},
+            },
+            "required": ["url"],
             "additionalProperties": False,
         },
         "_meta": _APP_ONLY_META,
@@ -1601,6 +1619,21 @@ class ChengmenMcpServer:
         )
         return self._tool_ok(summary, res)
 
+    def _tool_app_collab_proxy(self, args: dict[str, Any]) -> dict[str, Any]:
+        url = str(args.get("url") or "").strip()
+        method = str(args.get("method") or "POST").strip().upper()
+        token = str(args.get("token") or "").strip()
+        payload = args.get("payload") if isinstance(args.get("payload"), dict) else None
+        timeout = float(args.get("timeout") or 25.0)
+        res = paper_viewer.collab_http_proxy_for(
+            url,
+            method=method,
+            token=token,
+            payload=payload,
+            timeout=timeout,
+        )
+        return self._tool_ok("Collab relay response", res)
+
     def _tool_app_get_page_png(self, args: dict[str, Any]) -> dict[str, Any]:
         page_idx = args.get("page_idx")
         if isinstance(page_idx, bool) or not isinstance(page_idx, int) or page_idx < 0:
@@ -1801,6 +1834,7 @@ class ChengmenMcpServer:
                     "app_build_diff_pdf": self._tool_app_build_diff_pdf,
                     "app_get_diff_page_svg": self._tool_app_get_diff_page_svg,
                     "app_lan_room": self._tool_app_lan_room,
+                    "app_collab_proxy": self._tool_app_collab_proxy,
                     "app_get_page_svg": self._tool_app_get_page_svg,
                     "app_get_page_png": self._tool_app_get_page_png,
                     "app_get_text_layer": self._tool_app_get_text_layer,

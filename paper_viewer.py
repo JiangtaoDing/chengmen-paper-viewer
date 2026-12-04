@@ -3456,6 +3456,23 @@ def manage_lan_room_for(
     )
 
 
+def collab_http_proxy_for(
+    target_url: str,
+    *,
+    method: str = "POST",
+    token: str = "",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    return _require_collab().collab_http_proxy(
+        target_url,
+        method=method,
+        token=token,
+        payload=payload,
+        timeout=timeout,
+    )
+
+
 def render_viewer_html(
     *,
     mode: str = "http",
@@ -5984,9 +6001,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
                   <select id="collabLanIpSelect" style="flex:1;height:23px;font-size:11px;"></select>
                 </div>
                 <input id="collabLanEditorPreview" class="collab-lan-url-preview" type="text" readonly title="发给同实验室合作者的编辑链接（点击自动全选）" />
-                <div class="collab-lan-row" style="justify-content:space-between;">
-                  <span class="muted" style="font-size:10px;">若同学连不上，需放行本机端口：</span>
-                  <button id="collabLanFwBtn" style="height:20px;font-size:10px;padding:0 6px;white-space:nowrap;">📋 复制防火墙命令</button>
+                <div class="collab-lan-row" style="justify-content:space-between;flex-wrap:wrap;">
+                  <button id="collabLanOpenBrowserBtn" style="height:21px;font-size:10.5px;padding:0 7px;white-space:nowrap;" title="在系统浏览器打开房间链接（直连 WebSocket）">🌐 浏览器打开</button>
+                  <button id="collabLanFwBtn" style="height:21px;font-size:10.5px;padding:0 7px;white-space:nowrap;" title="同局域网同学连不上时放行端口">📋 防火墙放行命令</button>
                 </div>
               </div>
             </div>
@@ -14412,7 +14429,83 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       return Boolean(collabState.connected && collabState.mode === 'draft' && collabCanEdit());
     }
 
+    function collabNeedsHttpRelay(wsUrl) {
+      if (!IS_MCP_APP || !MCP_BRIDGE) return false;
+      const isHttpsPage = typeof window !== 'undefined' && window.location && window.location.protocol === 'https:';
+      return Boolean(isHttpsPage && String(wsUrl || '').toLowerCase().startsWith('ws://'));
+    }
+
+    async function collabProxyRequest(url, { method = 'POST', payload = null, timeout = 25 } = {}) {
+      const target = String(url || '');
+      const useProxy = Boolean(
+        IS_MCP_APP && MCP_BRIDGE && (
+          collabState.transport === 'relay' ||
+          (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:' && target.startsWith('http://'))
+        )
+      );
+      if (useProxy) {
+        const res = await MCP_BRIDGE.callTool(
+          'app_collab_proxy',
+          {
+            url: target,
+            method,
+            token: collabState.token || '',
+            payload: payload || undefined,
+            timeout,
+          },
+          8,
+        );
+        if (res && res.data && typeof res.data === 'object') return res.data;
+        return res || { ok: false, error: 'Relay failed' };
+      }
+      const opts = {
+        method,
+        headers: { 'X-Collab-Token': collabState.token || '' },
+      };
+      if (method === 'POST') {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(payload || {});
+      }
+      const resp = await fetch(target, opts);
+      return await resp.json().catch(() => ({ ok: false, error: 'Invalid response' }));
+    }
+
+    function collabRelayFlushOutbox() {
+      if (collabState.transport !== 'relay' || !collabState.connected || !collabState.clientId || !collabState.apiBase) return;
+      if (collabState.relaySending || !collabState.relayOutbox || !collabState.relayOutbox.length) return;
+      const batch = collabState.relayOutbox.splice(0, collabState.relayOutbox.length);
+      collabState.relaySending = true;
+      collabProxyRequest(collabState.apiBase + '/relay', {
+        method: 'POST',
+        payload: { action: 'send', clientId: collabState.clientId, messages: batch },
+        timeout: 15,
+      })
+        .then((res) => {
+          if (res && res.expired) {
+            disconnectCollabRoom(false);
+            return;
+          }
+          if (res && Array.isArray(res.messages)) {
+            for (const m of res.messages) collabHandleServerMsg(m);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          collabState.relaySending = false;
+          if (collabState.relayOutbox && collabState.relayOutbox.length) {
+            collabRelayFlushOutbox();
+          }
+        });
+    }
+
     function collabSendWs(obj) {
+      if (collabState.transport === 'relay') {
+        if (!collabState.connected || !collabState.clientId) return false;
+        if (!collabState.relayOutbox) collabState.relayOutbox = [];
+        collabState.relayOutbox.push(obj);
+        collabRelayFlushOutbox();
+        return true;
+      }
       if (!collabState.ws || collabState.ws.readyState !== WebSocket.OPEN) return false;
       try {
         collabState.ws.send(JSON.stringify(obj));
@@ -14707,21 +14800,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function collabDraftApi(payload) {
       if (!collabState.apiBase) throw new Error('当前未连接到协同服务端');
-      const resp = await fetch(collabState.apiBase + '/draft', {
+      const isBuild = payload && payload.action === 'compile_preview';
+      return await collabProxyRequest(collabState.apiBase + '/draft', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Collab-Token': collabState.token || '',
-        },
-        body: JSON.stringify({
+        payload: {
           user: collabState.user,
           rel_path: collabState.file || (currentTex && currentTex.tex_rel) || '',
           client_id: collabState.clientId,
           ...payload,
-        }),
+        },
+        timeout: isBuild ? 110 : 25,
       });
-      const data = await resp.json().catch(() => ({ ok: false, error: 'Invalid response' }));
-      return data;
     }
 
     async function collabSetMode(nextMode) {
@@ -14849,10 +14938,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.appendChild(badge);
         viewerInner.appendChild(card);
 
-        // Fetch SVG with X-Collab-Token header cleanly
+        // Fetch SVG with X-Collab-Token header (HTTPS-safe via relay when needed)
         const svgUrl = `${collabState.apiBase}/draft_preview/page/${i}.svg?user=${encodeURIComponent(collabState.user)}&v=${encodeURIComponent(info.preview_mtime || Date.now())}`;
-        fetch(svgUrl, { headers: { 'X-Collab-Token': collabState.token || '' } })
-          .then((r) => r.json())
+        collabProxyRequest(svgUrl, { method: 'GET', timeout: 30 })
           .then(async (sc) => {
             let svgText = sc && sc.svg ? sc.svg : '';
             if (!svgText && sc && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
@@ -14931,16 +15019,186 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         clearTimeout(collabState.reconnectTimer);
         collabState.reconnectTimer = null;
       }
+      if (collabState.relayPollTimer) {
+        clearInterval(collabState.relayPollTimer);
+        collabState.relayPollTimer = null;
+      }
+      if (collabState.transport === 'relay' && collabState.clientId && collabState.apiBase) {
+        const oldCid = collabState.clientId;
+        const oldApi = collabState.apiBase;
+        collabProxyRequest(oldApi + '/relay', {
+          method: 'POST',
+          payload: { action: 'disconnect', clientId: oldCid },
+          timeout: 5,
+        }).catch(() => {});
+      }
       if (collabState.ws) {
         try { collabState.ws.close(1000, 'user disconnect'); } catch (_) {}
         collabState.ws = null;
       }
+      collabState.transport = 'ws';
+      collabState.relayOutbox = [];
+      collabState.relaySending = false;
       collabState.connected = false;
       collabState.connecting = false;
       collabState.members = [];
       collabState.inFlight = null;
       collabState.mode = 'live';
       collabUpdateUi();
+    }
+
+    function collabHandleServerMsg(msg) {
+      const type = msg && msg.type;
+      if (type === 'welcome') {
+        collabState.clientId = msg.clientId || '';
+        collabState.roomId = msg.roomId || collabState.roomId;
+        collabState.roomTitle = msg.roomTitle || collabState.roomTitle;
+        collabState.role = msg.role || collabState.role;
+        collabState.color = msg.color || collabState.color;
+        collabState.sandboxMode = msg.sandboxMode || collabState.sandboxMode;
+        collabState.members = Array.isArray(msg.members) ? msg.members : [];
+        if (msg.inviteLinks && !(typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running && lanRoomState.links_by_ip)) {
+          collabState.inviteLinks = msg.inviteLinks;
+        }
+        collabUpdateUi();
+        if (currentTex && currentTex.available) collabJoinActiveFile();
+      } else if (type === 'presence') {
+        collabState.members = Array.isArray(msg.members) ? msg.members : [];
+        collabUpdateUi();
+      } else if (type === 'doc_init') {
+        if (msg.file !== collabState.file) return;
+        collabState.rev = Number(msg.rev) || 0;
+        collabState.syncedText = String(msg.content ?? '');
+        collabState.inFlight = null;
+        if (collabState.mode === 'live' && texTextarea && texTextarea.value.replace(/\r\n/g, '\n') !== collabState.syncedText) {
+          collabState.applyingRemote = true;
+          try {
+            texTextarea.value = collabState.syncedText;
+            texDirty = false;
+            scheduleRenderTexGutter(60);
+            scheduleRenderTexHighlight(20);
+          } finally {
+            collabState.applyingRemote = false;
+          }
+        }
+        if (msg.draft && msg.draft.hasDraft) {
+          collabState.draftBehindBy = msg.draft.behindBy || 0;
+        }
+        collabUpdateUi();
+      } else if (type === 'ack') {
+        if (msg.file !== collabState.file) return;
+        collabState.rev = Number(msg.rev) || collabState.rev;
+        if (collabState.inFlight && (msg.seq === null || msg.seq === collabState.inFlight.seq)) {
+          collabState.syncedText = collabState.inFlight.afterText;
+          collabState.inFlight = null;
+          collabPumpLocalOps();
+        }
+        collabUpdateUi();
+      } else if (type === 'op') {
+        if (msg.file !== collabState.file) return;
+        collabState.rev = Number(msg.rev) || collabState.rev;
+        if (Array.isArray(msg.op)) {
+          collabApplyRemoteOpToEditor(msg.op);
+        }
+        if (collabState.mode === 'draft') {
+          collabState.draftBehindBy += 1;
+        }
+        collabUpdateUi();
+      } else if (type === 'doc_sync') {
+        if (msg.file !== collabState.file) return;
+        collabState.rev = Number(msg.rev) || collabState.rev;
+        collabState.syncedText = String(msg.content ?? '');
+        collabState.inFlight = null;
+        if (collabState.mode === 'live' && texTextarea) {
+          const oldScroll = texTextarea.scrollTop;
+          collabState.applyingRemote = true;
+          try {
+            texTextarea.value = collabState.syncedText;
+            texTextarea.scrollTop = oldScroll;
+            texDirty = false;
+            scheduleRenderTexGutter(60);
+            scheduleRenderTexHighlight(20);
+          } finally {
+            collabState.applyingRemote = false;
+          }
+          if (msg.reason) showToast(`🔄 ${msg.reason}（已同步 rev ${collabState.rev}）`);
+        } else if (collabState.mode === 'draft') {
+          collabState.draftBehindBy += 1;
+        }
+        collabUpdateUi();
+      } else if (type === 'comments_updated') {
+        if (typeof loadComments === 'function') loadComments(true);
+      } else if (type === 'pdf_updated') {
+        if (!diffPdfState || !diffPdfState.active) {
+          loadMeta(true, true);
+          loadZh(true);
+          showToast('📄 协作者已完成重新编译，左侧 PDF 已自动刷新');
+        }
+      } else if (type === 'error' && msg.message) {
+        showToast('协同提示: ' + msg.message);
+      }
+    }
+
+    async function connectCollabViaRelay() {
+      if (!collabState.apiBase) {
+        collabState.connecting = false;
+        collabUpdateUi();
+        showToast('缺少协同房间 API 地址');
+        return;
+      }
+      collabState.transport = 'relay';
+      collabState.relayOutbox = [];
+      collabState.relaySending = false;
+      try {
+        const res = await collabProxyRequest(collabState.apiBase + '/relay', {
+          method: 'POST',
+          payload: { action: 'connect', user: collabState.user },
+          timeout: 12,
+        });
+        if (!res || !res.ok || !res.clientId) {
+          collabState.connecting = false;
+          collabState.connected = false;
+          collabUpdateUi();
+          showToast('安全中继接入失败: ' + (res?.error || '房间未响应'));
+          return;
+        }
+        collabState.connecting = false;
+        collabState.connected = true;
+        collabState.clientId = res.clientId;
+        if (Array.isArray(res.messages)) {
+          for (const m of res.messages) collabHandleServerMsg(m);
+        }
+        collabUpdateUi();
+        if (currentTex && currentTex.available) collabJoinActiveFile();
+
+        let polling = false;
+        collabState.relayPollTimer = setInterval(async () => {
+          if (polling || document.hidden || !collabState.connected || collabState.transport !== 'relay') return;
+          polling = true;
+          try {
+            const p = await collabProxyRequest(collabState.apiBase + '/relay', {
+              method: 'POST',
+              payload: { action: 'poll', clientId: collabState.clientId },
+              timeout: 10,
+            });
+            if (p && p.expired) {
+              disconnectCollabRoom(false);
+              return;
+            }
+            if (p && Array.isArray(p.messages)) {
+              for (const m of p.messages) collabHandleServerMsg(m);
+            }
+          } catch (_) {
+          } finally {
+            polling = false;
+          }
+        }, 450);
+      } catch (err) {
+        collabState.connecting = false;
+        collabState.connected = false;
+        collabUpdateUi();
+        showToast('安全中继连接失败: ' + (err?.message || err));
+      }
     }
 
     function connectCollabRoom(cfg) {
@@ -14959,17 +15217,29 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (cfg.user) collabState.user = cfg.user;
       collabUpdateUi();
 
+      // In HTTPS webviews (like Antigravity Sidecar), browsers block ws:// Mixed Content.
+      // Automatically switch to the HTTPS-safe MCP HTTP relay channel with zero cert friction!
+      if (collabNeedsHttpRelay(cfg.wsUrl) && collabState.apiBase) {
+        connectCollabViaRelay();
+        return;
+      }
+
       const sep = cfg.wsUrl.includes('?') ? '&' : '?';
       const fullWs = `${cfg.wsUrl}${sep}token=${encodeURIComponent(cfg.token)}&user=${encodeURIComponent(collabState.user)}`;
       let ws;
       try {
         ws = new WebSocket(fullWs);
       } catch (err) {
+        if (IS_MCP_APP && MCP_BRIDGE && collabState.apiBase) {
+          connectCollabViaRelay();
+          return;
+        }
         collabState.connecting = false;
         collabUpdateUi();
         showToast('WebSocket 连接失败: ' + (err?.message || err));
         return;
       }
+      collabState.transport = 'ws';
       collabState.ws = ws;
 
       ws.onopen = () => {
@@ -14984,95 +15254,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       ws.onmessage = (ev) => {
         let msg;
         try { msg = JSON.parse(String(ev.data || '')); } catch (_) { return; }
-        const type = msg && msg.type;
-        if (type === 'welcome') {
-          collabState.clientId = msg.clientId || '';
-          collabState.roomId = msg.roomId || collabState.roomId;
-          collabState.roomTitle = msg.roomTitle || collabState.roomTitle;
-          collabState.role = msg.role || collabState.role;
-          collabState.color = msg.color || collabState.color;
-          collabState.sandboxMode = msg.sandboxMode || collabState.sandboxMode;
-          collabState.members = Array.isArray(msg.members) ? msg.members : [];
-          if (msg.inviteLinks && !(lanRoomState && lanRoomState.running && lanRoomState.links_by_ip)) {
-            collabState.inviteLinks = msg.inviteLinks;
-          }
-          collabUpdateUi();
-          if (currentTex && currentTex.available) collabJoinActiveFile();
-        } else if (type === 'presence') {
-          collabState.members = Array.isArray(msg.members) ? msg.members : [];
-          collabUpdateUi();
-        } else if (type === 'doc_init') {
-          if (msg.file !== collabState.file) return;
-          collabState.rev = Number(msg.rev) || 0;
-          collabState.syncedText = String(msg.content ?? '');
-          collabState.inFlight = null;
-          if (collabState.mode === 'live' && texTextarea && texTextarea.value.replace(/\r\n/g, '\n') !== collabState.syncedText) {
-            collabState.applyingRemote = true;
-            try {
-              texTextarea.value = collabState.syncedText;
-              texDirty = false;
-              scheduleRenderTexGutter(60);
-              scheduleRenderTexHighlight(20);
-            } finally {
-              collabState.applyingRemote = false;
-            }
-          }
-          if (msg.draft && msg.draft.hasDraft) {
-            collabState.draftBehindBy = msg.draft.behindBy || 0;
-          }
-          collabUpdateUi();
-        } else if (type === 'ack') {
-          if (msg.file !== collabState.file) return;
-          collabState.rev = Number(msg.rev) || collabState.rev;
-          if (collabState.inFlight && (msg.seq === null || msg.seq === collabState.inFlight.seq)) {
-            collabState.syncedText = collabState.inFlight.afterText;
-            collabState.inFlight = null;
-            collabPumpLocalOps();
-          }
-          collabUpdateUi();
-        } else if (type === 'op') {
-          if (msg.file !== collabState.file) return;
-          collabState.rev = Number(msg.rev) || collabState.rev;
-          if (Array.isArray(msg.op)) {
-            collabApplyRemoteOpToEditor(msg.op);
-          }
-          if (collabState.mode === 'draft') {
-            collabState.draftBehindBy += 1;
-          }
-          collabUpdateUi();
-        } else if (type === 'doc_sync') {
-          if (msg.file !== collabState.file) return;
-          collabState.rev = Number(msg.rev) || collabState.rev;
-          collabState.syncedText = String(msg.content ?? '');
-          collabState.inFlight = null;
-          if (collabState.mode === 'live' && texTextarea) {
-            const oldScroll = texTextarea.scrollTop;
-            collabState.applyingRemote = true;
-            try {
-              texTextarea.value = collabState.syncedText;
-              texTextarea.scrollTop = oldScroll;
-              texDirty = false;
-              scheduleRenderTexGutter(60);
-              scheduleRenderTexHighlight(20);
-            } finally {
-              collabState.applyingRemote = false;
-            }
-            if (msg.reason) showToast(`🔄 ${msg.reason}（已同步 rev ${collabState.rev}）`);
-          } else if (collabState.mode === 'draft') {
-            collabState.draftBehindBy += 1;
-          }
-          collabUpdateUi();
-        } else if (type === 'comments_updated') {
-          if (typeof loadComments === 'function') loadComments(true);
-        } else if (type === 'pdf_updated') {
-          if (!diffPdfState || !diffPdfState.active) {
-            loadMeta(true, true);
-            loadZh(true);
-            showToast('📄 协作者已完成重新编译，左侧 PDF 已自动刷新');
-          }
-        } else if (type === 'error' && msg.message) {
-          showToast('协同提示: ' + msg.message);
-        }
+        collabHandleServerMsg(msg);
       };
 
       ws.onclose = () => {
@@ -15179,6 +15361,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const collabLanActivePanel = document.getElementById('collabLanActivePanel');
     const collabLanIpSelect = document.getElementById('collabLanIpSelect');
     const collabLanEditorPreview = document.getElementById('collabLanEditorPreview');
+    const collabLanOpenBrowserBtn = document.getElementById('collabLanOpenBrowserBtn');
     const collabLanFwBtn = document.getElementById('collabLanFwBtn');
 
     const lanRoomState = {
@@ -15392,6 +15575,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabLanEditorPreview.addEventListener('click', () => {
         collabLanEditorPreview.select();
       });
+    }
+
+    if (collabLanOpenBrowserBtn) {
+      collabLanOpenBrowserBtn.onclick = async () => {
+        const ip = lanRoomState.selectedIp || lanRoomState.primaryIp || '127.0.0.1';
+        const links = (lanRoomState.links_by_ip && lanRoomState.links_by_ip[ip]) || collabState.inviteLinks || {};
+        const url = links.owner || links.editor || '';
+        if (!url) { showToast('房间尚未就绪'); return; }
+        if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.openLink === 'function') {
+          await MCP_BRIDGE.openLink(url);
+        } else {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        }
+      };
     }
 
     if (collabLanFwBtn) {

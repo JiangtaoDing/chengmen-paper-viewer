@@ -1373,3 +1373,74 @@ def manage_lan_room(
     if act == "stop":
         return _LAN_ROOM_MGR.stop()
     raise ValueError(f"Unsupported lan_room action: {action!r}")
+
+
+_COLLAB_PROXY_PATH_RE = re.compile(
+    r"^/r/[A-Za-z0-9._%-]+/api/(?:relay|draft|room|draft_preview/page/\d+\.svg)$"
+)
+
+
+def _is_lan_or_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    if h in ("localhost", "::1") or h.startswith("127.") or h.startswith("10.") or h.startswith("192.168."):
+        return True
+    m172 = re.match(r"^172\.(\d+)\.", h)
+    if m172 and 16 <= int(m172.group(1)) <= 31:
+        return True
+    m100 = re.match(r"^100\.(\d+)\.", h)
+    if m100 and 64 <= int(m100.group(1)) <= 127:
+        return True
+    return False
+
+
+def collab_http_proxy(
+    target_url: str,
+    *,
+    method: str = "POST",
+    token: str = "",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Strictly scoped HTTP relay for HTTPS webviews talking to local/LAN HTTP collab rooms."""
+    import urllib.error
+    import urllib.request
+
+    raw_url = str(target_url or "").strip()
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Invalid collab room URL")
+    if not _COLLAB_PROXY_PATH_RE.match(parsed.path or ""):
+        raise ValueError(f"Blocked collab proxy path: {parsed.path!r}")
+
+    meth = str(method or "POST").strip().upper()
+    if meth not in ("GET", "POST"):
+        raise ValueError(f"Unsupported method: {meth!r}")
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if token:
+        headers["X-Collab-Token"] = str(token).strip()
+    body_bytes: bytes | None = None
+    if meth == "POST":
+        headers["Content-Type"] = "application/json"
+        body_bytes = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+
+    req = urllib.request.Request(raw_url, data=body_bytes, headers=headers, method=meth)
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if _is_lan_or_loopback_host(parsed.hostname or "")
+        else urllib.request.build_opener()
+    )
+    try:
+        with opener.open(req, timeout=max(2.0, min(float(timeout or 25.0), 120.0))) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return {"ok": True, "status": resp.status, "data": data}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        try:
+            data = json.loads(raw) if raw.strip() else {"ok": False, "error": str(exc)}
+        except Exception:
+            data = {"ok": False, "error": raw[:300] or str(exc)}
+        return {"ok": False, "status": exc.code, "data": data, "error": str(data.get("error") or exc)}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "data": {}, "error": f"无法连接协同房间: {exc}"}

@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.6.1")
+        self.assertEqual(pj["version"], "0.6.2")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -190,7 +190,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "app_select_paper", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
-                "app_comments", "app_git_history", "app_build_diff_pdf", "app_get_diff_page_svg", "app_lan_room",
+                "app_comments", "app_git_history", "app_build_diff_pdf", "app_get_diff_page_svg", "app_lan_room", "app_collab_proxy",
                 "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
                 "app_update_locks", "app_get_state", "app_save_state",
             }
@@ -1081,6 +1081,49 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 with opener.open(local_link, timeout=8) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertIn("window.__CHENGMEN_COLLAB__", resp.read().decode("utf-8"))
+
+                # Test HTTPS-safe relay through app_collab_proxy (connect -> join -> poll -> disconnect)
+                relay_url = sc1["local_api_base"] + "/relay"
+                r_rel = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                    "params": {
+                        "name": "app_collab_proxy",
+                        "arguments": {
+                            "url": relay_url,
+                            "method": "POST",
+                            "token": sc1["owner_token"],
+                            "payload": {"action": "connect", "user": "SidecarHost"},
+                        },
+                    },
+                })
+                self.assertFalse(r_rel["result"]["isError"])
+                rel_data = r_rel["result"]["structuredContent"]["data"]
+                self.assertTrue(rel_data["ok"])
+                cid = rel_data["clientId"]
+                self.assertTrue(any(m.get("type") == "welcome" for m in rel_data["messages"]))
+
+                # SSRF guard: arbitrary path outside /r/<id>/api/... must be rejected
+                r_ssrf = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                    "params": {
+                        "name": "app_collab_proxy",
+                        "arguments": {"url": f"http://127.0.0.1:{sc1['port']}/api/rooms", "method": "GET"},
+                    },
+                })
+                self.assertTrue(r_ssrf["result"]["isError"])
+
+                srv.handle_message({
+                    "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+                    "params": {
+                        "name": "app_collab_proxy",
+                        "arguments": {
+                            "url": relay_url,
+                            "method": "POST",
+                            "token": sc1["owner_token"],
+                            "payload": {"action": "disconnect", "clientId": cid},
+                        },
+                    },
+                })
             finally:
                 r2 = srv.handle_message({
                     "jsonrpc": "2.0", "id": 4, "method": "tools/call",
