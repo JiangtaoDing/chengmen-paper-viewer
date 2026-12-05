@@ -285,6 +285,13 @@ def manage_comments_for(
         elif act == "reopen":
             target["status"] = "open"
             target["updated_at"] = _now_str()
+        elif act == "reanchor_thread":
+            target["item_id"] = (item_id or "").strip()
+            target["tex_rel"] = (tex_rel or "").strip()
+            target["line_start"] = int(line_start) if isinstance(line_start, int) and line_start > 0 else None
+            target["line_end"] = int(line_end) if isinstance(line_end, int) and line_end > 0 else None
+            target["quote"] = (quote or "").strip()[:300]
+            target["updated_at"] = _now_str()
         elif act == "delete_thread":
             threads.pop(target_idx)
         else:

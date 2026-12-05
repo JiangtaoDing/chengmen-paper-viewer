@@ -199,7 +199,7 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     requiredRole = action === 'preview_asset' ? 'viewer' : 'editor';
   } else if (toolName === 'app_comments') {
     if (!action || action === 'list' || action === 'export_markdown') requiredRole = 'viewer';
-    else if (['create_thread', 'reply', 'resolve', 'reopen'].includes(action)) requiredRole = 'commenter';
+    else if (['create_thread', 'reply', 'resolve', 'reopen', 'reanchor_thread'].includes(action)) requiredRole = 'commenter';
     else if (action === 'delete_thread') requiredRole = 'editor';
     else requiredRole = 'owner';
   } else if (toolName === 'app_git_history') {

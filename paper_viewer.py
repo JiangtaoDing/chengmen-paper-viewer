@@ -4194,6 +4194,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border-radius: 2px;
       pointer-events: none;
     }
+    .pdf-comment-wash {
+      position: absolute;
+      border-radius: 3px;
+      background: rgba(245, 158, 11, 0.09);
+      border-right: 2px solid rgba(245, 158, 11, 0.55);
+      pointer-events: none;
+    }
+    .pdf-comment-sent-hl {
+      position: absolute;
+      border-radius: 2px;
+      background: rgba(245, 158, 11, 0.17);
+      border-bottom: 1.8px solid rgba(245, 158, 11, 0.85);
+      pointer-events: none;
+    }
+    .pdf-comment-pin {
+      position: absolute;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      min-width: 22px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 99px;
+      background: rgba(245, 158, 11, 0.94);
+      color: #181a20;
+      border: 1px solid rgba(254, 243, 199, 0.85);
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+      pointer-events: auto;
+      cursor: pointer;
+      z-index: 6;
+      transform: translate(-50%, -15%);
+      transition: transform 0.12s ease, background 0.12s ease;
+    }
+    .pdf-comment-pin:hover {
+      background: #fbbf24;
+      transform: translate(-50%, -15%) scale(1.12);
+    }
     .zh-card.has-author {
       border-left-width: 3.5px;
       border-left-style: solid;
@@ -6206,6 +6247,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 11.5px;
     }
     .comment-thread.is-resolved { opacity: 0.72; }
+    .comment-thread.is-flash {
+      border-color: rgba(245, 158, 11, 0.95);
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.32);
+      transition: box-shadow 0.2s ease, border-color 0.2s ease;
+    }
     .comment-thread-head {
       display: flex;
       align-items: center;
@@ -6724,11 +6770,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div class="subview-scroll">
               <div id="commentComposer" class="comment-composer">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                  <span id="commentTargetLabel" class="muted">新建全稿批注（点击任意卡片「💬」或划选 PDF 文本可绑定位置）</span>
-                  <button id="commentClearTargetBtn" type="button" style="display:none;height:19px;font-size:10px;padding:0 5px;">✕ 清除定位</button>
+                  <span id="commentTargetLabel" class="muted">新建全稿批注（点击 PDF 句子/段落将自动绑定位置）</span>
+                  <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+                    <button id="commentBindActiveBtn" type="button" style="display:none;height:19px;font-size:10px;padding:0 5px;">📍 绑定当前句</button>
+                    <button id="commentClearTargetBtn" type="button" style="display:none;height:19px;font-size:10px;padding:0 5px;">✕ 清除定位</button>
+                  </div>
                 </div>
                 <div id="commentTargetQuote" class="comment-quote" style="display:none;"></div>
-                <textarea id="commentNewText" rows="3" style="width:100%;padding:6px 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;font-size:11.5px;resize:vertical;" placeholder="输入审稿批注、导师意见或修改建议 (Ctrl+Enter 发表)..."></textarea>
+                <textarea id="commentNewText" rows="3" style="width:100%;padding:6px 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;font-size:11.5px;resize:vertical;" placeholder="输入审稿批注、导师意见或修改建议（批注不直接改源码；直接改稿请切到「LaTeX」页）(Ctrl+Enter 发表)..."></textarea>
                 <div style="display:flex;justify-content:flex-end;gap:6px;">
                   <button id="commentCreateBtn" type="button" class="tex-compile-btn" style="height:24px;padding:0 10px;">➕ 发表批注</button>
                 </div>
@@ -7133,6 +7182,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const commentsRefreshBtn = document.getElementById('commentsRefreshBtn');
     const commentAuthorInput = document.getElementById('commentAuthorInput');
     const commentTargetLabel = document.getElementById('commentTargetLabel');
+    const commentBindActiveBtn = document.getElementById('commentBindActiveBtn');
     const commentClearTargetBtn = document.getElementById('commentClearTargetBtn');
     const commentTargetQuote = document.getElementById('commentTargetQuote');
     const commentNewText = document.getElementById('commentNewText');
@@ -7202,7 +7252,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     let inlineCardEdit = null; // In-card inline LaTeX editor state inside Chinese companion panel
     let commentsData = null;
     let commentsFilterMode = 'open'; // 'open' | 'all'
-    let commentDraftTarget = null; // { item_id, tex_rel, line_start, line_end, quote }
+    let commentDraftTarget = null; // { item_id, tex_rel, line_start, line_end, quote, autoBound }
+    let commentDraftExplicitGeneral = false;
     let historyData = null;
     let historyExpandedRev = null;
     let historyRestoreConfirmKey = '';
@@ -8780,6 +8831,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         hoverLayer.className = 'ov-hover';
         const activeLayer = document.createElement('div');
         activeLayer.className = 'ov-active';
+        const commentLayer = document.createElement('div');
+        commentLayer.className = 'ov-comment';
         const linkLayer = document.createElement('div');
         linkLayer.className = 'ov-link';
         ov.appendChild(authorLayer);
@@ -8787,6 +8840,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         ov.appendChild(flashLayer);
         ov.appendChild(hoverLayer);
         ov.appendChild(activeLayer);
+        ov.appendChild(commentLayer);
         ov.appendChild(linkLayer);
       }
       return {
@@ -8795,6 +8849,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         flashLayer: ov.querySelector('.ov-flash'),
         hoverLayer: ov.querySelector('.ov-hover'),
         activeLayer: ov.querySelector('.ov-active'),
+        commentLayer: ov.querySelector('.ov-comment'),
         linkLayer: ov.querySelector('.ov-link'),
       };
     }
@@ -8943,11 +8998,121 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       });
     }
 
+    function findMatchingEnSentIndices(item, quoteText) {
+      if (!item || !quoteText || !item.sent_map || !Array.isArray(item.sent_map.en_sents)) return [];
+      const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+      const qNorm = norm(quoteText);
+      if (qNorm.length < 10) return [];
+      const sents = item.sent_map.en_sents;
+      const hits = [];
+      for (let i = 0; i < sents.length; i++) {
+        const sNorm = norm(sents[i] && sents[i].text);
+        if (!sNorm) continue;
+        if (sNorm.includes(qNorm) || (sNorm.length >= 16 && qNorm.includes(sNorm))) {
+          hits.push(i);
+        }
+      }
+      if (hits.length) return hits;
+      const qWords = new Set(qNorm.split(' ').filter(w => w.length >= 3));
+      if (qWords.size < 3) return [];
+      let bestIdx = -1;
+      let bestScore = 0;
+      for (let i = 0; i < sents.length; i++) {
+        const sWords = norm(sents[i] && sents[i].text).split(' ').filter(w => w.length >= 3);
+        if (!sWords.length) continue;
+        let overlap = 0;
+        for (const w of sWords) {
+          if (qWords.has(w)) overlap += 1;
+        }
+        const score = overlap / Math.min(qWords.size, sWords.length);
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      return (bestIdx >= 0 && bestScore >= 0.55) ? [bestIdx] : [];
+    }
+
+    function renderPdfCommentOverlays() {
+      const threads = (commentsData && Array.isArray(commentsData.threads)) ? commentsData.threads : [];
+      const openByItem = new Map();
+      for (const t of threads) {
+        if (!t || t.status === 'resolved' || !t.item_id) continue;
+        if (!openByItem.has(t.item_id)) openByItem.set(t.item_id, []);
+        openByItem.get(t.item_id).push(t);
+      }
+      viewer.querySelectorAll('.page-card').forEach(card => {
+        const pg = Number(card.dataset.page);
+        const ov = card.querySelector('.page-overlay');
+        if (!ov) return;
+        const { commentLayer } = ensureOverlayLayers(ov);
+        if (!commentLayer) return;
+        commentLayer.textContent = '';
+        if (!openByItem.size) return;
+
+        const regs = regionsByPage[pg] || [];
+        const pinnedItems = new Set();
+        regs.forEach(r => {
+          const list = openByItem.get(r.id);
+          if (!list || !list.length) return;
+          const it = itemById[r.id];
+          const sentIdxSet = new Set();
+          if (it) {
+            for (const th of list) {
+              if (th.quote) {
+                for (const idx of findMatchingEnSentIndices(it, th.quote)) sentIdxSet.add(idx);
+              }
+            }
+          }
+          if (sentIdxSet.size && !pinnedItems.has(r.id)) {
+            const rects = getEnRectsFor(r.id, Array.from(sentIdxSet));
+            rects.forEach(rp => {
+              if (rp.page !== pg) return;
+              const hl = document.createElement('div');
+              hl.className = 'pdf-comment-sent-hl';
+              hl.style.left = (rp.rect[0] * 100) + '%';
+              hl.style.top = (rp.rect[1] * 100) + '%';
+              hl.style.width = ((rp.rect[2] - rp.rect[0]) * 100) + '%';
+              hl.style.height = ((rp.rect[3] - rp.rect[1]) * 100) + '%';
+              commentLayer.appendChild(hl);
+            });
+          } else if (!sentIdxSet.size) {
+            const wash = document.createElement('div');
+            wash.className = 'pdf-comment-wash';
+            wash.style.left = (r.rect[0] * 100) + '%';
+            wash.style.top = (r.rect[1] * 100) + '%';
+            wash.style.width = ((r.rect[2] - r.rect[0]) * 100) + '%';
+            wash.style.height = ((r.rect[3] - r.rect[1]) * 100) + '%';
+            commentLayer.appendChild(wash);
+          }
+
+          if (!pinnedItems.has(r.id)) {
+            pinnedItems.add(r.id);
+            const pin = document.createElement('button');
+            pin.type = 'button';
+            pin.className = 'pdf-comment-pin';
+            pin.textContent = list.length > 1 ? `💬${list.length}` : '💬';
+            pin.style.left = Math.min(97.2, (r.rect[2] * 100 + 1.1)) + '%';
+            pin.style.top = (r.rect[1] * 100) + '%';
+            const firstMsg = (list[0].messages && list[0].messages[0]) ? list[0].messages[0] : null;
+            const preview = firstMsg ? `${firstMsg.author || 'Author'}: ${String(firstMsg.text || '').slice(0, 72)}` : '';
+            pin.title = `${list.length} 条未解决批注 (${r.id})${preview ? '\n' + preview : ''}\n点击查看右侧批注`;
+            pin.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              focusCommentThreadFromPdf(list[0].id, r.id);
+            });
+            commentLayer.appendChild(pin);
+          }
+        });
+      });
+    }
+
     function renderPdfOverlays() {
       renderPdfLockOverlays();
       renderPdfAuthorOverlays();
       renderPdfHoverOverlays();
       renderPdfActiveOverlays();
+      renderPdfCommentOverlays();
     }
 
     async function postLockAction(action, ids = [], mode = null) {
@@ -9396,6 +9561,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (focusEditor && texTextarea) texTextarea.focus();
         }
       } else if (nextMode === 'comments') {
+        if (typeof syncCommentDraftTargetFromActive === 'function') syncCommentDraftTargetFromActive(false);
         await loadComments(false);
       } else if (nextMode === 'history') {
         await loadHistoryTimeline(false);
@@ -11457,11 +11623,77 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       preEl.classList.add('open');
     }
 
+    function buildCommentTargetFromActiveContext() {
+      const id = selectedZhId || (activeSent && activeSent.itemId) || '';
+      if (!id || !itemById[id]) return null;
+      const it = itemById[id];
+      const fInfo = (currentTex && currentTex.item_files) ? currentTex.item_files[id] : null;
+      const span = (fInfo && Array.isArray(fInfo.span)) ? fInfo.span : getSpanForItem(id, false);
+      let quote = '';
+      if (activeSent && activeSent.itemId === id && Array.isArray(activeSent.enIndices) && activeSent.enIndices.length && it.sent_map && Array.isArray(it.sent_map.en_sents)) {
+        quote = activeSent.enIndices
+          .map(idx => (it.sent_map.en_sents[idx] && it.sent_map.en_sents[idx].text) || '')
+          .filter(Boolean)
+          .join(' ')
+          .trim()
+          .slice(0, 240);
+      }
+      if (!quote && it.en_preview) {
+        quote = String(it.en_preview).trim().slice(0, 200);
+      }
+      return {
+        item_id: id,
+        tex_rel: (fInfo && fInfo.rel) ? fInfo.rel : (currentTex && currentTex.tex_rel ? currentTex.tex_rel : ''),
+        line_start: span && span[0] ? Number(span[0]) : null,
+        line_end: span && span[1] ? Number(span[1]) : (span && span[0] ? Number(span[0]) : null),
+        quote,
+        autoBound: true,
+      };
+    }
+
+    function syncCommentDraftTargetFromActive(force = false) {
+      if (!force && commentDraftExplicitGeneral) {
+        updateCommentComposerTarget();
+        return;
+      }
+      if (!force && commentDraftTarget && !commentDraftTarget.autoBound) {
+        updateCommentComposerTarget();
+        return;
+      }
+      commentDraftTarget = buildCommentTargetFromActiveContext();
+      updateCommentComposerTarget();
+    }
+
+    async function focusCommentThreadFromPdf(threadId, itemId = '') {
+      if (itemId && itemById[itemId]) {
+        selectedZhId = itemId;
+        flashPdfBlock(itemId);
+      }
+      const allThreads = (commentsData && Array.isArray(commentsData.threads)) ? commentsData.threads : [];
+      const found = allThreads.find(t => t.id === threadId);
+      if (found && found.status === 'resolved' && commentsFilterMode !== 'all') {
+        commentsFilterMode = 'all';
+      }
+      await setRightPaneMode('comments');
+      requestAnimationFrame(() => {
+        if (!commentsList) return;
+        const card = commentsList.querySelector(`.comment-thread[data-thread-id="${CSS.escape(threadId)}"]`);
+        if (!card) return;
+        const scrollWrap = commentsList.closest('.subview-scroll');
+        if (scrollWrap) scrollChildIntoContainer(scrollWrap, card, 'center', 'smooth');
+        card.classList.add('is-flash');
+        setTimeout(() => card.classList.remove('is-flash'), 1600);
+      });
+    }
+
     function updateCommentComposerTarget() {
       if (!commentTargetLabel) return;
       if (!commentDraftTarget) {
-        commentTargetLabel.textContent = '新建全稿批注（点击任意卡片「💬」或划选 PDF 文本可绑定位置）';
+        commentTargetLabel.textContent = '新建全稿批注（点击 PDF 句子/段落或点「📍 绑定当前句」可绑定位置）';
         if (commentClearTargetBtn) commentClearTargetBtn.style.display = 'none';
+        if (commentBindActiveBtn) {
+          commentBindActiveBtn.style.display = (selectedZhId && itemById[selectedZhId]) ? 'inline-flex' : 'none';
+        }
         if (commentTargetQuote) { commentTargetQuote.style.display = 'none'; commentTargetQuote.textContent = ''; }
         return;
       }
@@ -11471,8 +11703,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const lnS = commentDraftTarget.line_start ? `:L${commentDraftTarget.line_start}` : '';
         parts.push(`${commentDraftTarget.tex_rel}${lnS}`);
       }
-      commentTargetLabel.textContent = `定位批注：${parts.join(' · ') || '当前选区'}`;
+      const prefix = commentDraftTarget.autoBound ? '自动定位：' : '定位批注：';
+      commentTargetLabel.textContent = `${prefix}${parts.join(' · ') || '当前选区'}`;
       if (commentClearTargetBtn) commentClearTargetBtn.style.display = 'inline-flex';
+      if (commentBindActiveBtn) commentBindActiveBtn.style.display = 'none';
       if (commentTargetQuote) {
         if (commentDraftTarget.quote) {
           commentTargetQuote.textContent = commentDraftTarget.quote.slice(0, 220);
@@ -11484,7 +11718,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     async function openCommentForTarget(target) {
-      commentDraftTarget = target || null;
+      commentDraftExplicitGeneral = false;
+      commentDraftTarget = target ? { ...target, autoBound: false } : buildCommentTargetFromActiveContext();
       updateCommentComposerTarget();
       await setRightPaneMode('comments');
       if (commentNewText) commentNewText.focus();
@@ -11560,6 +11795,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         empty.className = 'zh-empty';
         empty.textContent = commentsFilterMode === 'open' ? '当前没有未解决的审稿批注。' : '暂无审稿批注。';
         commentsList.appendChild(empty);
+        renderPdfCommentOverlays();
         return;
       }
 
@@ -11568,6 +11804,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const isRes = t.status === 'resolved';
         const card = document.createElement('div');
         card.className = 'comment-thread' + (isRes ? ' is-resolved' : '');
+        card.dataset.threadId = t.id || '';
 
         const head = document.createElement('div');
         head.className = 'comment-thread-head';
@@ -11589,10 +11826,26 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           locBtn.type = 'button';
           locBtn.className = 'comment-loc-btn';
           locBtn.textContent = locParts.join(' · ');
-          locBtn.title = '点击定位到 PDF 与对应源码行';
+          locBtn.title = '点击定位到 PDF 对应句子与源码行';
           locBtn.onclick = async () => {
             if (t.item_id && itemById[t.item_id]) {
-              jumpToPdfItem(t.item_id, itemById[t.item_id].page || currentPage);
+              const it = itemById[t.item_id];
+              selectedZhId = t.item_id;
+              const matchedEn = t.quote ? findMatchingEnSentIndices(it, t.quote) : [];
+              if (matchedEn.length) {
+                const zhSet = new Set();
+                matchedEn.forEach(ei => {
+                  const es = it.sent_map && it.sent_map.en_sents && it.sent_map.en_sents[ei];
+                  if (es && Array.isArray(es.zh)) es.zh.forEach(zi => zhSet.add(zi));
+                });
+                activeSent = { itemId: t.item_id, zhIndices: Array.from(zhSet), enIndices: matchedEn };
+                const rects = getEnRectsFor(t.item_id, matchedEn);
+                jumpToPdfRects(rects, t.item_id, it.page || currentPage);
+                renderPdfOverlays();
+              } else {
+                activeSent = null;
+                jumpToPdfItem(t.item_id, it.page || currentPage);
+              }
               flashPdfBlock(t.item_id);
             } else if (t.tex_rel && t.line_start) {
               await setRightPaneMode('tex');
@@ -11688,6 +11941,72 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         };
         acts.appendChild(resBtn);
 
+        const hasAnchor = Boolean(t.item_id || t.tex_rel);
+        const bindBtn = document.createElement('button');
+        bindBtn.type = 'button';
+        bindBtn.textContent = hasAnchor ? '🔗 改绑当前句' : '🔗 绑定当前句';
+        bindBtn.title = hasAnchor
+          ? '将这条批注重新绑定到左侧当前选中的 PDF 句子/段落'
+          : '将这条全稿批注绑定到左侧当前选中的 PDF 句子/段落';
+        bindBtn.onclick = async () => {
+          const ctx = buildCommentTargetFromActiveContext();
+          if (!ctx || !ctx.item_id) {
+            showToast('请先在左侧 PDF 点击要对应的句子或段落');
+            return;
+          }
+          try {
+            const res = await callCommentsApi({
+              action: 'reanchor_thread',
+              thread_id: t.id,
+              item_id: ctx.item_id,
+              tex_rel: ctx.tex_rel || '',
+              line_start: ctx.line_start || null,
+              line_end: ctx.line_end || null,
+              quote: ctx.quote || '',
+            });
+            if (res && res.ok) {
+              commentsData = res;
+              renderCommentsList();
+              renderZhPane(true);
+              if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
+              showToast(hasAnchor ? `🔗 已改绑批注至 ${ctx.item_id}` : `🔗 已绑定批注至 ${ctx.item_id}`);
+            }
+          } catch (e) {
+            showToast('绑定批注失败: ' + (e?.message || e));
+          }
+        };
+        acts.appendChild(bindBtn);
+
+        if (hasAnchor) {
+          const unbindBtn = document.createElement('button');
+          unbindBtn.type = 'button';
+          unbindBtn.textContent = '✕ 取消绑定';
+          unbindBtn.title = '取消当前位置绑定，恢复为全稿批注并移除 PDF 标点';
+          unbindBtn.onclick = async () => {
+            try {
+              const res = await callCommentsApi({
+                action: 'reanchor_thread',
+                thread_id: t.id,
+                item_id: '',
+                tex_rel: '',
+                line_start: null,
+                line_end: null,
+                quote: '',
+              });
+              if (res && res.ok) {
+                commentsData = res;
+                renderCommentsList();
+                renderZhPane(true);
+                if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
+                showToast('已取消批注位置绑定');
+              }
+            } catch (e) {
+              showToast('取消绑定失败: ' + (e?.message || e));
+            }
+          };
+          acts.appendChild(unbindBtn);
+        }
+
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.textContent = '🗑 删除';
@@ -11705,6 +12024,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         frag.appendChild(card);
       });
       commentsList.appendChild(frag);
+      renderPdfCommentOverlays();
     }
 
     async function loadComments(silent = true) {
@@ -12359,6 +12679,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             flashPdfBlock(hit.id);
           }
           jumpToZhItem(hit.id, true);
+          if (rightPaneMode === 'comments' && typeof syncCommentDraftTargetFromActive === 'function') {
+            syncCommentDraftTargetFromActive(false);
+          }
           if (isTexPaneVisible()) {
             jumpToTexItem(hit.id, false);
           }
@@ -14833,7 +15156,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       });
     }
     if (commentClearTargetBtn) {
-      commentClearTargetBtn.onclick = () => { commentDraftTarget = null; updateCommentComposerTarget(); };
+      commentClearTargetBtn.onclick = () => {
+        commentDraftTarget = null;
+        commentDraftExplicitGeneral = true;
+        updateCommentComposerTarget();
+      };
+    }
+    if (commentBindActiveBtn) {
+      commentBindActiveBtn.onclick = () => {
+        commentDraftExplicitGeneral = false;
+        syncCommentDraftTargetFromActive(true);
+      };
     }
     const submitNewComment = async () => {
       if (!commentNewText) return;
@@ -14841,6 +15174,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!txt) { showToast('请输入批注内容'); return; }
       const author = (commentAuthorInput?.value || 'Author').trim() || 'Author';
       safeStorageSet('paper_comment_author', author);
+      if (!commentDraftTarget && !commentDraftExplicitGeneral) {
+        commentDraftTarget = buildCommentTargetFromActiveContext();
+      }
       const t = commentDraftTarget || {};
       try {
         const res = await callCommentsApi({
@@ -14856,12 +15192,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (res && res.ok) {
           commentsData = res;
           commentNewText.value = '';
-          commentDraftTarget = null;
+          commentDraftExplicitGeneral = false;
+          commentDraftTarget = buildCommentTargetFromActiveContext();
           updateCommentComposerTarget();
           renderCommentsList();
           renderZhPane(true);
           if (typeof broadcastCollabEvent === 'function') broadcastCollabEvent('comments_updated');
-          showToast('✅ 批注已保存');
+          showToast(t.item_id ? `✅ 批注已绑定至 ${t.item_id}` : '✅ 全稿批注已保存');
         }
       } catch (e) {
         showToast('发表批注失败: ' + (e?.message || e));
@@ -16632,6 +16969,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           collabState.inviteLinks = msg.inviteLinks;
         }
         if (msg.edits) applyAuthorEditsPayload(msg.edits);
+        if (commentAuthorInput && collabState.user && collabState.user !== 'Collaborator' && !safeStorageGet('paper_comment_author', '')) {
+          commentAuthorInput.value = collabState.user;
+        }
         collabUpdateUi();
         if (currentTex && currentTex.available) collabJoinActiveFile();
       } else if (type === 'presence') {

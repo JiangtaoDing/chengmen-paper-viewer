@@ -38,7 +38,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.8.2"
+SERVER_VERSION = "0.8.3"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -621,7 +621,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "create_thread", "reply", "resolve", "reopen", "delete_thread", "export_markdown"]},
+                "action": {"type": "string", "enum": ["list", "create_thread", "reply", "resolve", "reopen", "reanchor_thread", "delete_thread", "export_markdown"]},
                 "thread_id": {"type": "string"},
                 "item_id": {"type": "string"},
                 "tex_rel": {"type": "string"},

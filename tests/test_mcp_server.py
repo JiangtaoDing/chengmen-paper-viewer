@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.8.2")
+        self.assertEqual(pj["version"], "0.8.3")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -1606,6 +1606,93 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                     os.environ.pop("CHENGMEN_SIDECAR_PID", None)
                 else:
                     os.environ["CHENGMEN_SIDECAR_PID"] = orig_env
+
+    def test_v083_reanchor_comment_thread_tool(self) -> None:
+        """Regression test for v0.8.3: reanchor_thread binds an un-anchored comment to a PDF item/quote/line."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir()
+            pdf = pdir / "main.pdf"
+            _make_sample_pdf(pdf)
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            # 1. Create an un-anchored whole-paper comment
+            r1 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "app_comments",
+                    "arguments": {
+                        "action": "create_thread",
+                        "pdf_path": str(pdf),
+                        "author": "ReviewerA",
+                        "text": "Suggested rewrite for Section 2.1.",
+                    },
+                },
+            })
+            assert r1 is not None and not r1["result"]["isError"]
+            sc1 = r1["result"]["structuredContent"]
+            tid = sc1["thread"]["id"]
+            self.assertEqual(sc1["thread"]["item_id"], "")
+            self.assertEqual(sc1["thread"]["quote"], "")
+
+            # 2. Re-anchor the thread to 2.1-P1 + exact quote + tex line span
+            r2 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "app_comments",
+                    "arguments": {
+                        "action": "reanchor_thread",
+                        "pdf_path": str(pdf),
+                        "thread_id": tid,
+                        "item_id": "2.1-P1",
+                        "tex_rel": "sections/sec2.tex",
+                        "line_start": 18,
+                        "line_end": 22,
+                        "quote": "Direct KV-cache reuse requires identical architectures.",
+                    },
+                },
+            })
+            assert r2 is not None and not r2["result"]["isError"]
+            th = r2["result"]["structuredContent"]["thread"]
+            self.assertEqual(th["id"], tid)
+            self.assertEqual(th["item_id"], "2.1-P1")
+            self.assertEqual(th["tex_rel"], "sections/sec2.tex")
+            self.assertEqual(th["line_start"], 18)
+            self.assertEqual(th["line_end"], 22)
+            self.assertIn("Direct KV-cache reuse", th["quote"])
+
+            # 3. Verify persistence via fresh list call
+            r3 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "app_comments", "arguments": {"action": "list", "pdf_path": str(pdf)}},
+            })
+            assert r3 is not None and not r3["result"]["isError"]
+            listed = r3["result"]["structuredContent"]["threads"]
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["item_id"], "2.1-P1")
+
+            # 4. Unbind via reanchor_thread with empty anchor clears item_id, tex_rel, lines & quote
+            r4 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "app_comments",
+                    "arguments": {
+                        "action": "reanchor_thread",
+                        "pdf_path": str(pdf),
+                        "thread_id": tid,
+                        "item_id": "",
+                        "tex_rel": "",
+                        "quote": "",
+                    },
+                },
+            })
+            assert r4 is not None and not r4["result"]["isError"]
+            th_un = r4["result"]["structuredContent"]["thread"]
+            self.assertEqual(th_un["item_id"], "")
+            self.assertEqual(th_un["tex_rel"], "")
+            self.assertIsNone(th_un["line_start"])
+            self.assertEqual(th_un["quote"], "")
 
 
 if __name__ == "__main__":

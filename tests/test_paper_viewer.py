@@ -3149,6 +3149,66 @@ async function collabProxyRequest(_url, {{ payload }}) {{
             self.assertEqual(res.returncode, 0, f"Relay reconnect harness failed: {res.stderr}\n{res.stdout}")
             self.assertIn("RELAY_RECONNECT_OK", res.stdout)
 
+    def test_v083_comment_auto_anchor_and_pdf_pin_overlays(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            ".pdf-comment-wash",
+            ".pdf-comment-sent-hl",
+            ".pdf-comment-pin",
+            ".comment-thread.is-flash",
+            'id="commentBindActiveBtn"',
+            "ov-comment",
+            "function findMatchingEnSentIndices(",
+            "function renderPdfCommentOverlays(",
+            "function buildCommentTargetFromActiveContext(",
+            "function syncCommentDraftTargetFromActive(",
+            "async function focusCommentThreadFromPdf(",
+            "reanchor_thread",
+            "🔗 改绑当前句",
+            "✕ 取消绑定",
+        ):
+            self.assertIn(marker, html)
+
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            start = html.index("function findMatchingEnSentIndices(")
+            brace = html.index(") {", start) + 2
+            depth = 0
+            fn_src = ""
+            for idx in range(brace, len(html)):
+                ch = html[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        fn_src = html[start:idx + 1]
+                        break
+            self.assertTrue(fn_src, "Could not extract findMatchingEnSentIndices")
+            harness = f"""
+{fn_src}
+const item = {{
+  id: '2.1-P1',
+  sent_map: {{
+    en_sents: [
+      {{ text: 'Direct KV-cache reuse (e.g., KVCOMM; Ye et al., 2025) requires identical architectures.' }},
+      {{ text: 'Among heterogeneous prefill-only methods, Cache-to-Cache (C2C) is the representative approach.' }},
+    ],
+  }},
+}};
+const exact = findMatchingEnSentIndices(item, 'Direct KV-cache reuse (e.g., KVCOMM; Ye et al., 2025) requires identical architectures.');
+if (exact.length !== 1 || exact[0] !== 0) throw new Error('Exact match failed: ' + JSON.stringify(exact));
+const fuzzy = findMatchingEnSentIndices(item, 'Cache-to-Cache (C2C) is representative approach among heterogeneous prefill methods');
+if (fuzzy.length !== 1 || fuzzy[0] !== 1) throw new Error('Fuzzy match failed: ' + JSON.stringify(fuzzy));
+console.log('COMMENT_MATCH_OK');
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"Comment match harness failed: {res.stderr}\n{res.stdout}")
+            self.assertIn("COMMENT_MATCH_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
