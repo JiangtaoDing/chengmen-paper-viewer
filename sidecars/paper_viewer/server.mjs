@@ -205,6 +205,7 @@ function ensurePythonWorker() {
         PYTHONIOENCODING: 'utf-8',
         PYTHONUTF8: '1',
         CHENGMEN_BRIDGE_JS_PATH: SIDECAR_BRIDGE_JS,
+        CHENGMEN_SIDECAR_PID: String(process.pid),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,

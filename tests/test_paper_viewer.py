@@ -3048,6 +3048,107 @@ globalThis.WebSocket = FakeWebSocket;
         ):
             self.assertIn(marker, html)
 
+    def test_v082_collab_session_persistence_and_relay_auto_reconnect(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            "paper_collab_session",
+            "function saveCollabSessionMeta(",
+            "async function loadCollabSessionMetaAsync(",
+            "function clearCollabSessionMeta(",
+            "function scheduleRelayReconnect(",
+            "function attachHostToLanRoom(",
+            "async function autoRestoreCollabSession(",
+            "🔄 协同重连中",
+        ):
+            self.assertIn(marker, html)
+
+        # Ensure Phase 3 / collab JS still contains zero .innerHTML usages
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        # Execute real Node harness verifying scheduleRelayReconnect handles expired / transient disconnect
+        # with backoff retry without clearing session or permanently disconnecting.
+        node_bin = shutil.which("node")
+        if node_bin:
+            def extract_fn(header: str) -> str:
+                start = html.index(header)
+                brace = html.index(") {", start) + 2
+                depth = 0
+                for idx in range(brace, len(html)):
+                    ch = html[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return html[start:idx + 1]
+                raise AssertionError(f"Unbalanced braces for {header}")
+
+            fn_sched = extract_fn("function scheduleRelayReconnect(")
+            fn_relay = extract_fn("async function connectCollabViaRelay(")
+            harness = f"""
+const IS_MCP_APP = true;
+const document = {{ hidden: false }};
+let currentPdfPath = '/tmp/paper.pdf';
+const currentTex = {{ available: false }};
+const toasts = [];
+let clearedSession = 0;
+let connectAttempt = 0;
+const collabState = {{
+  transport: 'relay', token: 'edt_1', user: 'Guest',
+  ws: null, connected: false, connecting: false, manualDisconnect: false,
+  apiBase: 'http://10.0.0.2:8790/r/demo/api', wsUrl: 'ws://10.0.0.2:8790/r/demo/ws',
+  clientId: '', inFlight: null, reconnectTimer: null, relayPollTimer: null,
+  relayOutbox: [], relaySending: false, relayReconnectAttempt: 0, remoteRpcUrl: 'http://10.0.0.2:8790/r/demo/rpc',
+}};
+const MCP_BRIDGE = {{ callTool: async () => ({{ ok: true }}) }};
+function collabUpdateUi() {{}}
+function showToast(m) {{ toasts.push(String(m)); }}
+function clearCollabSessionMeta() {{ clearedSession += 1; }}
+function disconnectCollabRoom(m) {{ collabState.manualDisconnect = m; collabState.connected = false; }}
+function collabHandleServerMsg() {{}}
+function collabJoinActiveFile() {{}}
+function applyOpenPaperPayload() {{}}
+async function collabProxyRequest(_url, {{ payload }}) {{
+  if (payload.action === 'connect') {{
+    connectAttempt += 1;
+    if (connectAttempt === 1) return {{ ok: false, status: 0, error: 'ECONNREFUSED' }};
+    return {{ ok: true, clientId: 'cid_' + connectAttempt, messages: [] }};
+  }}
+  if (payload.action === 'poll') {{
+    return {{ ok: true, expired: true }};
+  }}
+  return {{ ok: true }};
+}}
+{fn_sched}
+{fn_relay}
+(async () => {{
+  // 1. Initial connect fails transiently -> scheduleRelayReconnect MUST arm retry (not clear session!)
+  await connectCollabViaRelay();
+  if (!collabState.connecting || collabState.relayReconnectAttempt !== 1) {{
+    throw new Error('Expected relayReconnectAttempt=1 on transient connect failure');
+  }}
+  if (clearedSession !== 0) throw new Error('Must NOT clear session on transient failure');
+  if (!collabState.reconnectTimer) throw new Error('Expected reconnectTimer to be armed');
+  clearTimeout(collabState.reconnectTimer);
+  collabState.reconnectTimer = null;
+
+  // 2. Second connect succeeds -> resets attempt counter to 0 and shows recovered toast
+  await connectCollabViaRelay();
+  if (!collabState.connected || collabState.relayReconnectAttempt !== 0) {{
+    throw new Error('Expected connected=true and attempt reset to 0 after recovery');
+  }}
+  if (!toasts.some(t => t.includes('已自动重连'))) {{
+    throw new Error('Expected auto-reconnect success toast');
+  }}
+  if (collabState.relayPollTimer) clearTimeout(collabState.relayPollTimer);
+  console.log('RELAY_RECONNECT_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"Relay reconnect harness failed: {res.stderr}\n{res.stdout}")
+            self.assertIn("RELAY_RECONNECT_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

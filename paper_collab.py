@@ -1596,12 +1596,58 @@ def _firewall_hint_for(port: int) -> str:
     return f"sudo ufw allow {port}/tcp"
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok) and exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _get_sidecar_parent_pid() -> int:
+    raw = str(os.environ.get("CHENGMEN_SIDECAR_PID") or "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if val > 0:
+            return val
+    return 0
+
+
 class LanRoomManager:
-    """Thread-safe lifecycle manager for a local one-click LAN collab_server instance."""
+    """Thread-safe lifecycle manager for a local one-click LAN collab_server instance.
+
+    Persists runtime state in `lan_server.json` so hot-reloaded `mcp_server.py`
+    workers seamlessly re-attach to an already-running `collab_server` without
+    disconnecting active collaborators.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[Any] | None = None
+        self._detached_pid: int = 0
+        self._parent_pid: int = 0
+        self._store_dir: Path | None = None
         self._port: int = 0
         self._host: str = "0.0.0.0"
         self._admin_token: str = ""
@@ -1611,15 +1657,166 @@ class LanRoomManager:
         self._rooms: dict[str, dict[str, Any]] = {}  # abs_pdf_str -> room info
         self._active_pdf: str = ""
 
+    def _resolve_store_dir(self, data_dir: Path | str | None = None) -> Path:
+        if data_dir:
+            return Path(data_dir).resolve()
+        if self._store_dir is not None:
+            return self._store_dir
+        return Path.home() / ".chengmen_collab_server"
+
+    @staticmethod
+    def _probe_healthz(port: int, admin_token: str = "") -> dict[str, Any] | None:
+        if not isinstance(port, int) or port <= 0 or port > 65535:
+            return None
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+        try:
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status != 200:
+                return None
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not data.get("ok") or data.get("service") != "chengmen-collab-server":
+                return None
+            if admin_token:
+                conn.request("GET", "/api/rooms", headers={"X-Admin-Token": admin_token})
+                r2 = conn.getresponse()
+                raw2 = r2.read().decode("utf-8", errors="replace")
+                if r2.status != 200:
+                    return None
+                d2 = json.loads(raw2)
+                if not isinstance(d2, dict) or not d2.get("ok"):
+                    return None
+            return data
+        except Exception:
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _terminate_pid(pid: int) -> None:
+        if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True,
+                    timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                os.kill(pid, 15)
+        except Exception:
+            pass
+
     def _is_alive_locked(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        if self._proc is not None:
+            return self._proc.poll() is None
+        if self._detached_pid > 0 and self._port > 0:
+            if not _is_pid_alive(self._detached_pid):
+                return False
+            health = self._probe_healthz(self._port, self._admin_token)
+            if not health:
+                return False
+            if isinstance(health.get("lanIps"), list):
+                self._lan_ips = list(health["lanIps"])
+            if health.get("primaryIp"):
+                self._primary_ip = str(health["primaryIp"])
+            return True
+        return False
 
     def _reset_locked(self) -> None:
         self._proc = None
+        self._detached_pid = 0
+        self._parent_pid = 0
         self._port = 0
         self._admin_token = ""
         self._rooms.clear()
         self._active_pdf = ""
+
+    def _save_runtime_manifest_locked(self, store_dir: Path) -> None:
+        pid = self._proc.pid if self._proc is not None else self._detached_pid
+        if pid <= 0 or self._port <= 0:
+            return
+        try:
+            store_dir.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "version": 1,
+                "pid": pid,
+                "parent_pid": self._parent_pid,
+                "host": self._host,
+                "port": self._port,
+                "admin_token": self._admin_token,
+                "sandbox_mode": self._sandbox_mode,
+                "primary_ip": self._primary_ip,
+                "lan_ips": list(self._lan_ips),
+                "rooms": dict(self._rooms),
+                "active_pdf": self._active_pdf,
+                "updated_at": _now_iso(),
+            }
+            mf_path = store_dir / "lan_server.json"
+            tmp = store_dir / f"lan_server.json.tmp.{os.getpid()}"
+            tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, mf_path)
+            (store_dir / "lan_server.pid").write_text(str(pid), encoding="utf-8")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _clear_runtime_manifest_files(store_dir: Path | None) -> None:
+        if store_dir is None:
+            return
+        for fname in ("lan_server.json", "lan_server.pid"):
+            try:
+                (store_dir / fname).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _try_reattach_locked(self, data_dir: Path | str | None = None) -> bool:
+        store_dir = self._resolve_store_dir(data_dir)
+        mf_path = store_dir / "lan_server.json"
+        if not mf_path.is_file():
+            return False
+        try:
+            raw = json.loads(mf_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+            pid = int(raw.get("pid") or 0)
+            port = int(raw.get("port") or 0)
+            admin_token = str(raw.get("admin_token") or "")
+            parent_pid = int(raw.get("parent_pid") or 0)
+        except Exception:
+            return False
+        if pid <= 0 or port <= 0 or not admin_token:
+            return False
+        # If the old collab_server is bound to a dead parent Sidecar (e.g., full plugin upgrade),
+        # do NOT attach to a doomed server that is about to exit within <=3s.
+        if parent_pid > 0 and not _is_pid_alive(parent_pid):
+            return False
+        if not _is_pid_alive(pid):
+            self._clear_runtime_manifest_files(store_dir)
+            return False
+        health = self._probe_healthz(port, admin_token)
+        if not health:
+            return False
+        self._proc = None
+        self._detached_pid = pid
+        self._parent_pid = parent_pid
+        self._store_dir = store_dir
+        self._host = str(raw.get("host") or "0.0.0.0")
+        self._port = port
+        self._admin_token = admin_token
+        self._sandbox_mode = str(health.get("sandboxMode") or raw.get("sandbox_mode") or "local")
+        self._primary_ip = str(health.get("primaryIp") or raw.get("primary_ip") or "127.0.0.1")
+        self._lan_ips = list(health.get("lanIps") or raw.get("lan_ips") or [])
+        rooms = raw.get("rooms")
+        self._rooms = dict(rooms) if isinstance(rooms, dict) else {}
+        self._active_pdf = str(raw.get("active_pdf") or "")
+        return True
 
     def _format_room_payload_locked(self, pdf_key: str) -> dict[str, Any]:
         room = self._rooms.get(pdf_key) or (
@@ -1661,17 +1858,23 @@ class LanRoomManager:
             "firewall_cmd": _firewall_hint_for(self._port),
         }
 
-    def status(self, pdf_path: Path | str | None = None) -> dict[str, Any]:
+    def status(
+        self,
+        pdf_path: Path | str | None = None,
+        *,
+        data_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if not self._is_alive_locked():
                 self._reset_locked()
-                return {
-                    "ok": True,
-                    "running": False,
-                    "port": 8790,
-                    "primary_ip": "",
-                    "lan_ips": [],
-                }
+                if not self._try_reattach_locked(data_dir):
+                    return {
+                        "ok": True,
+                        "running": False,
+                        "port": 8790,
+                        "primary_ip": "",
+                        "lan_ips": [],
+                    }
             pdf_key = str(Path(pdf_path).resolve()) if pdf_path else self._active_pdf
             return self._format_room_payload_locked(pdf_key)
 
@@ -1702,6 +1905,8 @@ class LanRoomManager:
             pdf_key = str(abs_pdf)
             self._rooms[pdf_key] = room_obj
             self._active_pdf = pdf_key
+            if self._store_dir is not None:
+                self._save_runtime_manifest_locked(self._store_dir)
             return self._format_room_payload_locked(pdf_key)
         finally:
             conn.close()
@@ -1729,43 +1934,49 @@ class LanRoomManager:
             return {"ok": False, "running": False, "error": f"未找到协同服务端脚本: {server_mjs}"}
 
         with self._lock:
+            store_dir = self._resolve_store_dir(data_dir)
+            if not self._is_alive_locked():
+                self._reset_locked()
+                self._try_reattach_locked(store_dir)
+
             if self._is_alive_locked():
                 pdf_key = str(abs_pdf)
                 if pdf_key in self._rooms:
                     self._active_pdf = pdf_key
+                    if self._store_dir is not None:
+                        self._save_runtime_manifest_locked(self._store_dir)
                     return self._format_room_payload_locked(pdf_key)
                 return self._register_room_on_running_locked(abs_pdf)
 
             self._reset_locked()
-            store_dir = (
-                Path(data_dir).resolve()
-                if data_dir
-                else (Path.home() / ".chengmen_collab_server")
-            )
             store_dir.mkdir(parents=True, exist_ok=True)
             pid_file = store_dir / "lan_server.pid"
+            mf_file = store_dir / "lan_server.json"
 
-            # Clean up any stale orphaned collab_server PID recorded by a previous hot-reloaded worker
+            # Clean up any stale or doomed collab_server PID so we reclaim the exact same port.
+            stale_pids: set[int] = set()
+            if mf_file.is_file():
+                try:
+                    raw_mf = json.loads(mf_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_mf, dict) and int(raw_mf.get("pid") or 0) > 0:
+                        stale_pids.add(int(raw_mf["pid"]))
+                except Exception:
+                    pass
             if pid_file.is_file():
                 try:
                     old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                    if old_pid > 0 and old_pid != os.getpid():
-                        if os.name == "nt":
-                            subprocess.run(
-                                ["taskkill", "/PID", str(old_pid), "/F"],
-                                capture_output=True,
-                                timeout=3,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                            )
-                        else:
-                            os.kill(old_pid, 15)
-                        time.sleep(0.25)
+                    if old_pid > 0:
+                        stale_pids.add(old_pid)
                 except Exception:
                     pass
-                try:
-                    pid_file.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            if stale_pids:
+                for spid in stale_pids:
+                    self._terminate_pid(spid)
+                time.sleep(0.35)
+                self._clear_runtime_manifest_files(store_dir)
+
+            sidecar_pid = _get_sidecar_parent_pid()
+            parent_pid_for_server = sidecar_pid if sidecar_pid > 0 else os.getpid()
 
             cmd = [
                 node_bin,
@@ -1775,61 +1986,69 @@ class LanRoomManager:
                 "--port", str(req_port),
                 "--auto-port",
                 "--json-ready",
-                "--parent-pid", str(os.getpid()),
+                "--parent-pid", str(parent_pid_for_server),
                 "--data-dir", str(store_dir),
             ]
             env = os.environ.copy()
             env["CHENGMEN_PYTHON"] = sys.executable
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(server_mjs.parent.parent),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
 
-            ready_q: queue.Queue[tuple[str, str]] = queue.Queue()
+            # Write collab_server stdout/stderr to a log file (NOT a pipe) so hot-reloading
+            # mcp_server.py never triggers EPIPE in the detached collab_server Node process.
+            log_path = store_dir / "lan_server.log"
+            try:
+                log_fh = open(log_path, "wb")
+            except OSError:
+                log_path = store_dir / f"lan_server_{os.getpid()}.log"
+                log_fh = open(log_path, "wb")
 
-            def _drain_stream(stream: Any, tag: str) -> None:
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(server_mjs.parent.parent),
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fh,
+                "stderr": log_fh,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            elif sidecar_pid > 0:
+                popen_kwargs["start_new_session"] = True
+
+            try:
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+            finally:
                 try:
-                    for ln in iter(stream.readline, ""):
-                        if tag == "out" and ln.startswith("__CHENGMEN_READY__:"):
-                            ready_q.put(("ready", ln[len("__CHENGMEN_READY__:"):].strip()))
-                        elif tag == "err" and ln.strip():
-                            ready_q.put(("err", ln.strip()))
+                    log_fh.close()
                 except Exception:
                     pass
-                finally:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-
-            threading.Thread(target=_drain_stream, args=(proc.stdout, "out"), daemon=True).start()
-            threading.Thread(target=_drain_stream, args=(proc.stderr, "err"), daemon=True).start()
 
             deadline = time.monotonic() + 15.0
             ready_data: dict[str, Any] | None = None
             err_lines: list[str] = []
             while time.monotonic() < deadline:
+                try:
+                    txt = log_path.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    txt = ""
+                if txt:
+                    err_lines = []
+                    for ln in txt.splitlines():
+                        s = ln.strip()
+                        if s.startswith("__CHENGMEN_READY__:"):
+                            try:
+                                ready_data = json.loads(s[len("__CHENGMEN_READY__:"):].strip())
+                                break
+                            except Exception:
+                                pass
+                        elif s:
+                            err_lines.append(s)
+                    if ready_data is not None:
+                        break
                 if proc.poll() is not None:
                     break
-                rem = max(0.05, min(0.25, deadline - time.monotonic()))
-                try:
-                    kind, payload = ready_q.get(timeout=rem)
-                    if kind == "ready":
-                        ready_data = json.loads(payload)
-                        break
-                    if kind == "err":
-                        err_lines.append(payload)
-                except queue.Empty:
-                    continue
+                time.sleep(0.05)
 
             if not ready_data or not ready_data.get("ready"):
                 try:
@@ -1844,10 +2063,9 @@ class LanRoomManager:
                 return {"ok": False, "running": False, "error": f"局域网协同服务启动失败: {detail}"}
 
             self._proc = proc
-            try:
-                pid_file.write_text(str(proc.pid), encoding="utf-8")
-            except Exception:
-                pass
+            self._detached_pid = 0
+            self._parent_pid = parent_pid_for_server
+            self._store_dir = store_dir
             self._host = bind_host
             self._port = int(ready_data.get("port") or req_port)
             self._admin_token = str(ready_data.get("adminToken") or "")
@@ -1859,13 +2077,34 @@ class LanRoomManager:
                 pdf_key = str(abs_pdf)
                 self._rooms[pdf_key] = room_obj
                 self._active_pdf = pdf_key
+            self._save_runtime_manifest_locked(store_dir)
             return self._format_room_payload_locked(str(abs_pdf))
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, data_dir: Path | str | None = None) -> dict[str, Any]:
         with self._lock:
             proc = self._proc
+            detached_pid = self._detached_pid
+            store_dir = self._resolve_store_dir(data_dir)
             self._reset_locked()
+        extra_pids: set[int] = set()
+        if detached_pid > 0:
+            extra_pids.add(detached_pid)
+        for fname, is_json in (("lan_server.json", True), ("lan_server.pid", False)):
+            fp = store_dir / fname
+            if fp.is_file():
+                try:
+                    if is_json:
+                        obj = json.loads(fp.read_text(encoding="utf-8"))
+                        if isinstance(obj, dict) and int(obj.get("pid") or 0) > 0:
+                            extra_pids.add(int(obj["pid"]))
+                    else:
+                        v = int(fp.read_text(encoding="utf-8").strip())
+                        if v > 0:
+                            extra_pids.add(v)
+                except Exception:
+                    pass
         if proc is not None and proc.poll() is None:
+            extra_pids.discard(proc.pid)
             try:
                 proc.terminate()
                 proc.wait(timeout=3)
@@ -1874,11 +2113,24 @@ class LanRoomManager:
                     proc.kill()
                 except Exception:
                     pass
+        for pid in extra_pids:
+            self._terminate_pid(pid)
+        self._clear_runtime_manifest_files(store_dir)
         return {"ok": True, "running": False}
 
 
 _LAN_ROOM_MGR = LanRoomManager()
-atexit.register(_LAN_ROOM_MGR.stop)
+
+
+def _atexit_stop_lan_room_if_not_sidecar() -> None:
+    """Keep collab_server alive across mcp_server.py hot-reloads under Sidecar."""
+    sidecar_pid = _get_sidecar_parent_pid()
+    if sidecar_pid > 0 and _is_pid_alive(sidecar_pid):
+        return
+    _LAN_ROOM_MGR.stop()
+
+
+atexit.register(_atexit_stop_lan_room_if_not_sidecar)
 
 
 def manage_lan_room(
@@ -1892,13 +2144,13 @@ def manage_lan_room(
 ) -> dict[str, Any]:
     act = (action or "status").strip().lower()
     if act == "status":
-        return _LAN_ROOM_MGR.status(pdf_path)
+        return _LAN_ROOM_MGR.status(pdf_path, data_dir=data_dir)
     if act == "start":
         if not pdf_path:
             return {"ok": False, "running": False, "error": "请先打开一篇论文 PDF 再点击一键开房。"}
         return _LAN_ROOM_MGR.start(pdf_path, port=port, host=host, data_dir=data_dir)
     if act == "stop":
-        return _LAN_ROOM_MGR.stop()
+        return _LAN_ROOM_MGR.stop(data_dir=data_dir)
     if act == "open_browser":
         import webbrowser
         target = str(url or "").strip()

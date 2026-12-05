@@ -40,7 +40,17 @@ import { attachWebSocketServer } from './ws_lite.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
 const MCP_SERVER_PY = join(PLUGIN_ROOT, 'mcp_server.py');
+const PAPER_VIEWER_PY = join(PLUGIN_ROOT, 'paper_viewer.py');
+const PAPER_COLLAB_PY = join(PLUGIN_ROOT, 'paper_collab.py');
 const COLLAB_BRIDGE_JS = join(__dirname, 'collab_bridge.js');
+
+// Suppress EPIPE when detached collab_server outlives its launching Python worker during hot-reload.
+if (process.stdout && typeof process.stdout.on === 'function') {
+  process.stdout.on('error', () => {});
+}
+if (process.stderr && typeof process.stderr.on === 'function') {
+  process.stderr.on('error', () => {});
+}
 
 function resolvePythonExe() {
   if (process.env.CHENGMEN_PYTHON && process.env.CHENGMEN_PYTHON.trim()) {
@@ -204,16 +214,41 @@ class PythonMcpWorker {
     this.pythonExe = pythonExe;
     this.dataDir = dataDir;
     this.proc = null;
+    this.startedMtime = 0;
     this.nextId = 1;
     this.pending = new Map();
     this.closed = false;
   }
 
+  _pySourceMtime() {
+    let mt = 0;
+    for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_COLLAB_PY]) {
+      try {
+        const cur = statSync(p).mtimeMs;
+        if (cur > mt) mt = cur;
+      } catch {
+        // ignore missing file
+      }
+    }
+    return mt;
+  }
+
   ensure() {
     if (this.closed) throw new Error('Worker is shut down');
-    if (this.proc && !this.proc.killed && this.proc.exitCode === null) return this.proc;
+    const latestMtime = this._pySourceMtime();
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+      // Transparently hot-reload internal Python worker when .py files update while keeping WS/relay clients alive.
+      if (latestMtime > this.startedMtime && this.pending.size === 0) {
+        const oldProc = this.proc;
+        this.proc = null;
+        try { oldProc.kill(); } catch {}
+      } else {
+        return this.proc;
+      }
+    }
 
     mkdirSync(this.dataDir, { recursive: true });
+    this.startedMtime = latestMtime;
     const child = spawn(this.pythonExe, ['-B', MCP_SERVER_PY, '--data-dir', this.dataDir], {
       cwd: PLUGIN_ROOT,
       env: {
@@ -542,7 +577,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.8.1',
+        version: '0.8.2',
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',
@@ -557,7 +592,7 @@ export async function startCollabServer({
       const body = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>Chengmen Collab Server</title>` +
         `<style>body{font-family:system-ui,sans-serif;background:#181a20;color:#eaecef;max-width:720px;margin:48px auto;padding:0 20px;line-height:1.6}` +
         `code{background:#262a34;padding:2px 6px;border-radius:4px;color:#7cb7ff}.card{background:#22252d;border:1px solid #363b47;border-radius:10px;padding:18px;margin-top:16px}</style></head>` +
-        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v0.6.0)</h1>` +
+        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v0.8.2)</h1>` +
         `<div class="card"><div>当前在线论文房间数：<strong>${roomsSummary.length}</strong> · 编译沙箱模式：<code>${sandboxMode}</code></div>` +
         `<p style="color:#98a0ad;margin-bottom:0">请使用房主分享的带权限邀请链接 <code>/r/&lt;roomId&gt;?token=&lt;role_token&gt;</code> 访问对应论文协同空间。</p></div></body></html>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });

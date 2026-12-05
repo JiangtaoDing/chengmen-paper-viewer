@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.8.1")
+        self.assertEqual(pj["version"], "0.8.2")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -1510,6 +1510,102 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             self.assertNotIn("ref_papers", proj_names)
             self.assertNotIn("RandomNotes", proj_names)
             self.assertIn("ProjX", proj_names)
+
+    def test_v082_lan_room_survives_worker_hot_reload_and_reattaches(self) -> None:
+        """Regression test for v0.8.2: collab_server survives mcp_server.py hot-reload under Sidecar
+        and a brand-new LanRoomManager seamlessly re-attaches via lan_server.json without dropping port/tokens."""
+        import os
+        import shutil
+        import paper_collab
+
+        if not shutil.which("node"):
+            self.skipTest("Node.js not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir()
+            pdf = pdir / "main.pdf"
+            _make_sample_pdf(pdf)
+            store = root / "lan_data"
+
+            orig_env = os.environ.get("CHENGMEN_SIDECAR_PID")
+            os.environ["CHENGMEN_SIDECAR_PID"] = str(os.getpid())
+            mgr1 = paper_collab.LanRoomManager()
+            mgr2 = paper_collab.LanRoomManager()
+            try:
+                # 1. Start LAN room under worker #1 (bound to long-lived Sidecar PID)
+                r1 = mgr1.start(pdf, port=0, host="127.0.0.1", data_dir=store)
+                self.assertTrue(r1.get("ok"), f"start failed: {r1}")
+                self.assertTrue(r1.get("running"))
+                port1 = int(r1["port"])
+                rid1 = r1["room_id"]
+                tok1 = r1["owner_token"]
+                self.assertGreater(port1, 0)
+                self.assertTrue(tok1.startswith("own_"))
+
+                mf_path = store / "lan_server.json"
+                self.assertTrue(mf_path.is_file(), "lan_server.json runtime manifest must be written")
+                mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                self.assertEqual(mf["port"], port1)
+                self.assertEqual(mf["parent_pid"], os.getpid())
+                pid1 = int(mf["pid"])
+                self.assertTrue(paper_collab._is_pid_alive(pid1))
+
+                # 2. Simulate mcp_server.py hot-reload: brand-new LanRoomManager #2 (no self._proc!)
+                st2 = mgr2.status(pdf, data_dir=store)
+                self.assertTrue(st2.get("running"), f"mgr2 failed to re-attach: {st2}")
+                self.assertEqual(int(st2["port"]), port1)
+                self.assertEqual(st2["room_id"], rid1)
+                self.assertEqual(st2["owner_token"], tok1)
+
+                # Calling start() on mgr2 must reuse the live room instead of respawning
+                r2 = mgr2.start(pdf, port=port1, host="127.0.0.1", data_dir=store)
+                self.assertTrue(r2.get("running"))
+                self.assertEqual(int(r2["port"]), port1)
+                self.assertEqual(r2["owner_token"], tok1)
+                mf_after = json.loads(mf_path.read_text(encoding="utf-8"))
+                self.assertEqual(int(mf_after["pid"]), pid1, "Must NOT respawn collab_server during re-attach")
+
+                # 3. Verify doomed manifest (dead parent_pid) is NOT blindly re-attached
+                mgr3 = paper_collab.LanRoomManager()
+                dead_store = root / "dead_parent_data"
+                dead_store.mkdir()
+                (dead_store / "lan_server.json").write_text(
+                    json.dumps({
+                        "version": 1,
+                        "pid": pid1,
+                        "parent_pid": 99999999,
+                        "host": "127.0.0.1",
+                        "port": port1,
+                        "admin_token": mf["admin_token"],
+                        "rooms": mf["rooms"],
+                        "active_pdf": mf["active_pdf"],
+                    }),
+                    encoding="utf-8",
+                )
+                st3 = mgr3.status(pdf, data_dir=dead_store)
+                self.assertFalse(st3.get("running"), "Must not attach to a server bound to a dead parent Sidecar")
+
+                # 4. Explicit stop() on detached mgr2 cleanly terminates collab_server & cleans manifest
+                stop_res = mgr2.stop(data_dir=store)
+                self.assertTrue(stop_res.get("ok"))
+                self.assertFalse(stop_res.get("running"))
+                self.assertFalse(mf_path.exists())
+                self.assertFalse((store / "lan_server.pid").exists())
+            finally:
+                try:
+                    mgr2.stop(data_dir=store)
+                except Exception:
+                    pass
+                try:
+                    mgr1.stop(data_dir=store)
+                except Exception:
+                    pass
+                if orig_env is None:
+                    os.environ.pop("CHENGMEN_SIDECAR_PID", None)
+                else:
+                    os.environ["CHENGMEN_SIDECAR_PID"] = orig_env
 
 
 if __name__ == "__main__":
