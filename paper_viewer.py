@@ -470,8 +470,8 @@ def _is_margin_line_number(
     pw: float,
     body_left_x: float | None = None,
 ) -> bool:
-    stripped = re.sub(r"\s+", "", txt)
-    if not stripped or not stripped.isdigit() or len(stripped) > 4:
+    tokens = str(txt or "").split()
+    if not tokens or not all(t.isdigit() and len(t) <= 4 for t in tokens):
         return False
     if x1 - x0 >= 36:
         return False
@@ -593,6 +593,7 @@ def _parse_manual_sent_align(manual_align: Any, n_zh: int, n_en: int) -> list[li
     if not isinstance(manual_align, list) or len(manual_align) != n_zh:
         return None
     out: list[list[int]] = []
+    seen_en: set[int] = set()
     for grp in manual_align:
         if not isinstance(grp, list):
             return None
@@ -606,8 +607,31 @@ def _parse_manual_sent_align(manual_align: Any, n_zh: int, n_en: int) -> list[li
                 return None
             if 0 <= mi < n_en:
                 row.append(mi)
+                seen_en.add(mi)
+            else:
+                return None
+        if n_en > 0 and not row:
+            return None
         out.append(row)
+    if n_en > 0 and max(seen_en, default=-1) < n_en - 1:
+        return None
     return out
+
+
+_FLOAT_FIG_ANCHOR_RE = re.compile(r"^(?:figure|fig\.)\s+[A-Z]?\.?\d+(?:\.\d+)*[a-z]?\s*(?:[.:]|$)", re.I)
+_FLOAT_TAB_ANCHOR_RE = re.compile(r"^(?:table|tab\.)\s+[A-Z]?\.?\d+(?:\.\d+)*[a-z]?\s*(?:[.:]|$)", re.I)
+
+
+def _infer_item_kind(it: dict) -> str:
+    raw = _safe_str(it.get("kind")).strip().lower()
+    if raw:
+        return raw
+    anc = _safe_str(it.get("anchor")).strip()
+    if _FLOAT_FIG_ANCHOR_RE.match(anc):
+        return "figure"
+    if _FLOAT_TAB_ANCHOR_RE.match(anc):
+        return "table"
+    return ""
 
 
 def build_regions(
@@ -634,11 +658,11 @@ def build_regions(
     with _mupdf_lock:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         try:
-            float_items = [it for it in items if it.get("kind") in ("figure", "table")]
-            prose_items = [it for it in items if it.get("kind") not in ("figure", "table")]
+            float_items = [it for it in items if _infer_item_kind(it) in ("figure", "table")]
+            prose_items = [it for it in items if _infer_item_kind(it) not in ("figure", "table")]
 
             prose_anchors = [(it["id"], _item_anchor_phrase(it)) for it in prose_items]
-            float_anchors = [(it["id"], it.get("kind"), _item_anchor_phrase(it)) for it in float_items]
+            float_anchors = [(it["id"], _infer_item_kind(it), _item_anchor_phrase(it)) for it in float_items]
 
             page_dims: list[tuple[float, float]] = []
             raw_blocks_per_page: list[list[tuple[float, float, float, float, str, str, int, float]]] = []
@@ -17502,11 +17526,27 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (texDraftQuickPreviewBtn) texDraftQuickPreviewBtn.onclick = () => collabCompileDraftPreview();
     if (texDraftQuickMergeBtn) texDraftQuickMergeBtn.onclick = () => collabMergeCommitDraft();
     if (collabDisconnectBtn) {
-      collabDisconnectBtn.onclick = () => {
+      collabDisconnectBtn.onclick = async () => {
+        const wasRemote = Boolean(collabState.remoteRpcUrl);
         disconnectCollabRoom(true);
         uninstallRemoteRoomRpcProxy();
         clearCollabSessionMeta();
-        showToast('已断开多人协同房间');
+        if (wasRemote && IS_MCP_APP && MCP_BRIDGE) {
+          if (collabPopover) collabPopover.classList.remove('open');
+          try {
+            const wsArgs = (projectPickerState && Array.isArray(projectPickerState.workspaceUris) && projectPickerState.workspaceUris.length)
+              ? { workspace_uris: projectPickerState.workspaceUris }
+              : {};
+            const sc = await MCP_BRIDGE.callTool('open_paper', wsArgs, 10);
+            if (sc) await applyOpenPaperPayload(sc);
+            else showEmptyGuide('');
+          } catch (_) {
+            showEmptyGuide('');
+          }
+          showToast('已断开多人协同房间，已切回本地工作区');
+        } else {
+          showToast('已断开多人协同房间');
+        }
       };
     }
     if (collabNickInput) {

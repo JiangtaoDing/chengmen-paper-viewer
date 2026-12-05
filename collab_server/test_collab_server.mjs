@@ -379,7 +379,7 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.9.1');
+    assert.equal(health.version, '0.9.2');
     assert.ok(Array.isArray(health.lanIps));
 
     const corsResp = await fetch(`${base}/r/demo/api/draft`, {
@@ -742,6 +742,63 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     try { wsAlice?.close(); } catch {}
     try { wsBob?.close(); } catch {}
     try { wsViewer?.close(); } catch {}
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('server e2e: DELETE /api/rooms/<roomId> evicts active HTTP relay clients cleanly (v0.9.2)', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-del-relay-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath } = makeMinimalTexAndPdf(paperDir);
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'relay-del',
+    dataDir,
+    heartbeatMs: 0,
+    quiet: true,
+  });
+
+  try {
+    const room = srv.initialRooms[0];
+    const base = srv.baseUrl;
+
+    // Connect an HTTP Relay client (Sidecar guest transport)
+    const connResp = await fetch(`${base}/r/relay-del/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'connect', user: 'SidecarGuest' }),
+    });
+    assert.equal(connResp.status, 200);
+    const connData = await connResp.json();
+    assert.equal(connData.ok, true);
+    assert.ok(connData.clientId);
+    assert.equal(srv.relayClients.size, 1, 'Expected 1 active relay client before room delete');
+
+    // Host closes single room via DELETE /api/rooms/relay-del
+    const delResp = await fetch(`${base}/api/rooms/relay-del`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Token': srv.adminToken },
+    });
+    assert.equal(delResp.status, 200);
+    const delData = await delResp.json();
+    assert.equal(delData.ok, true);
+    assert.equal(delData.deleted, 'relay-del');
+    assert.equal(srv.relayClients.size, 0, 'DELETE /api/rooms/:id must evict HTTP relay clients matching rc.room.roomId');
+
+    // Subsequent poll from the evicted relay client is rejected (404 room gone)
+    const pollResp = await fetch(`${base}/r/relay-del/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({ action: 'poll', clientId: connData.clientId }),
+    });
+    assert.equal(pollResp.status, 404);
+  } finally {
     await srv.close();
     rmSync(tmp, { recursive: true, force: true });
   }

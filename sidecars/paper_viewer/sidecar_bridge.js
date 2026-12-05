@@ -94,6 +94,57 @@
     return false;
   }
 
+  function findOpenedAtForPdf(recentList, pdfPath) {
+    const target = normalizeFsPath(pdfPath);
+    if (!target || !Array.isArray(recentList)) return '';
+    for (const r of recentList) {
+      if (r && r.pdf_path && normalizeFsPath(r.pdf_path) === target) {
+        return String(r.opened_at || '');
+      }
+    }
+    return '';
+  }
+
+  function pickWorkspaceStateCandidate(st, wsUris, currentPdf) {
+    if (!st || typeof st !== 'object') return null;
+    const topRecent = Array.isArray(st.recent_papers) ? st.recent_papers[0] : null;
+    const globalPdf = String(st.last_pdf || '').trim();
+    const globalOpenedAt = String(
+      findOpenedAtForPdf(st.recent_papers, globalPdf) || (topRecent && topRecent.opened_at) || ''
+    );
+    if (!Array.isArray(wsUris) || wsUris.length === 0) {
+      return globalPdf ? { pdfPath: globalPdf, openedAt: globalOpenedAt, belongsToMyWs: true } : null;
+    }
+    let bestWs = null;
+    const plp = st.project_last_paper;
+    if (plp && typeof plp === 'object') {
+      for (const entry of Object.values(plp)) {
+        if (!entry || typeof entry !== 'object' || !entry.pdf_path) continue;
+        const p = String(entry.pdf_path).trim();
+        const pr = String(entry.project_root || '').trim();
+        if (!pathBelongsToWorkspace(p, wsUris) && !(pr && pathBelongsToWorkspace(pr, wsUris))) continue;
+        const ts = String(entry.opened_at || findOpenedAtForPdf(st.recent_papers, p) || '');
+        if (!bestWs || ts > bestWs.openedAt) {
+          bestWs = { pdfPath: p, openedAt: ts, belongsToMyWs: true };
+        }
+      }
+    }
+    if (globalPdf && pathBelongsToWorkspace(globalPdf, wsUris)) {
+      if (!bestWs || globalOpenedAt >= bestWs.openedAt) {
+        bestWs = { pdfPath: globalPdf, openedAt: globalOpenedAt, belongsToMyWs: true };
+      }
+    }
+    if (bestWs) return bestWs;
+    const normCur = normalizeFsPath(currentPdf);
+    if (normCur) {
+      const curOpened = findOpenedAtForPdf(st.recent_papers, currentPdf);
+      if (curOpened) {
+        return { pdfPath: currentPdf, openedAt: curOpened, belongsToMyWs: false };
+      }
+    }
+    return null;
+  }
+
   if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
     window.sidecar.onWorkspaceChange((uris) => {
       if (Array.isArray(uris)) {
@@ -167,8 +218,9 @@
             } else if (val.pdf_path) {
               lastSyncedPdf = val.pdf_path;
             }
-            if (Array.isArray(val.recent_papers) && val.recent_papers[0] && val.recent_papers[0].opened_at) {
-              lastSyncedOpenedAt = val.recent_papers[0].opened_at;
+            const matchedOpened = findOpenedAtForPdf(val.recent_papers, lastSyncedPdf);
+            if (matchedOpened) {
+              lastSyncedOpenedAt = matchedOpened;
             }
           }
           resolve(val);
@@ -204,8 +256,9 @@
     } else if (structured && structured.pdf_path) {
       lastSyncedPdf = structured.pdf_path;
     }
-    if (structured && Array.isArray(structured.recent_papers) && structured.recent_papers[0]) {
-      lastSyncedOpenedAt = structured.recent_papers[0].opened_at || lastSyncedOpenedAt;
+    if (structured && Array.isArray(structured.recent_papers) && lastSyncedPdf) {
+      const matchedOpened = findOpenedAtForPdf(structured.recent_papers, lastSyncedPdf);
+      if (matchedOpened) lastSyncedOpenedAt = matchedOpened;
     }
     toolResultListeners.forEach((fn) => {
       try {
@@ -242,33 +295,30 @@
     setInterval(async () => {
       if (document.hidden) return;
       const pickerEl = document.getElementById('emptyGuide');
-      if (pickerEl && pickerEl.classList.contains('open')) return;
+      if (pickerEl && pickerEl.classList.contains('open') && lastSyncedPdf) return;
       if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
       try {
         const st = await callTool('app_get_state', {}, 0);
-        const topRecent = st && Array.isArray(st.recent_papers) ? st.recent_papers[0] : null;
-        const newestOpenedAt = (topRecent && topRecent.opened_at) || '';
-        const newestPdf = (st && st.last_pdf) || '';
-        if (!newestPdf) return;
+        const cand = pickWorkspaceStateCandidate(st, myWorkspaceUris, lastSyncedPdf);
+        if (!cand || !cand.pdfPath) return;
+        const newestPdf = cand.pdfPath;
+        const newestOpenedAt = cand.openedAt || '';
         const normNewest = normalizeFsPath(newestPdf);
         const normLast = normalizeFsPath(lastSyncedPdf);
-        const isSameAsCurrent = Boolean(normLast && normNewest === normLast);
-        const belongsToMyWs = pathBelongsToWorkspace(newestPdf, myWorkspaceUris);
-        // Ignore papers opened in a DIFFERENT project window!
-        if (myWorkspaceUris.length > 0 && !belongsToMyWs && !isSameAsCurrent) {
-          if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
-          return;
-        }
-        const pdfChanged = Boolean(normLast && normNewest !== normLast);
+        const currentBelongsToMyWs = !normLast || pathBelongsToWorkspace(lastSyncedPdf, myWorkspaceUris);
         const externalReopen = Boolean(
           lastSyncedOpenedAt && newestOpenedAt && newestOpenedAt > lastSyncedOpenedAt
         );
-        if (pdfChanged || externalReopen) {
+        const firstWsLoad = Boolean(!normLast && cand.belongsToMyWs && normNewest);
+        const wsPdfChanged = Boolean(
+          normLast && normNewest && normNewest !== normLast && (currentBelongsToMyWs || externalReopen)
+        );
+        if (firstWsLoad || wsPdfChanged || externalReopen) {
           lastSyncedPdf = newestPdf;
           if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
           const sc = await callTool('open_paper', { pdf_path: newestPdf }, 8);
           if (sc) emitToolResult(sc, { fromBackgroundSync: true });
-        } else if (newestOpenedAt && !lastSyncedOpenedAt) {
+        } else if (newestOpenedAt && !lastSyncedOpenedAt && normNewest === normLast) {
           lastSyncedOpenedAt = newestOpenedAt;
         }
       } catch (_) {}

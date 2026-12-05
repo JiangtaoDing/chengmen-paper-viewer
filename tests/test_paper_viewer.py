@@ -3351,6 +3351,177 @@ console.log('WS_ISOLATION_OK');
                 [[0], [1], [2]],
             )
 
+    def test_v092_margin_lineno_block_float_infer_stale_sent_align_and_bridge_candidate(self):
+        """Regression suite for v0.9.2:
+        1) Multi-line left-margin line-number block (ICML style) must be stripped so regions never overlap full-column.
+        2) Float kind inference classifies 'Table 2.' / 'Figure 4.' without kind, but NEVER 'Table of Contents' or prose.
+        3) Stale manual sent_align that misses newly added trailing English sentences or out-of-bounds indices falls back cleanly.
+        4) Guest disconnect restores local workspace paper, and sidecar_bridge resolves per-workspace project_last_paper."""
+        import pymupdf
+
+        # 1a. Direct unit checks on _is_margin_line_number with whole-column ICML line-number block
+        col_nums = "\n".join(str(n) for n in range(165, 220))
+        self.assertTrue(paper_viewer._is_margin_line_number(25.0, 40.0, col_nums, 612.0, body_left_x=54.0))
+        self.assertFalse(paper_viewer._is_margin_line_number(55.0, 70.0, col_nums, 612.0, body_left_x=54.0))
+        self.assertFalse(paper_viewer._is_margin_line_number(25.0, 40.0, "165 foo", 612.0, body_left_x=54.0))
+
+        # 1b. End-to-end PDF check: ICML margin line numbers must not inflate first paragraph's y1 to bottom of page
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp)
+            pdf_path = pdir / "icml_lineno.pdf"
+            zh_path = pdir / "icml_lineno_zh.json"
+
+            doc = pymupdf.open()
+            pg = doc.new_page(width=612, height=792)
+            # Continuous vertical block of 30 left-margin line numbers (x=24..38)
+            pg.insert_textbox(
+                pymupdf.Rect(24, 90, 40, 680),
+                "\n".join(f"{n:03d}" for n in range(165, 195)),
+                fontsize=7.5,
+            )
+            pg.insert_textbox(
+                pymupdf.Rect(55, 95, 290, 175),
+                "1. Introduction. First paragraph introduces the problem clearly. It has two sentences.",
+                fontsize=9.5,
+            )
+            pg.insert_textbox(
+                pymupdf.Rect(55, 210, 290, 310),
+                "2. Method. Second paragraph describes the closed-form readout. "
+                "A third sentence was appended later after editing the LaTeX manuscript.",
+                fontsize=9.5,
+            )
+            pg.insert_textbox(
+                pymupdf.Rect(55, 360, 290, 430),
+                "Table 2. Main comparison across benchmarks showing strong gains.",
+                fontsize=9.0,
+            )
+            doc.save(str(pdf_path))
+            doc.close()
+
+            zh_payload = {
+                "file": "icml_lineno.pdf",
+                "title_zh": "测试行号过滤",
+                "items": [
+                    {
+                        "id": "P1",
+                        "page": 1,
+                        "anchor": "1. Introduction.",
+                        "zh": "第一段清晰介绍问题。本段包含两句话。",
+                    },
+                    {
+                        "id": "P2",
+                        "page": 1,
+                        "anchor": "2. Method.",
+                        "zh": "第二段描述闭式读出方法。后续编辑又追加了一句。",
+                        # Stale sent_align: only maps [0] and [1], missing trailing en sentence index 2!
+                        "sent_align": [[0], [1]],
+                    },
+                    {
+                        "id": "Tab2",
+                        "page": 1,
+                        # Intentionally omits "kind" to verify auto-inference from "Table 2."
+                        "anchor": "Table 2.",
+                        "zh": "表 2 展示跨基准主对比结果。",
+                    },
+                ],
+            }
+            zh_path.write_text(json.dumps(zh_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            data = paper_viewer.get_zh_for(pdf_path, explicit_zh=zh_path)
+            regions = data["regions"]
+            p1_regs = [r for r in regions if r["id"] == "P1"]
+            p2_regs = [r for r in regions if r["id"] == "P2"]
+            self.assertEqual(len(p1_regs), 1)
+            self.assertEqual(len(p2_regs), 1)
+            # P1 must NOT expand downward into P2 because of the margin line-number block!
+            self.assertLess(p1_regs[0]["rect"][3], p2_regs[0]["rect"][1], f"P1 overlapped P2: {p1_regs[0]} vs {p2_regs[0]}")
+
+            # Stale sent_align on P2 must fall back and cover ALL English sentences (including trailing idx)
+            by_id = {it["id"]: it for it in data["items"]}
+            p2_smap = by_id["P2"].get("sent_map") or {}
+            n_en_p2 = len(p2_smap.get("en_sents") or [])
+            covered_p2 = {idx for grp in (p2_smap.get("zh_to_en") or []) for idx in grp}
+            self.assertGreaterEqual(n_en_p2, 2)
+            self.assertIn(n_en_p2 - 1, covered_p2, f"Trailing sentence dropped by stale sent_align: {p2_smap}")
+
+            # Tab2 without explicit kind must be matched cleanly as a table float
+            tab2_regs = [r for r in regions if r["id"] == "Tab2"]
+            self.assertEqual(len(tab2_regs), 1)
+
+        # 2. Direct unit checks on _infer_item_kind
+        self.assertEqual(paper_viewer._infer_item_kind({"anchor": "Table 2."}), "table")
+        self.assertEqual(paper_viewer._infer_item_kind({"anchor": "Table F.1. Summary"}), "table")
+        self.assertEqual(paper_viewer._infer_item_kind({"anchor": "Fig. 4: Depth probe"}), "figure")
+        self.assertEqual(paper_viewer._infer_item_kind({"anchor": "Table of Contents"}), "")
+        self.assertEqual(paper_viewer._infer_item_kind({"anchor": "Table 2 summarizes the gains."}), "")
+        self.assertEqual(paper_viewer._infer_item_kind({"kind": "prose", "anchor": "Table 2."}), "prose")
+
+        # 3. Direct unit checks on _parse_manual_sent_align
+        self.assertIsNone(paper_viewer._parse_manual_sent_align([[0], [1]], 2, 3))
+        self.assertIsNone(paper_viewer._parse_manual_sent_align([[0], [5]], 2, 3))
+        self.assertIsNone(paper_viewer._parse_manual_sent_align([[0], []], 2, 2))
+        self.assertEqual(paper_viewer._parse_manual_sent_align([[0], [1, 2]], 2, 3), [[0], [1, 2]])
+
+        # 4. Guest disconnect local workspace restore + sidecar_bridge workspace state candidate
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        self.assertIn("const wasRemote = Boolean(collabState.remoteRpcUrl);", html)
+        self.assertIn("已断开多人协同房间，已切回本地工作区", html)
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        bridge_path = Path(paper_viewer.__file__).resolve().parent / "sidecars" / "paper_viewer" / "sidecar_bridge.js"
+        bridge_src = bridge_path.read_text(encoding="utf-8")
+        self.assertIn("function pickWorkspaceStateCandidate(", bridge_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            def extract_fn(src: str, header: str) -> str:
+                start = src.index(header)
+                brace = src.index(") {", start) + 2
+                depth = 0
+                for idx in range(brace, len(src)):
+                    ch = src[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[start:idx + 1]
+                raise AssertionError(f"Unbalanced braces for {header}")
+
+            harness = "\n".join([
+                extract_fn(bridge_src, "function normalizeFsPath("),
+                extract_fn(bridge_src, "function pathBelongsToWorkspace("),
+                extract_fn(bridge_src, "function findOpenedAtForPdf("),
+                extract_fn(bridge_src, "function pickWorkspaceStateCandidate("),
+                """
+const kvWs = ['file:///g%3A/proj/kv2r'];
+const st = {
+  last_pdf: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf',
+  recent_papers: [
+    { pdf_path: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf', opened_at: '2026-12-05T08:00:05Z' },
+    { pdf_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf', opened_at: '2026-12-05T08:00:03Z' },
+  ],
+  project_last_paper: {
+    'g:/proj/kv2r': { pdf_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf', project_root: 'G:\\\\proj\\\\kv2r', opened_at: '2026-12-05T08:00:03Z' },
+    'g:/proj/agri': { pdf_path: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf', project_root: 'G:\\\\proj\\\\agri', opened_at: '2026-12-05T08:00:05Z' },
+  },
+};
+const cKv = pickWorkspaceStateCandidate(st, kvWs, 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf');
+if (!cKv || !cKv.belongsToMyWs || normalizeFsPath(cKv.pdfPath) !== 'g:/proj/kv2r/paper/main.pdf' || cKv.openedAt !== '2026-12-05T08:00:03Z') {
+  throw new Error('KV2R workspace missed its own project_last_paper when global last_pdf belonged to agri: ' + JSON.stringify(cKv));
+}
+const cEmpty = pickWorkspaceStateCandidate(st, ['file:///g%3A/proj/empty_proj'], '');
+if (cEmpty !== null) {
+  throw new Error('Empty unrelated workspace must not pick another project PDF: ' + JSON.stringify(cEmpty));
+}
+console.log('V092_BRIDGE_OK');
+""",
+            ])
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"v0.9.2 bridge harness failed: {res.stderr}\n{res.stdout}")
+            self.assertIn("V092_BRIDGE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
