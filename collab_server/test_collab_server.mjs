@@ -379,7 +379,7 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.9.0');
+    assert.equal(health.version, '0.9.1');
     assert.ok(Array.isArray(health.lanIps));
 
     const corsResp = await fetch(`${base}/r/demo/api/draft`, {

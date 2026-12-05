@@ -259,14 +259,26 @@ def _split_en_blocks_to_sentences(
                 prev_w = cur_words[-2][5].lower().lstrip('([{"“')
                 if prev_w in ("figure", "fig.", "table", "tab.", "section", "sec.", "appendix", "equation", "eq."):
                     continue
-            # Merge run-in bold paragraph title (e.g. "Circular evaluation.", "Models.") with its first sentence
-            if idx < 5 and len(cur_words) <= 5 and w_clean.endswith(".") and idx + 1 < len(ws):
-                continue
+            # Merge run-in bold paragraph title (e.g. "Circular evaluation.", "Models."),
+            # sub-item lead-in (e.g. "(i) Candidate alignment."), or theorem/proposition heading
+            # (e.g. "Theorem 3.1 (Spherical Alignment and Recovery).") with its first sentence
+            if w_clean.endswith(".") and idx + 1 < len(ws):
+                first_raw = cur_words[0][5].lower() if cur_words else ""
+                first_tok = first_raw.lstrip('([{"“')
+                is_enum_leadin = bool(re.match(r'^\((?:i{1,3}|iv|v|vi|[a-e]|\d)\)$', first_raw))
+                if len(cur_words) <= 5 and (idx < 5 or is_enum_leadin):
+                    continue
+                if len(cur_words) <= 12 and first_tok in (
+                    "theorem", "proposition", "lemma", "corollary", "definition",
+                    "assumption", "remark", "claim", "conjecture", "example",
+                ):
+                    continue
             nxt = ws[idx + 1][5] if idx + 1 < len(ws) else None
             if nxt is not None:
-                nxt_c = nxt.lstrip('(“"[\'')
-                if nxt_c and (nxt_c[0].islower() or nxt_c.startswith(".")):
-                    continue
+                if not re.match(r'^\((?:i{1,3}|iv|v|vi|[a-e]|\d)\)$', nxt.lower()):
+                    nxt_c = nxt.lstrip('(“"[\'')
+                    if nxt_c and (nxt_c[0].islower() or nxt_c.startswith(".")):
+                        continue
             flush()
     flush()
     return raw_sents
@@ -297,6 +309,19 @@ def _sent_sim(zh_clean: str, en_text: str, zk_pos: float, em_pos: float) -> floa
     q_zh = ("？" in zh_clean or "?" in zh_clean)
     q_en = ("?" in en_text)
     q_bonus = 0.9 if (q_zh and q_en) else (-0.35 if q_zh != q_en else 0.0)
+    z_enums = set(re.findall(r'\((?:i{1,3}|iv|v|vi|[a-e]|\d)\)', zh_clean.lower()))
+    e_enums = set(re.findall(r'\((?:i{1,3}|iv|v|vi|[a-e]|\d)\)', en_low))
+    enum_bonus = 0.0
+    if z_enums and e_enums:
+        inter = z_enums & e_enums
+        if z_enums == e_enums:
+            enum_bonus = 1.8
+        elif inter:
+            enum_bonus = 1.2 * (len(inter) / len(z_enums | e_enums)) - 0.85 * len(z_enums ^ e_enums)
+        else:
+            enum_bonus = -1.2
+    elif z_enums or e_enums:
+        enum_bonus = -0.85
     len_ratio = min(len(zh_clean) * 2.5, max(1, len(en_text))) / max(len(zh_clean) * 2.5, max(1, len(en_text)), 1.0)
     return (
         pos_score
@@ -305,6 +330,7 @@ def _sent_sim(zh_clean: str, en_text: str, zk_pos: float, em_pos: float) -> floa
         + 0.35 * min(3, hint_hit)
         + 0.30 * len_ratio
         + q_bonus
+        + enum_bonus
     )
 
 
@@ -617,6 +643,7 @@ def build_regions(
             page_dims: list[tuple[float, float]] = []
             raw_blocks_per_page: list[list[tuple[float, float, float, float, str, str, int, float]]] = []
             hrules_per_page: list[list[tuple[float, float, float]]] = []
+            framed_boxes_per_page: list[list[tuple[float, float, float, float]]] = []
             words_by_page_bno: dict[tuple[int, int], list[tuple]] = {}
             body_fs_samples: list[float] = []
 
@@ -626,6 +653,7 @@ def build_regions(
                 page_dims.append((pw, ph))
 
                 hrules: list[tuple[float, float, float]] = []
+                raw_fboxes: list[tuple[float, float, float, float]] = []
                 try:
                     for drw in page.get_drawings():
                         rr = drw.get("rect")
@@ -636,9 +664,32 @@ def build_regions(
                         ry0 = float(rr.y0)
                         if rh <= 2.5 and 24.0 <= rw <= pw * 0.45 and ph * 0.50 <= ry0 <= ph * 0.915:
                             hrules.append((float(rr.x0), float(rr.x1), ry0))
+                        elif rw >= pw * 0.28 and 36.0 <= rh <= ph * 0.82:
+                            fill = drw.get("fill")
+                            stroke = drw.get("color")
+                            has_tinted_fill = bool(
+                                isinstance(fill, (tuple, list))
+                                and len(fill) >= 3
+                                and any(float(c) < 0.992 for c in fill[:3])
+                            )
+                            if stroke is not None or has_tinted_fill:
+                                raw_fboxes.append((float(rr.x0), ry0, float(rr.x1), float(rr.y1)))
                 except Exception:
                     hrules = []
+                    raw_fboxes = []
                 hrules_per_page.append(hrules)
+                # Collapse concentric border + inner-fill drawing pairs (e.g. tcolorbox/mdframed)
+                dedup_fboxes: list[tuple[float, float, float, float]] = []
+                raw_fboxes.sort(key=lambda r: (r[2] - r[0]) * (r[3] - r[1]), reverse=True)
+                for fb in raw_fboxes:
+                    if any(
+                        fb[0] >= ex[0] - 8.0 and fb[1] >= ex[1] - 8.0
+                        and fb[2] <= ex[2] + 8.0 and fb[3] <= ex[3] + 8.0
+                        for ex in dedup_fboxes
+                    ):
+                        continue
+                    dedup_fboxes.append(fb)
+                framed_boxes_per_page.append(dedup_fboxes)
 
                 page_words = page.get_text("words")
                 body_left_x = _estimate_body_left_x(
@@ -812,6 +863,68 @@ def build_regions(
                         float_boxes_per_page[p_idx].append((fid, (col_left, max(ph * 0.073, cy0 - 4.0), col_right, end_y + 6.0)))
                     item_blocks_by_id[fid] = cap_b_list
 
+            # Extract framed floating theorem/proposition/algorithm/callout boxes (e.g. tcolorbox/mdframed [t]/[b])
+            # BEFORE assembling prose_stream so column-wrapped continuation prose below a framed float
+            # stays seamlessly attached to the interrupted paragraph instead of being swallowed by the box.
+            matched_framed_prose_ids: set[str] = set()
+            cont_start_re = re.compile(r"^[a-z,;)\]]")
+            proof_start_re = re.compile(r"^proof\b")
+            for p_idx, blks in enumerate(raw_blocks_per_page):
+                pw, ph = page_dims[p_idx]
+                fboxes_existing = float_boxes_per_page[p_idx]
+                for fx0, fy0, fx1, fy1 in framed_boxes_per_page[p_idx]:
+                    # Skip boxes already covered by an extracted figure/table float
+                    fcx, fcy = (fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0
+                    if any(ex0 <= fcx <= ex1 and ey0 <= fcy <= ey1 for _, (ex0, ey0, ex1, ey1) in fboxes_existing):
+                        continue
+                    in_box = [
+                        b for b in blks
+                        if (fx0 - 2.0) <= (b[0] + b[2]) / 2.0 <= (fx1 + 2.0)
+                        and (fy0 - 2.0) <= (b[1] + b[3]) / 2.0 <= (fy1 + 2.0)
+                    ]
+                    if not in_box:
+                        continue
+                    in_box.sort(key=lambda b: (b[1], b[0]))
+                    hits_in_box: list[tuple[str, int]] = []
+                    seen_hit_pids: set[str] = set()
+                    for bi, b in enumerate(in_box):
+                        nt = b[5]
+                        for pid, panc in prose_anchors:
+                            if not panc or pid in matched_framed_prose_ids or pid in seen_hit_pids:
+                                continue
+                            if nt.startswith(panc) or (len(panc) >= 12 and panc in nt):
+                                hits_in_box.append((pid, bi))
+                                seen_hit_pids.add(pid)
+                                break
+                    if len(hits_in_box) != 1:
+                        continue
+                    hit_pid, hit_bi = hits_in_box[0]
+                    if hit_bi != 0 and in_box[hit_bi][1] > fy0 + 48.0:
+                        continue
+                    # Inspect the very first prose block directly below this framed box in the same column
+                    below_blks = [
+                        b for b in blks
+                        if b[1] >= fy1 - 2.0
+                        and b[0] < fx1 - 6.0 and b[2] > fx0 + 6.0
+                        and not any(ex0 <= (b[0] + b[2]) / 2.0 <= ex1 and ey0 <= (b[1] + b[3]) / 2.0 <= ey1 for _, (ex0, ey0, ex1, ey1) in fboxes_existing)
+                    ]
+                    below_blks.sort(key=lambda b: (b[1], b[0]))
+                    first_below = below_blks[0] if below_blks else None
+                    below_is_proof = bool(first_below and proof_start_re.match(first_below[5]))
+                    below_is_cont = bool(first_below and cont_start_re.match(first_below[4].lstrip()))
+                    below_has_anchor = bool(
+                        first_below and any(
+                            panc and pid not in matched_framed_prose_ids and pid != hit_pid
+                            and (first_below[5].startswith(panc) or (len(panc) >= 12 and panc in first_below[5]))
+                            for pid, panc in prose_anchors
+                        )
+                    )
+                    at_float_edge = (fy0 <= ph * 0.16) or (fy1 >= ph * 0.84)
+                    if below_is_cont or below_has_anchor or (at_float_edge and not below_is_proof):
+                        fboxes_existing.append((hit_pid, (fx0, fy0, fx1, fy1)))
+                        item_blocks_by_id[hit_pid] = [(p_idx, b[6]) for b in in_box]
+                        matched_framed_prose_ids.add(hit_pid)
+
             prose_stream: list[tuple[int, tuple[float, float, float, float, str, str, int, float]]] = []
             for p_idx, blks in enumerate(raw_blocks_per_page):
                 pw, ph = page_dims[p_idx]
@@ -872,7 +985,7 @@ def build_regions(
 
             item_page_rects: dict[tuple[str, int], list[tuple[float, float, float, float]]] = {}
             current_id: str | None = None
-            used_prose_ids: set[str] = set()
+            used_prose_ids: set[str] = set(matched_framed_prose_ids)
             has_title_item = any(pid == "Title" for pid, _ in prose_anchors)
             title_anc = next((panc for pid, panc in prose_anchors if pid == "Title"), "")
             p0_ph = page_dims[0][1] if page_dims else 792.0
@@ -931,10 +1044,11 @@ def build_regions(
             for p_idx, fboxes in enumerate(float_boxes_per_page):
                 pw, ph = page_dims[p_idx]
                 for fid, (x0, y0, x1, y1) in fboxes:
+                    col_rank = 0 if (x0 < pw * 0.35 and x1 > pw * 0.65) else (1 if (x0 + x1) / 2.0 < pw / 2.0 else 2)
                     regions.append({
                         "id": fid,
                         "page": p_idx + 1,
-                        "col": 0,
+                        "col": col_rank,
                         "rect": [
                             round(max(0.0, x0 / pw), 4),
                             round(max(0.0, y0 / ph), 4),

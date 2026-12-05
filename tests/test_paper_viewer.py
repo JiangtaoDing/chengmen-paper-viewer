@@ -3262,6 +3262,95 @@ console.log('WS_ISOLATION_OK');
             self.assertEqual(res.returncode, 0, f"Workspace isolation harness failed: {res.stderr}\n{res.stdout}")
             self.assertIn("WS_ISOLATION_OK", res.stdout)
 
+    def test_v091_framed_float_theorem_box_does_not_swallow_column_continuation(self):
+        """Regression test for v0.9.1: a framed floating theorem box at the top of the right column
+        must NOT swallow the column-wrapped continuation prose from the bottom of the left column,
+        and run-in theorem headings + (i)/(ii) markers must align 1-to-1."""
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp)
+            pdf_path = pdir / "two_col_thm.pdf"
+            zh_path = pdir / "two_col_thm_zh.json"
+
+            doc = pymupdf.open()
+            pg = doc.new_page(width=612, height=792)
+            # Left column bottom prose ending mid-sentence (unclosed paren)
+            pg.insert_textbox(
+                pymupdf.Rect(55, 620, 290, 710),
+                "Spherical Scale Alignment. Under squared error, token directions cancel. "
+                "One vector V = [v0] (K = 1, 2 KB in bf16",
+                fontsize=9.5,
+            )
+            # Right column top: framed tcolorbox-style floating theorem box (outer border + tinted fill)
+            box_outer = pymupdf.Rect(307, 68, 542, 265)
+            box_inner = pymupdf.Rect(308, 69, 541, 264)
+            pg.draw_rect(box_outer, color=(0.17, 0.21, 0.25), fill=(0.95, 0.97, 0.99), width=1.0)
+            pg.draw_rect(box_inner, fill=(0.95, 0.97, 0.99))
+            pg.insert_textbox(
+                pymupdf.Rect(317, 76, 532, 255),
+                "Theorem 3.1 (Spherical Alignment and Recovery). Under Assumption B.1, suppose error is bounded.\n"
+                "(i) Candidate alignment. If margin exceeds noise, v0 preserves cosine ranking.\n"
+                "(ii) Posterior identifiability. A linear decoder recovers exact posterior p.",
+                fontsize=9.5,
+            )
+            # Right column directly below the framed box: continuation of left-column prose
+            pg.insert_textbox(
+                pymupdf.Rect(307, 290, 542, 345),
+                "for Qwen3-0.6B; Yang et al., 2025) suffices for inferential decisions, motivating our next step.",
+                fontsize=9.5,
+            )
+            # Next section below continuation
+            pg.insert_textbox(
+                pymupdf.Rect(307, 365, 542, 420),
+                "3.2. Shallow-KV Span Extension. We exploit depth duality inside the cache.",
+                fontsize=9.5,
+            )
+            doc.save(str(pdf_path))
+            doc.close()
+
+            zh_payload = {
+                "file": "two_col_thm.pdf",
+                "title_zh": "测试论文",
+                "items": [
+                    {
+                        "id": "3.1-P3",
+                        "page": 1,
+                        "anchor": "Spherical Scale Alignment.",
+                        "zh": "球面尺度对齐在平方误差下方向抵消。单个向量（含 Qwen3-0.6B）足以支撑推理决策并引出下一步。",
+                    },
+                    {
+                        "id": "3.1-Thm1",
+                        "page": 1,
+                        "anchor": "Theorem 3.1",
+                        "zh": "定理 3.1（球面候选对齐与后验恢复）：在假设 B.1 下误差有界。(i) 候选对齐：若间隔大于噪声则保序。(ii) 后验可辨识性：线性解码器精确还原后验 p。",
+                    },
+                    {
+                        "id": "3.2-P1",
+                        "page": 1,
+                        "anchor": "3.2. Shallow-KV Span Extension.",
+                        "zh": "我们利用缓存内的深度对偶性。",
+                    },
+                ],
+            }
+            zh_path.write_text(json.dumps(zh_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            data = paper_viewer.get_zh_for(pdf_path, explicit_zh=zh_path)
+            by_id = {it["id"]: it for it in data["items"]}
+
+            thm_sents = [s["text"] for s in (by_id["3.1-Thm1"].get("sent_map") or {}).get("en_sents") or []]
+            p3_sents = [s["text"] for s in (by_id["3.1-P3"].get("sent_map") or {}).get("en_sents") or []]
+            thm_joined = " ".join(thm_sents)
+            p3_joined = " ".join(p3_sents)
+
+            self.assertNotIn("Qwen3-0.6B", thm_joined, f"Theorem box swallowed continuation prose: {thm_sents}")
+            self.assertIn("Qwen3-0.6B", p3_joined, f"3.1-P3 lost its column-wrapped continuation: {p3_sents}")
+            self.assertEqual(len(thm_sents), 3, f"Expected 3 merged theorem sentences, got {thm_sents}")
+            self.assertEqual(
+                (by_id["3.1-Thm1"].get("sent_map") or {}).get("zh_to_en"),
+                [[0], [1], [2]],
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
