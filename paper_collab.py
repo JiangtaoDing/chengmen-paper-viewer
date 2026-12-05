@@ -2196,16 +2196,36 @@ def _is_path_within(child: Path, parent: Path) -> bool:
         return False
 
 
+_OS_SPECIAL_DIR_NAMES = frozenset({
+    "documents", "desktop", "downloads", "onedrive", "pictures", "videos", "music",
+    "appdata", "users", "temp", "tmp", "windows", "program files", "program files (x86)", "programdata",
+})
+_PROJECT_MARKER_NAMES = (".harness", "AGENTS.md", "monitor.toml", ".git")
+
+
+def _is_project_dir(p: Path) -> bool:
+    try:
+        return p.is_dir() and any((p / m).exists() for m in _PROJECT_MARKER_NAMES)
+    except OSError:
+        return False
+
+
 def _is_safe_auto_parent_root(parent: Path) -> bool:
-    """Only auto-infer a parent folder as a multi-project container if it is neither root/home nor huge."""
+    """Only auto-infer a parent folder as a multi-project container if it is neither root/home/OS-dir nor a project itself."""
     try:
         rp = parent.resolve()
         if rp == rp.parent:
+            return False
+        if rp.name.lower() in _OS_SPECIAL_DIR_NAMES:
             return False
         home = Path.home().resolve()
         if rp == home or _is_path_within(home, rp):
             return False
         if not rp.is_dir():
+            return False
+        if _is_project_dir(rp):
+            return False
+        if rp.parent != rp and _is_project_dir(rp.parent):
             return False
         subdirs = [d for d in rp.iterdir() if d.is_dir() and not d.name.startswith(".")]
         return 2 <= len(subdirs) <= 60
@@ -2241,19 +2261,23 @@ def infer_project_root_for_pdf(
         except ValueError:
             continue
 
-    # 3. Walk up looking for project markers (.harness, AGENTS.md, monitor.toml, .git)
+    # 3. Walk up looking for the OUTERMOST ancestor with project markers (.harness, AGENTS.md, monitor.toml, .git),
+    #    so a nested git repo inside `paper/.git` still resolves cleanly to the enclosing research project!
     cur = start_dir
     home = None
     try:
         home = Path.home().resolve()
     except OSError:
         home = None
+    outermost_marked: Path | None = None
     for _ in range(7):
-        if cur == cur.parent or (home is not None and cur == home):
+        if cur == cur.parent or (home is not None and cur == home) or cur.name.lower() in _OS_SPECIAL_DIR_NAMES:
             break
-        if any((cur / marker).exists() for marker in (".harness", "AGENTS.md", "monitor.toml", ".git")):
-            return cur
+        if _is_project_dir(cur):
+            outermost_marked = cur
         cur = cur.parent
+    if outermost_marked is not None:
+        return outermost_marked
 
     # 4. Peel common paper subdirectory names (paper/, manuscript/, *_tex/, etc.)
     cur = start_dir
@@ -2456,8 +2480,16 @@ def list_projects_catalog(
 
     last_by_proj: dict[str, dict[str, Any]] = {}
     for pk_raw, entry in (project_last_paper or {}).items():
-        if isinstance(entry, dict) and entry.get("pdf_path"):
-            last_by_proj[norm_path_key(pk_raw)] = entry
+        if not isinstance(entry, dict) or not entry.get("pdf_path"):
+            continue
+        pp = uri_to_local_path(entry["pdf_path"])
+        if pp is None or not pp.is_file():
+            continue
+        pr = infer_project_root_for_pdf(pp, workspace_paths=workspace_dirs, scan_roots=all_scan_roots)
+        rk = norm_path_key(pr)
+        prev = last_by_proj.get(rk)
+        if prev is None or str(entry.get("opened_at") or "") >= str(prev.get("opened_at") or ""):
+            last_by_proj[rk] = entry
 
     # Collect candidate projects (key -> metadata)
     proj_map: dict[str, dict[str, Any]] = {}
@@ -2512,16 +2544,13 @@ def list_projects_catalog(
         if not prec["last_pdf"]:
             prec["last_pdf"] = str(pp)
 
-    for pk_raw, entry in (project_last_paper or {}).items():
-        if not isinstance(entry, dict) or not entry.get("pdf_path"):
-            continue
-        pr_path = uri_to_local_path(pk_raw)
+    for _rk_can, entry in last_by_proj.items():
         pp = uri_to_local_path(entry["pdf_path"])
         if pp is None or not pp.is_file():
             continue
-        pr = pr_path if (pr_path is not None and pr_path.is_dir()) else infer_project_root_for_pdf(
-            pp, workspace_paths=workspace_dirs, scan_roots=all_scan_roots
-        )
+        pr = infer_project_root_for_pdf(pp, workspace_paths=workspace_dirs, scan_roots=all_scan_roots)
+        _maybe_add_auto_parent(pr)
+        all_scan_roots = user_scan_roots + auto_scan_roots
         prec = _register_project(pr, from_history=True)
         prec["last_pdf"] = str(pp)
         op_at = str(entry.get("opened_at") or "")
@@ -2538,7 +2567,7 @@ def list_projects_catalog(
             if not child.is_dir() or child.name.startswith("."):
                 continue
             cl = child.name.lower()
-            if cl in _ALWAYS_SKIP_SCAN_DIRS or cl.startswith("99_") or any(h in cl for h in ("archive", "归档", "backup")):
+            if cl in _ALWAYS_SKIP_SCAN_DIRS or cl.startswith("99_") or any(h in cl for h in _NON_MANUSCRIPT_DIR_HINTS):
                 continue
             _register_project(child)
 

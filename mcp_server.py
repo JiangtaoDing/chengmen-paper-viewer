@@ -38,7 +38,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.8.0"
+SERVER_VERSION = "0.8.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -1002,13 +1002,25 @@ class ChengmenMcpServer:
             pdf_path, explicit_zh=explicit_zh, default_file=zh_default
         )
         ws_uris_arg = args.get("workspace_uris") if isinstance(args.get("workspace_uris"), list) else None
-        st = self.store.record_open(
-            pdf_path=pdf_path,
-            paper_dir=paper_dir,
-            zh_path=explicit_zh,
-            title_zh=str(zh.get("title_zh") or ""),
-            workspace_uris=ws_uris_arg,
+        has_explicit_target = bool(
+            str(args.get("pdf_path") or "").strip()
+            or str(args.get("paper_dir") or "").strip()
+            or str(args.get("file") or "").strip()
+            or str(args.get("zh_path") or "").strip()
+            or args.get("jump_id") is not None
+            or args.get("page") is not None
         )
+        cur_state = self.store.load()
+        if has_explicit_target or not cur_state.get("last_pdf"):
+            st = self.store.record_open(
+                pdf_path=pdf_path,
+                paper_dir=paper_dir,
+                zh_path=explicit_zh,
+                title_zh=str(zh.get("title_zh") or ""),
+                workspace_uris=ws_uris_arg,
+            )
+        else:
+            st = cur_state
         active_proj_root = ""
         active_proj_name = ""
         try:

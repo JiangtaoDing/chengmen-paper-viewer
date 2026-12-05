@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.8.0")
+        self.assertEqual(pj["version"], "0.8.1")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -1431,6 +1431,85 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             })
             assert r_rem is not None and not r_rem["result"]["isError"]
             self.assertNotIn("ProjC", [p["name"] for p in r_rem["result"]["structuredContent"]["projects"]])
+
+    def test_v081_open_paper_restore_idempotent_and_nested_git_project_root(self) -> None:
+        """Regression test for v0.8.1 modal flash-close (open_paper ping-pong) & nested paper/.git scan root bugs."""
+        import paper_collab
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            container = root / "科研项目"
+            proj_x = container / "ProjX"
+            (proj_x / ".harness").mkdir(parents=True)
+            (proj_x / "paper" / ".git").mkdir(parents=True)
+            (proj_x / "ref_papers").mkdir(parents=True)
+            (proj_x / "03_绘图").mkdir(parents=True)
+            pdf_x = proj_x / "paper" / "main.pdf"
+            _make_sample_pdf(pdf_x)
+            (proj_x / "paper" / "main.tex").write_text("\\documentclass{article}\\begin{document}X\\end{document}\n", encoding="utf-8")
+            _make_sample_pdf(proj_x / "ref_papers" / "r1.pdf")
+
+            # Sibling project so container has >= 2 subdirs
+            proj_y = container / "ProjY"
+            (proj_y / "paper").mkdir(parents=True)
+            _make_sample_pdf(proj_y / "paper" / "y.pdf")
+
+            # Fake Documents folder containing an empty workspace (must NEVER become an auto scan root!)
+            docs_dir = root / "Documents"
+            ws_empty = docs_dir / "EmptyWS"
+            ws_other = docs_dir / "RandomNotes"
+            ws_empty.mkdir(parents=True)
+            ws_other.mkdir(parents=True)
+            _make_sample_pdf(ws_other / "note.pdf")
+
+            # 1. infer_project_root_for_pdf must resolve nested paper/.git to outermost ProjX
+            inferred = paper_collab.infer_project_root_for_pdf(pdf_x)
+            self.assertEqual(inferred.resolve(), proj_x.resolve())
+
+            # 2. _is_safe_auto_parent_root must reject Documents AND project dirs like ProjX
+            self.assertFalse(paper_collab._is_safe_auto_parent_root(docs_dir))
+            self.assertFalse(paper_collab._is_safe_auto_parent_root(proj_x))
+            self.assertTrue(paper_collab._is_safe_auto_parent_root(container))
+
+            # 3. open_paper({}) restore call must NOT mutate opened_at in state.json (prevents 3.5s ping-pong loop)
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            r1 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf_x)}},
+            })
+            assert r1 is not None and not r1["result"]["isError"]
+            st_before = srv.store.load()
+            st_before["recent_papers"][0]["opened_at"] = "2020-01-01 00:00:00"
+            srv.store._write_unlocked(st_before)
+
+            r2 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {}},
+            })
+            assert r2 is not None and not r2["result"]["isError"]
+            st_after = srv.store.load()
+            self.assertEqual(
+                st_after["recent_papers"][0]["opened_at"],
+                "2020-01-01 00:00:00",
+                "Read-only open_paper({}) must NOT rewrite opened_at and trigger sidecar polling ping-pong!",
+            )
+
+            # 4. Catalog from EmptyWS under Documents must only auto-scan `container`, never Documents or ProjX
+            r_cat = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "app_list_projects", "arguments": {"workspace_uris": [ws_empty.as_uri()]}},
+            })
+            assert r_cat is not None and not r_cat["result"]["isError"]
+            cat = r_cat["result"]["structuredContent"]
+            scan_paths = [Path(s["path"]).resolve() for s in cat["scan_roots"]]
+            self.assertNotIn(docs_dir.resolve(), scan_paths)
+            self.assertNotIn(proj_x.resolve(), scan_paths)
+            self.assertIn(container.resolve(), scan_paths)
+            proj_names = [p["name"] for p in cat["projects"]]
+            self.assertNotIn("paper", proj_names)
+            self.assertNotIn("ref_papers", proj_names)
+            self.assertNotIn("RandomNotes", proj_names)
+            self.assertIn("ProjX", proj_names)
 
 
 if __name__ == "__main__":

@@ -128,8 +128,15 @@
         signal,
         seq: nextSeq++,
         resolve: (val) => {
-          if (name === 'app_select_paper' && val && val.meta && val.meta.pdf_path) {
-            lastSyncedPdf = val.meta.pdf_path;
+          if ((name === 'app_select_paper' || name === 'open_paper') && val && typeof val === 'object') {
+            if (val.meta && val.meta.pdf_path) {
+              lastSyncedPdf = val.meta.pdf_path;
+            } else if (val.pdf_path) {
+              lastSyncedPdf = val.pdf_path;
+            }
+            if (Array.isArray(val.recent_papers) && val.recent_papers[0] && val.recent_papers[0].opened_at) {
+              lastSyncedOpenedAt = val.recent_papers[0].opened_at;
+            }
           }
           resolve(val);
         },
@@ -153,11 +160,16 @@
     });
   }
 
-  function emitToolResult(structured) {
-    const wrapped = { structuredContent: structured };
+  function emitToolResult(structured, meta = {}) {
+    const payload = (structured && typeof structured === 'object' && meta && meta.fromBackgroundSync)
+      ? { ...structured, _fromBackgroundSync: true }
+      : structured;
+    const wrapped = { structuredContent: payload };
     lastToolResult = wrapped;
     if (structured && structured.meta && structured.meta.pdf_path) {
       lastSyncedPdf = structured.meta.pdf_path;
+    } else if (structured && structured.pdf_path) {
+      lastSyncedPdf = structured.pdf_path;
     }
     if (structured && Array.isArray(structured.recent_papers) && structured.recent_papers[0]) {
       lastSyncedOpenedAt = structured.recent_papers[0].opened_at || lastSyncedOpenedAt;
@@ -179,17 +191,26 @@
       console.warn('[chengmen-sidecar] initial open_paper note:', e);
     }
     // Watch state.json so calling open_paper from chat updates the open sidecar automatically
+    // without ever closing an open project-picker modal or triggering an opened_at ping-pong loop.
     setInterval(async () => {
       if (document.hidden) return;
+      const pickerEl = document.getElementById('emptyGuide');
+      if (pickerEl && pickerEl.classList.contains('open')) return;
       try {
         const st = await callTool('app_get_state', {}, 0);
         const topRecent = st && Array.isArray(st.recent_papers) ? st.recent_papers[0] : null;
         const newestOpenedAt = (topRecent && topRecent.opened_at) || '';
         const newestPdf = (st && st.last_pdf) || '';
-        if (newestPdf && ((lastSyncedPdf && newestPdf !== lastSyncedPdf) || (lastSyncedOpenedAt && newestOpenedAt && newestOpenedAt !== lastSyncedOpenedAt))) {
-          lastSyncedOpenedAt = newestOpenedAt;
+        if (!newestPdf) return;
+        const pdfChanged = Boolean(lastSyncedPdf && newestPdf !== lastSyncedPdf);
+        const externalReopen = Boolean(
+          lastSyncedOpenedAt && newestOpenedAt && newestOpenedAt > lastSyncedOpenedAt
+        );
+        if (pdfChanged || externalReopen) {
+          lastSyncedPdf = newestPdf;
+          if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
           const sc = await callTool('open_paper', {}, 8);
-          if (sc) emitToolResult(sc);
+          if (sc) emitToolResult(sc, { fromBackgroundSync: true });
         } else if (newestOpenedAt && !lastSyncedOpenedAt) {
           lastSyncedOpenedAt = newestOpenedAt;
         }

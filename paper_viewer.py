@@ -7830,8 +7830,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
 
       let selected = filteredProjects.find(p => p.id === projectPickerState.selectedProjectId)
-        || filteredProjects.find(p => p.is_current_workspace)
-        || filteredProjects.find(p => p.is_active)
+        || filteredProjects.find(p => p.is_current_workspace && (p.paper_count || 0) > 0)
+        || filteredProjects.find(p => p.is_active && (p.paper_count || 0) > 0)
+        || filteredProjects.find(p => (p.paper_count || 0) > 0)
         || filteredProjects[0];
       projectPickerState.selectedProjectId = selected ? selected.id : '';
 
@@ -7987,6 +7988,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const wsProj = (catalog.projects || []).find(p => p.is_current_workspace);
       const rec = catalog.recommended_paper;
       if (!projectPickerState.autoSwitchByWorkspace) return;
+      if (emptyGuide && emptyGuide.classList.contains('open')) return;
       if (typeof collabState !== 'undefined' && (collabState.connected || collabState.remoteRpcUrl)) return;
       if (texDirty) return;
       if (!rec || !rec.pdf_path) return;
@@ -8098,17 +8100,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (sc.ui_state) {
         hydrateUiState(sc.ui_state);
       }
-      if (sc.has_paper === false) {
-        showEmptyGuide(sc.note || '');
-        return;
-      }
-      hideEmptyGuide();
-
       const incomingPdfPath = sc.pdf_path || sc.meta?.pdf_path || '';
       const incomingFile = sc.file || sc.meta?.file || '';
       const switchedPdf = !currentMeta
         || (Boolean(incomingPdfPath) && incomingPdfPath !== currentPdfPath)
         || (Boolean(incomingFile) && incomingFile !== currentFile);
+      if (sc.has_paper === false) {
+        showEmptyGuide(sc.note || '');
+        return;
+      }
+      // Never slam the project picker closed on a background poll or same-PDF sync!
+      const pickerOpen = Boolean(emptyGuide && emptyGuide.classList.contains('open'));
+      if (!(sc._fromBackgroundSync && pickerOpen) && !(pickerOpen && !switchedPdf && currentMeta)) {
+        hideEmptyGuide();
+      }
       const nextZhPath = typeof sc.zh_path === 'string'
         ? sc.zh_path
         : (switchedPdf ? '' : currentZhPath);

@@ -542,7 +542,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.8.0',
+        version: '0.8.1',
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',

@@ -1,7 +1,7 @@
 {
   "name": "chengmen-paper-viewer",
   "displayName": "Chengmen Paper Viewer",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "TeXPage-grade local & multi-user LaTeX IDE + live bilingual vector-SVG paper viewer for Antigravity — real-time OT co-editing, TeXPage-style async personal drafts with 3-way merge, threaded review comments, Git history rollback, Track-Changes Diff PDF, bidirectional SyncTeX, hardened sandbox compilation, and paragraph-lock guard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
