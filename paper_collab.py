@@ -1825,10 +1825,43 @@ class LanRoomManager:
         self._active_pdf = str(raw.get("active_pdf") or "")
         return True
 
+    def _find_room_key_locked(self, pdf_path: Path | str | None) -> tuple[str, dict[str, Any] | None]:
+        if not pdf_path:
+            return "", None
+        try:
+            abs_str = str(Path(pdf_path).resolve())
+        except Exception:
+            abs_str = str(pdf_path)
+        if abs_str in self._rooms:
+            return abs_str, self._rooms[abs_str]
+        target_norm = norm_path_key(abs_str)
+        for k, room in self._rooms.items():
+            if norm_path_key(k) == target_norm:
+                return k, room
+            rp = str((room or {}).get("pdfPath") or "")
+            if rp and norm_path_key(rp) == target_norm:
+                return k, room
+        return "", None
+
+    def _list_shared_rooms_locked(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for k, room in self._rooms.items():
+            if not isinstance(room, dict):
+                continue
+            rp = str(room.get("pdfPath") or k)
+            rid = str(room.get("roomId") or "")
+            out.append({
+                "room_id": rid,
+                "title": str(room.get("title") or rid),
+                "pdf_path": rp,
+                "pdf_name": Path(rp).name if rp else rid,
+            })
+        return out
+
     def _format_room_payload_locked(self, pdf_key: str) -> dict[str, Any]:
-        room = self._rooms.get(pdf_key) or (
-            self._rooms.get(self._active_pdf) if self._active_pdf else None
-        )
+        _, room = self._find_room_key_locked(pdf_key)
+        if not room and self._active_pdf:
+            _, room = self._find_room_key_locked(self._active_pdf)
         if not room and self._rooms:
             room = next(iter(self._rooms.values()))
         links_by_ip = (
@@ -1848,6 +1881,8 @@ class LanRoomManager:
         return {
             "ok": True,
             "running": True,
+            "server_running": True,
+            "current_pdf_shared": True,
             "host": self._host,
             "port": self._port,
             "sandbox_mode": self._sandbox_mode,
@@ -1863,6 +1898,7 @@ class LanRoomManager:
             "owner_token": owner_tok,
             "role": "owner",
             "firewall_cmd": _firewall_hint_for(self._port),
+            "shared_rooms": self._list_shared_rooms_locked(),
         }
 
     def status(
@@ -1878,12 +1914,30 @@ class LanRoomManager:
                     return {
                         "ok": True,
                         "running": False,
+                        "server_running": False,
+                        "current_pdf_shared": False,
                         "port": 8790,
                         "primary_ip": "",
                         "lan_ips": [],
+                        "shared_rooms": [],
                     }
-            pdf_key = str(Path(pdf_path).resolve()) if pdf_path else self._active_pdf
-            return self._format_room_payload_locked(pdf_key)
+            if pdf_path:
+                matched_key, room = self._find_room_key_locked(pdf_path)
+                if not room:
+                    return {
+                        "ok": True,
+                        "running": False,
+                        "server_running": True,
+                        "current_pdf_shared": False,
+                        "host": self._host,
+                        "port": self._port,
+                        "primary_ip": self._primary_ip,
+                        "lan_ips": list(self._lan_ips),
+                        "firewall_cmd": _firewall_hint_for(self._port),
+                        "shared_rooms": self._list_shared_rooms_locked(),
+                    }
+                return self._format_room_payload_locked(matched_key)
+            return self._format_room_payload_locked(self._active_pdf)
 
     def _register_room_on_running_locked(self, abs_pdf: Path) -> dict[str, Any]:
         conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=10)
@@ -1947,12 +2001,12 @@ class LanRoomManager:
                 self._try_reattach_locked(store_dir)
 
             if self._is_alive_locked():
-                pdf_key = str(abs_pdf)
-                if pdf_key in self._rooms:
-                    self._active_pdf = pdf_key
+                matched_key, existing_room = self._find_room_key_locked(abs_pdf)
+                if existing_room is not None:
+                    self._active_pdf = matched_key
                     if self._store_dir is not None:
                         self._save_runtime_manifest_locked(self._store_dir)
-                    return self._format_room_payload_locked(pdf_key)
+                    return self._format_room_payload_locked(matched_key)
                 return self._register_room_on_running_locked(abs_pdf)
 
             self._reset_locked()
@@ -2087,11 +2141,68 @@ class LanRoomManager:
             self._save_runtime_manifest_locked(store_dir)
             return self._format_room_payload_locked(str(abs_pdf))
 
-    def stop(self, *, data_dir: Path | str | None = None) -> dict[str, Any]:
+    def _delete_room_on_running_locked(self, room_id: str) -> bool:
+        if not room_id or self._port <= 0 or not self._admin_token:
+            return False
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=6)
+        try:
+            rid_q = urllib.parse.quote(room_id, safe="")
+            conn.request(
+                "DELETE",
+                f"/api/rooms/{rid_q}",
+                headers={"X-Admin-Token": self._admin_token},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status == 200
+        except Exception:
+            return False
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def stop(
+        self,
+        pdf_path: Path | str | None = None,
+        *,
+        data_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
+            store_dir = self._resolve_store_dir(data_dir)
+            # Per-paper room close: if a specific pdf_path is requested and OTHER rooms
+            # are also shared on the same server, close ONLY that room so other projects stay live!
+            if pdf_path:
+                if not self._is_alive_locked():
+                    self._reset_locked()
+                    self._try_reattach_locked(store_dir)
+                if self._is_alive_locked():
+                    matched_key, room = self._find_room_key_locked(pdf_path)
+                    if not room:
+                        return {
+                            "ok": True,
+                            "running": False,
+                            "server_running": True,
+                            "current_pdf_shared": False,
+                            "shared_rooms": self._list_shared_rooms_locked(),
+                        }
+                    if len(self._rooms) > 1:
+                        rid = str(room.get("roomId") or "")
+                        self._delete_room_on_running_locked(rid)
+                        self._rooms.pop(matched_key, None)
+                        if self._active_pdf == matched_key:
+                            self._active_pdf = next(iter(self._rooms.keys()), "")
+                        self._save_runtime_manifest_locked(store_dir)
+                        return {
+                            "ok": True,
+                            "running": False,
+                            "server_running": True,
+                            "current_pdf_shared": False,
+                            "shared_rooms": self._list_shared_rooms_locked(),
+                        }
             proc = self._proc
             detached_pid = self._detached_pid
-            store_dir = self._resolve_store_dir(data_dir)
             self._reset_locked()
         extra_pids: set[int] = set()
         if detached_pid > 0:
@@ -2123,7 +2234,13 @@ class LanRoomManager:
         for pid in extra_pids:
             self._terminate_pid(pid)
         self._clear_runtime_manifest_files(store_dir)
-        return {"ok": True, "running": False}
+        return {
+            "ok": True,
+            "running": False,
+            "server_running": False,
+            "current_pdf_shared": False,
+            "shared_rooms": [],
+        }
 
 
 _LAN_ROOM_MGR = LanRoomManager()
@@ -2157,7 +2274,7 @@ def manage_lan_room(
             return {"ok": False, "running": False, "error": "请先打开一篇论文 PDF 再点击一键开房。"}
         return _LAN_ROOM_MGR.start(pdf_path, port=port, host=host, data_dir=data_dir)
     if act == "stop":
-        return _LAN_ROOM_MGR.stop(data_dir=data_dir)
+        return _LAN_ROOM_MGR.stop(pdf_path=pdf_path, data_dir=data_dir)
     if act == "open_browser":
         import webbrowser
         target = str(url or "").strip()

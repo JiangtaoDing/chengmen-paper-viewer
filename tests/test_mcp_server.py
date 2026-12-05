@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.8.3")
+        self.assertEqual(pj["version"], "0.9.0")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -1693,6 +1693,93 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             self.assertEqual(th_un["tex_rel"], "")
             self.assertIsNone(th_un["line_start"])
             self.assertEqual(th_un["quote"], "")
+
+    def test_v090_workspace_isolated_open_and_per_paper_multi_room_sharing(self) -> None:
+        """Regression test for v0.9.0: KV2R & Agri windows stay isolated on their own papers,
+        and sharing KV2R NEVER leaks into Agri or gets killed when closing Agri."""
+        import shutil
+        import paper_collab
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj_kv = root / "KV2R"
+            proj_ag = root / "农业论文项目"
+            (proj_kv / "paper").mkdir(parents=True)
+            (proj_ag / "paper").mkdir(parents=True)
+            pdf_kv = proj_kv / "paper" / "kv2r_main.pdf"
+            pdf_ag = proj_ag / "paper" / "agri_main.pdf"
+            _make_sample_pdf(pdf_kv)
+            _make_sample_pdf(pdf_ag)
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            # 1. Open KV2R in window A, then open Agri in window B (global last_pdf is now Agri)
+            r_kv = srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "app_select_paper", "arguments": {"pdf_path": str(pdf_kv), "workspace_uris": [proj_kv.as_uri()]}},
+            })
+            assert r_kv is not None and not r_kv["result"]["isError"]
+            r_ag = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "app_select_paper", "arguments": {"pdf_path": str(pdf_ag), "workspace_uris": [proj_ag.as_uri()]}},
+            })
+            assert r_ag is not None and not r_ag["result"]["isError"]
+
+            # 2. Booting a Sidecar in KV2R with workspace_uris MUST restore KV2R's own paper (NOT Agri!)
+            r_kv_boot = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"workspace_uris": [proj_kv.as_uri()]}},
+            })
+            assert r_kv_boot is not None and not r_kv_boot["result"]["isError"]
+            self.assertEqual(Path(r_kv_boot["result"]["structuredContent"]["pdf_path"]).resolve(), pdf_kv.resolve())
+
+            # Booting a Sidecar in Agri with workspace_uris MUST restore Agri's own paper (NOT KV2R!)
+            r_ag_boot = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"workspace_uris": [proj_ag.as_uri()]}},
+            })
+            assert r_ag_boot is not None and not r_ag_boot["result"]["isError"]
+            self.assertEqual(Path(r_ag_boot["result"]["structuredContent"]["pdf_path"]).resolve(), pdf_ag.resolve())
+
+            # 3. Per-paper LAN room isolation: share KV2R ONLY; Agri must report running=False, server_running=True
+            if not shutil.which("node"):
+                return
+            lan_store = root / "lan_data"
+            mgr = paper_collab.LanRoomManager()
+            try:
+                st_start_kv = mgr.start(pdf_kv, port=0, host="127.0.0.1", data_dir=lan_store)
+                self.assertTrue(st_start_kv.get("running"))
+                self.assertTrue(st_start_kv.get("current_pdf_shared"))
+
+                st_ag = mgr.status(pdf_ag, data_dir=lan_store)
+                self.assertFalse(st_ag.get("running"), "Unshared Agri paper must NOT report running=True")
+                self.assertTrue(st_ag.get("server_running"), "Background server serving KV2R is alive")
+                self.assertFalse(st_ag.get("current_pdf_shared"))
+                self.assertEqual(len(st_ag.get("shared_rooms") or []), 1)
+                self.assertEqual(st_ag["shared_rooms"][0]["pdf_name"], "kv2r_main.pdf")
+
+                # Share Agri too on the SAME server -> both shared simultaneously
+                st_start_ag = mgr.start(pdf_ag, port=int(st_start_kv["port"]), host="127.0.0.1", data_dir=lan_store)
+                self.assertTrue(st_start_ag.get("running"))
+                self.assertEqual(int(st_start_ag["port"]), int(st_start_kv["port"]))
+                self.assertEqual(len(st_start_ag.get("shared_rooms") or []), 2)
+
+                # Stop ONLY Agri -> KV2R MUST stay shared & running!
+                st_stop_ag = mgr.stop(pdf_path=pdf_ag, data_dir=lan_store)
+                self.assertFalse(st_stop_ag.get("running"))
+                self.assertTrue(st_stop_ag.get("server_running"))
+                self.assertEqual(len(st_stop_ag.get("shared_rooms") or []), 1)
+                st_kv_still = mgr.status(pdf_kv, data_dir=lan_store)
+                self.assertTrue(st_kv_still.get("running"), "KV2R room must remain alive after stopping Agri")
+
+                # Stop last room (KV2R) -> server shuts down completely
+                st_stop_kv = mgr.stop(pdf_path=pdf_kv, data_dir=lan_store)
+                self.assertFalse(st_stop_kv.get("running"))
+                self.assertFalse(st_stop_kv.get("server_running"))
+            finally:
+                try:
+                    mgr.stop(data_dir=lan_store)
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

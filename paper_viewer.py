@@ -6431,6 +6431,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                   <button id="collabLanFwBtn" style="height:21px;font-size:10.5px;padding:0 7px;white-space:nowrap;" title="同局域网同学连不上时放行端口">📋 防火墙放行命令</button>
                 </div>
               </div>
+              <div id="collabLanOtherRoomsNote" class="muted" style="display:none;font-size:10.5px;line-height:1.45;padding-top:2px;"></div>
             </div>
             <div id="collabOnlineSection" style="display:none;flex-direction:column;gap:7px;">
               <div class="collab-mode-seg">
@@ -8041,7 +8042,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const rec = catalog.recommended_paper;
       if (!projectPickerState.autoSwitchByWorkspace) return;
       if (emptyGuide && emptyGuide.classList.contains('open')) return;
-      if (typeof collabState !== 'undefined' && (collabState.connected || collabState.remoteRpcUrl)) return;
+      if (typeof collabState !== 'undefined' && collabState.remoteRpcUrl) return;
       if (texDirty) return;
       if (!rec || !rec.pdf_path) return;
       if (wsProj && wsProj.is_active) {
@@ -8228,6 +8229,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         await loadMeta(!switchedPdf, false);
       }
       if (epoch !== fileSwitchEpoch || payloadSeq !== openPayloadSeq) return;
+      if (switchedPdf && typeof syncCollabForCurrentPaper === 'function') {
+        syncCollabForCurrentPaper();
+      }
 
       if (sc.zh && !sc.zh_deferred) {
         applyLoadedZh(sc.zh, false);
@@ -15889,9 +15893,28 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     const COLLAB_SESSION_STORAGE_KEY = 'paper_collab_session';
     const COLLAB_HOST_AUTO_RESTART_TTL_MS = 15 * 60 * 1000;
+    let collabHostSessionsCache = {};
+    let collabGuestSessionsCache = {};
+
+    function normCollabPdfKey(p) {
+      return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    }
+
+    function currentCollabWsKey() {
+      const uris = (projectPickerState && Array.isArray(projectPickerState.workspaceUris))
+        ? projectPickerState.workspaceUris
+        : [];
+      if (!uris.length) return 'default';
+      return uris.map(u => String(u || '').trim().toLowerCase()).filter(Boolean).sort().join('|') || 'default';
+    }
+
+    function isPersistentSidecarEnv() {
+      return Boolean(typeof window !== 'undefined' && (window.__CHENGMEN_RPC_TOKEN__ || window.sidecar));
+    }
 
     function saveCollabSessionMeta(meta) {
       if (!meta || typeof meta !== 'object' || !meta.token) return;
+      const pdfP = String(meta.pdfPath || currentPdfPath || '');
       const payload = {
         isHost: Boolean(meta.isHost),
         roomId: String(meta.roomId || ''),
@@ -15901,54 +15924,128 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         apiBase: String(meta.apiBase || ''),
         rpcUrl: String(meta.rpcUrl || ''),
         port: Number(meta.port) || 8790,
-        pdfPath: String(meta.pdfPath || currentPdfPath || ''),
+        pdfPath: pdfP,
         user: String(meta.user || collabState.user || 'Collaborator'),
         savedAt: Date.now(),
       };
-      safeStorageSet(COLLAB_SESSION_STORAGE_KEY, JSON.stringify(payload));
-      if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
-        MCP_BRIDGE.callTool('app_save_state', { ui_state: { collab_session: payload } }, 2).catch(() => {});
+      try {
+        window.sessionStorage.setItem(COLLAB_SESSION_STORAGE_KEY, JSON.stringify(payload));
+      } catch (_) {}
+      if (!IS_MCP_APP) {
+        safeStorageSet(COLLAB_SESSION_STORAGE_KEY, JSON.stringify(payload));
+      }
+      if (IS_MCP_APP && isPersistentSidecarEnv() && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+        if (payload.isHost && pdfP) {
+          const pk = normCollabPdfKey(pdfP);
+          collabHostSessionsCache = { ...collabHostSessionsCache, [pk]: payload };
+          MCP_BRIDGE.callTool('app_save_state', {
+            ui_state: { collab_host_sessions: collabHostSessionsCache },
+          }, 2).catch(() => {});
+        } else if (!payload.isHost) {
+          const wk = currentCollabWsKey();
+          collabGuestSessionsCache = { ...collabGuestSessionsCache, [wk]: payload };
+          MCP_BRIDGE.callTool('app_save_state', {
+            ui_state: { collab_guest_sessions: collabGuestSessionsCache },
+          }, 2).catch(() => {});
+        }
       }
     }
 
     function loadCollabSessionMetaLocal() {
       try {
-        const raw = safeStorageGet(COLLAB_SESSION_STORAGE_KEY, '');
-        if (!raw) return null;
-        const obj = JSON.parse(raw);
-        return (obj && typeof obj === 'object' && obj.token) ? obj : null;
-      } catch (_) {
-        return null;
+        const sraw = window.sessionStorage.getItem(COLLAB_SESSION_STORAGE_KEY);
+        if (sraw) {
+          const sobj = JSON.parse(sraw);
+          if (sobj && typeof sobj === 'object' && sobj.token) return sobj;
+        }
+      } catch (_) {}
+      if (!IS_MCP_APP) {
+        try {
+          const raw = safeStorageGet(COLLAB_SESSION_STORAGE_KEY, '');
+          if (raw) {
+            const obj = JSON.parse(raw);
+            if (obj && typeof obj === 'object' && obj.token) return obj;
+          }
+        } catch (_) {}
       }
+      return null;
     }
 
-    async function loadCollabSessionMetaAsync() {
+    async function loadCollabSessionMetaAsync(forPdfPath = '') {
       const localMeta = loadCollabSessionMetaLocal();
-      const isPersistentSidecar = Boolean(
-        typeof window !== 'undefined' && (window.__CHENGMEN_RPC_TOKEN__ || window.sidecar)
-      );
-      if (IS_MCP_APP && isPersistentSidecar && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+      const targetPdfKey = normCollabPdfKey(forPdfPath || currentPdfPath || '');
+      const wsKey = currentCollabWsKey();
+      let diskHost = null;
+      let diskGuest = null;
+      if (IS_MCP_APP && isPersistentSidecarEnv() && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
         try {
           const st = await MCP_BRIDGE.callTool('app_get_state', {}, 4);
-          const diskMeta = st && st.ui_state && st.ui_state.collab_session;
-          if (diskMeta && typeof diskMeta === 'object' && diskMeta.token) {
-            if (!localMeta || (Number(diskMeta.savedAt) || 0) >= (Number(localMeta.savedAt) || 0)) {
-              return diskMeta;
+          const ui = (st && st.ui_state && typeof st.ui_state === 'object') ? st.ui_state : {};
+          if (ui.collab_host_sessions && typeof ui.collab_host_sessions === 'object') {
+            collabHostSessionsCache = { ...ui.collab_host_sessions };
+            if (targetPdfKey && collabHostSessionsCache[targetPdfKey]) {
+              diskHost = collabHostSessionsCache[targetPdfKey];
+            }
+          }
+          if (ui.collab_guest_sessions && typeof ui.collab_guest_sessions === 'object') {
+            collabGuestSessionsCache = { ...ui.collab_guest_sessions };
+            if (collabGuestSessionsCache[wsKey]) {
+              diskGuest = collabGuestSessionsCache[wsKey];
+            }
+          }
+          // Backward compatibility: migrate legacy v0.8.2 single collab_session ONLY if its pdfPath matches this paper
+          if (!diskHost && !diskGuest && ui.collab_session && typeof ui.collab_session === 'object' && ui.collab_session.token) {
+            const leg = ui.collab_session;
+            if (leg.isHost && targetPdfKey && normCollabPdfKey(leg.pdfPath) === targetPdfKey) {
+              diskHost = leg;
             }
           }
         } catch (_) {}
       }
-      return localMeta;
+      // Prefer a matching guest session for this window/workspace first
+      if (localMeta && !localMeta.isHost) return localMeta;
+      if (diskGuest && diskGuest.token) return diskGuest;
+      // Only return a host session if it matches THIS window's current paper!
+      if (localMeta && localMeta.isHost && (!targetPdfKey || normCollabPdfKey(localMeta.pdfPath) === targetPdfKey)) {
+        if (!diskHost || (Number(localMeta.savedAt) || 0) >= (Number(diskHost.savedAt) || 0)) {
+          return localMeta;
+        }
+      }
+      if (diskHost && diskHost.token) return diskHost;
+      return null;
     }
 
-    function clearCollabSessionMeta() {
+    function clearCollabSessionMeta(opts = {}) {
+      const clearHost = opts && opts.isHost !== undefined ? Boolean(opts.isHost) : null;
+      const pdfKey = normCollabPdfKey((opts && opts.pdfPath) || currentPdfPath || '');
+      const wsKey = currentCollabWsKey();
+      try {
+        window.sessionStorage.removeItem(COLLAB_SESSION_STORAGE_KEY);
+      } catch (_) {}
       try {
         window.localStorage.removeItem(COLLAB_SESSION_STORAGE_KEY);
       } catch (_) {
         safeStorageSet(COLLAB_SESSION_STORAGE_KEY, '');
       }
-      if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
-        MCP_BRIDGE.callTool('app_save_state', { ui_state: { collab_session: null } }, 2).catch(() => {});
+      if (IS_MCP_APP && isPersistentSidecarEnv() && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+        const patch = { collab_session: null };
+        if (clearHost === true || clearHost === null) {
+          if (pdfKey && collabHostSessionsCache[pdfKey]) {
+            const nextH = { ...collabHostSessionsCache };
+            delete nextH[pdfKey];
+            collabHostSessionsCache = nextH;
+            patch.collab_host_sessions = nextH;
+          }
+        }
+        if (clearHost === false || clearHost === null) {
+          if (collabGuestSessionsCache[wsKey]) {
+            const nextG = { ...collabGuestSessionsCache };
+            delete nextG[wsKey];
+            collabGuestSessionsCache = nextG;
+            patch.collab_guest_sessions = nextG;
+          }
+        }
+        MCP_BRIDGE.callTool('app_save_state', { ui_state: patch }, 2).catch(() => {});
       }
     }
 
@@ -17320,6 +17417,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         MCP_BRIDGE.callTool = _origLocalCallTool;
       }
       collabState.remoteRpcUrl = '';
+      if (typeof window !== 'undefined') window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__ = false;
     }
 
     function installRemoteRoomRpcProxy(rpcUrl, token) {
@@ -17328,6 +17426,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         _origLocalCallTool = MCP_BRIDGE.callTool.bind(MCP_BRIDGE);
       }
       collabState.remoteRpcUrl = rpcUrl;
+      if (typeof window !== 'undefined') window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__ = true;
       MCP_BRIDGE.callTool = async (name, args = {}, priorityOrOpts = 0) => {
         const tname = String(name || '');
         if (_LOCAL_ONLY_TOOLS.has(tname)) {
@@ -17452,9 +17551,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const collabLanEditorPreview = document.getElementById('collabLanEditorPreview');
     const collabLanOpenBrowserBtn = document.getElementById('collabLanOpenBrowserBtn');
     const collabLanFwBtn = document.getElementById('collabLanFwBtn');
+    const collabLanOtherRoomsNote = document.getElementById('collabLanOtherRoomsNote');
 
     const lanRoomState = {
       running: false,
+      serverRunning: false,
       busy: false,
       port: 8790,
       primaryIp: '',
@@ -17463,6 +17564,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       links_by_ip: null,
       firewallCmd: '',
       roomId: '',
+      pdfPath: '',
+      sharedRooms: [],
     };
 
     if (collabLanBox && window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) {
@@ -17540,6 +17643,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (collabLanActivePanel) {
         collabLanActivePanel.style.display = lanRoomState.running ? 'flex' : 'none';
       }
+      if (collabLanOtherRoomsNote) {
+        const curKey = normCollabPdfKey(currentPdfPath);
+        const others = (Array.isArray(lanRoomState.sharedRooms) ? lanRoomState.sharedRooms : [])
+          .filter(r => r && (!curKey || normCollabPdfKey(r.pdf_path) !== curKey));
+        if (others.length > 0) {
+          const names = others.map(r => r.pdf_name || r.room_id).join('、');
+          collabLanOtherRoomsNote.textContent = `ℹ️ 后台另有 ${others.length} 篇论文共享中（端口 ${lanRoomState.port}）：${names}（各项目互不干扰）`;
+          collabLanOtherRoomsNote.style.display = 'block';
+        } else {
+          collabLanOtherRoomsNote.textContent = '';
+          collabLanOtherRoomsNote.style.display = 'none';
+        }
+      }
       if (lanRoomState.running && collabLanIpSelect) {
         collabLanIpSelect.textContent = '';
         const list = Array.isArray(lanRoomState.lanIps) && lanRoomState.lanIps.length
@@ -17561,9 +17677,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function applyLanStatusPayload(res) {
+      lanRoomState.serverRunning = Boolean(res && (res.server_running || res.running));
+      lanRoomState.sharedRooms = (res && Array.isArray(res.shared_rooms)) ? res.shared_rooms : [];
+      if (res && res.port) lanRoomState.port = Number(res.port) || 8790;
       if (!res || !res.running) {
         lanRoomState.running = false;
         lanRoomState.links_by_ip = null;
+        lanRoomState.roomId = '';
+        lanRoomState.pdfPath = '';
         renderLanRoomPanel();
         return;
       }
@@ -17574,6 +17695,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       lanRoomState.links_by_ip = res.links_by_ip || null;
       lanRoomState.firewallCmd = res.firewall_cmd || '';
       lanRoomState.roomId = res.room_id || '';
+      lanRoomState.pdfPath = res.pdf_path || currentPdfPath || '';
       if (!lanRoomState.selectedIp || !(lanRoomState.links_by_ip && lanRoomState.links_by_ip[lanRoomState.selectedIp])) {
         lanRoomState.selectedIp = lanRoomState.primaryIp;
       }
@@ -17663,14 +17785,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         lanRoomState.busy = true;
         renderLanRoomPanel();
         try {
+          const stopPdf = lanRoomState.pdfPath || currentPdfPath || '';
           disconnectCollabRoom(true);
-          clearCollabSessionMeta();
-          await callLanRoomApi('stop');
-          lanRoomState.running = false;
-          lanRoomState.links_by_ip = null;
+          clearCollabSessionMeta({ isHost: true, pdfPath: stopPdf });
+          const stopRes = await callLanRoomApi('stop', { pdf_path: stopPdf || undefined });
+          applyLanStatusPayload(stopRes || { running: false, shared_rooms: [] });
           collabState.inviteLinks = {};
           collabUpdateUi();
-          showToast('⏹ 已关闭局域网协同房间');
+          if (stopRes && stopRes.server_running && Array.isArray(stopRes.shared_rooms) && stopRes.shared_rooms.length > 0) {
+            showToast('⏹ 已关闭当前论文的协同房间（其他项目的共享房间保持运行）');
+          } else {
+            showToast('⏹ 已关闭局域网协同房间');
+          }
         } catch (e) {
           showToast('关闭房间失败: ' + (e?.message || e));
         } finally {
@@ -17729,45 +17855,46 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       };
     }
 
+    async function syncCollabForCurrentPaper() {
+      if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
+      if (collabState.remoteRpcUrl) return;
+      if (IS_MCP_APP && !isPersistentSidecarEnv()) return;
+      const curKey = normCollabPdfKey(currentPdfPath);
+      // If currently connected as local host to a DIFFERENT paper, detach local UI WS
+      // WITHOUT stopping the previous paper's shared room in the background!
+      if (collabState.connected && !collabState.remoteRpcUrl && lanRoomState.pdfPath) {
+        if (curKey && normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
+          disconnectCollabRoom(true);
+          lanRoomState.running = false;
+          lanRoomState.links_by_ip = null;
+          lanRoomState.roomId = '';
+          lanRoomState.pdfPath = '';
+          collabState.inviteLinks = {};
+          collabUpdateUi();
+          renderLanRoomPanel();
+        }
+      }
+      if (!currentPdfPath) return;
+      try {
+        const st = await callLanRoomApi('status', { pdf_path: currentPdfPath });
+        if (st && st.running && st.current_pdf_shared && st.local_ws_url && st.owner_token) {
+          if (!collabState.connected || normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
+            attachHostToLanRoom(st);
+          }
+        } else {
+          applyLanStatusPayload(st || { running: false, shared_rooms: [] });
+        }
+      } catch (_) {}
+    }
+
     async function autoRestoreCollabSession() {
       if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
       if (collabState.connected || collabState.connecting) return;
-      const saved = await loadCollabSessionMetaAsync();
+      const saved = await loadCollabSessionMetaAsync(currentPdfPath);
       if (collabState.connected || collabState.connecting) return;
 
-      // 1. Host mode (or already-running local LAN room surviving hot-reload)
-      if (!saved || saved.isHost) {
-        try {
-          const st = await callLanRoomApi('status');
-          if (st && st.running && st.local_ws_url && st.owner_token) {
-            attachHostToLanRoom(st, { userOverride: saved && saved.user ? saved.user : '' });
-            showToast(`🔄 已自动接管协同房间 (${st.primary_ip}:${st.port})`);
-            return;
-          }
-          if (saved && saved.isHost) {
-            const ageMs = Date.now() - (Number(saved.savedAt) || 0);
-            const targetPdf = saved.pdfPath || currentPdfPath || '';
-            if (ageMs >= 0 && ageMs <= COLLAB_HOST_AUTO_RESTART_TTL_MS && targetPdf) {
-              const restartRes = await callLanRoomApi('start', {
-                port: Number(saved.port) || 8790,
-                host: '0.0.0.0',
-                pdf_path: targetPdf,
-              });
-              if (restartRes && restartRes.ok && restartRes.running) {
-                attachHostToLanRoom(restartRes, { userOverride: saved.user || '' });
-                showToast(`🔄 更新后已自动恢复协同房间 (${restartRes.primary_ip}:${restartRes.port})，合作者将自动重连`);
-                return;
-              }
-            } else if (ageMs > COLLAB_HOST_AUTO_RESTART_TTL_MS) {
-              clearCollabSessionMeta();
-            }
-          }
-        } catch (_) {}
-        return;
-      }
-
-      // 2. Guest mode (Antigravity Sidecar joined a remote host room)
-      if (!saved.isHost && IS_MCP_APP && MCP_BRIDGE && saved.rpcUrl && saved.token && saved.wsUrl && saved.apiBase) {
+      // 1. Guest mode (strictly scoped to THIS window/workspace)
+      if (saved && !saved.isHost && IS_MCP_APP && MCP_BRIDGE && saved.rpcUrl && saved.token && saved.wsUrl && saved.apiBase) {
         if (saved.user) {
           collabState.user = String(saved.user).slice(0, 40);
           safeStorageSet('chengmen_collab_nick', collabState.user);
@@ -17799,13 +17926,45 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (emsg.includes('403') || emsg.toLowerCase().includes('forbidden') || emsg.toLowerCase().includes('invalid or missing room token')) {
             uninstallRemoteRoomRpcProxy();
             disconnectCollabRoom(true);
-            clearCollabSessionMeta();
+            clearCollabSessionMeta({ isHost: false });
             showToast('协同房间令牌已失效，请重新粘贴邀请链接');
           } else {
             showToast('🔄 正在等待房主协同房间恢复并自动重连…');
           }
         }
+        return;
       }
+
+      // 2. Host mode — STRICTLY matched to THIS window's currentPdfPath!
+      // If another project (e.g. KV2R) is shared while this window views an unshared paper (e.g. 农业),
+      // this window remains cleanly local while KV2R stays shared in the background.
+      if (!currentPdfPath) return;
+      try {
+        const st = await callLanRoomApi('status', { pdf_path: currentPdfPath });
+        if (st && st.running && st.current_pdf_shared && st.local_ws_url && st.owner_token) {
+          attachHostToLanRoom(st, { userOverride: saved && saved.user ? saved.user : '' });
+          showToast(`🔄 已自动接管当前论文协同房间 (${st.primary_ip}:${st.port})`);
+          return;
+        }
+        applyLanStatusPayload(st || { running: false, shared_rooms: [] });
+        if (saved && saved.isHost && normCollabPdfKey(saved.pdfPath) === normCollabPdfKey(currentPdfPath)) {
+          const ageMs = Date.now() - (Number(saved.savedAt) || 0);
+          if (ageMs >= 0 && ageMs <= COLLAB_HOST_AUTO_RESTART_TTL_MS) {
+            const restartRes = await callLanRoomApi('start', {
+              port: Number(saved.port) || 8790,
+              host: '0.0.0.0',
+              pdf_path: currentPdfPath,
+            });
+            if (restartRes && restartRes.ok && restartRes.running) {
+              attachHostToLanRoom(restartRes, { userOverride: saved.user || '' });
+              showToast(`🔄 更新后已自动恢复协同房间 (${restartRes.primary_ip}:${restartRes.port})，合作者将自动重连`);
+              return;
+            }
+          } else if (ageMs > COLLAB_HOST_AUTO_RESTART_TTL_MS) {
+            clearCollabSessionMeta({ isHost: true, pdfPath: currentPdfPath });
+          }
+        }
+      } catch (_) {}
     }
 
     // Auto-connect immediately when served directly by collab_server/server.mjs,

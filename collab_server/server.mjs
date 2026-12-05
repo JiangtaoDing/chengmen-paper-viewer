@@ -577,7 +577,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.8.3',
+        version: '0.9.0',
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',
@@ -592,7 +592,7 @@ export async function startCollabServer({
       const body = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>Chengmen Collab Server</title>` +
         `<style>body{font-family:system-ui,sans-serif;background:#181a20;color:#eaecef;max-width:720px;margin:48px auto;padding:0 20px;line-height:1.6}` +
         `code{background:#262a34;padding:2px 6px;border-radius:4px;color:#7cb7ff}.card{background:#22252d;border:1px solid #363b47;border-radius:10px;padding:18px;margin-top:16px}</style></head>` +
-        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v0.8.3)</h1>` +
+        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v0.9.0)</h1>` +
         `<div class="card"><div>当前在线论文房间数：<strong>${roomsSummary.length}</strong> · 编译沙箱模式：<code>${sandboxMode}</code></div>` +
         `<p style="color:#98a0ad;margin-bottom:0">请使用房主分享的带权限邀请链接 <code>/r/&lt;roomId&gt;?token=&lt;role_token&gt;</code> 访问对应论文协同空间。</p></div></body></html>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -644,6 +644,37 @@ export async function startCollabServer({
         }
         return;
       }
+    }
+
+    // ---- Admin Single-Room Delete API (DELETE /api/rooms/<roomId>) ----
+    const delRoomMatch = pathname.match(/^\/api\/rooms\/([^/]+)$/);
+    if (delRoomMatch && req.method === 'DELETE') {
+      const admHdr = String(req.headers['x-admin-token'] || reqUrl.searchParams.get('admin_token') || '').trim();
+      if (!safeTokenEqual(admHdr, adminToken)) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: invalid X-Admin-Token' });
+        return;
+      }
+      const rid = decodeURIComponent(delRoomMatch[1]);
+      const removed = registry.deleteRoom(rid);
+      const eng = engines.get(rid);
+      if (eng) {
+        try { eng.flushAll(); } catch {}
+        for (const c of eng.clients.values()) {
+          try { if (c.ws && typeof c.ws.close === 'function') c.ws.close(1000, 'room closed'); } catch {}
+        }
+        engines.delete(rid);
+      }
+      for (const [cid, rc] of relayClients.entries()) {
+        if (rc && rc.roomId === rid) {
+          relayClients.delete(cid);
+        }
+      }
+      sendJson(res, 200, {
+        ok: true,
+        deleted: removed ? rid : '',
+        remainingRooms: registry.listRooms(),
+      });
+      return;
     }
 
     // ---- Room Routes: /r/<roomId>/* ----

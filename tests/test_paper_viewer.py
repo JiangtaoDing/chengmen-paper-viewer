@@ -3209,6 +3209,59 @@ console.log('COMMENT_MATCH_OK');
             self.assertEqual(res.returncode, 0, f"Comment match harness failed: {res.stderr}\n{res.stdout}")
             self.assertIn("COMMENT_MATCH_OK", res.stdout)
 
+    def test_v090_sidecar_workspace_filter_and_per_paper_collab_markers(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            'id="collabLanOtherRoomsNote"',
+            "collab_host_sessions",
+            "collab_guest_sessions",
+            "function normCollabPdfKey(",
+            "async function syncCollabForCurrentPaper(",
+            "__CHENGMEN_REMOTE_COLLAB_ACTIVE__",
+        ):
+            self.assertIn(marker, html)
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        bridge_path = Path(paper_viewer.__file__).resolve().parent / "sidecars" / "paper_viewer" / "sidecar_bridge.js"
+        bridge_src = bridge_path.read_text(encoding="utf-8")
+        for marker in ("function normalizeFsPath(", "function pathBelongsToWorkspace(", "getWorkspaceUris", "workspace_uris"):
+            self.assertIn(marker, bridge_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            def extract_fn(src: str, header: str) -> str:
+                start = src.index(header)
+                brace = src.index(") {", start) + 2
+                depth = 0
+                for idx in range(brace, len(src)):
+                    ch = src[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[start:idx + 1]
+                raise AssertionError(f"Unbalanced braces for {header}")
+
+            fn_norm = extract_fn(bridge_src, "function normalizeFsPath(")
+            fn_belongs = extract_fn(bridge_src, "function pathBelongsToWorkspace(")
+            harness = f"""
+{fn_norm}
+{fn_belongs}
+const kvWs = ['file:///g%3A/%E7%A7%91%E7%A0%94%E9%A1%B9%E7%9B%AE/%E3%80%901%E3%80%91-KV2R'];
+if (!pathBelongsToWorkspace('G:\\\\科研项目\\\\【1】-KV2R\\\\paper\\\\main_icml2027.pdf', kvWs)) {{
+  throw new Error('Expected KV2R PDF to belong to KV2R workspace');
+}}
+if (pathBelongsToWorkspace('G:\\\\科研项目\\\\农业论文项目\\\\paper\\\\agri.pdf', kvWs)) {{
+  throw new Error('Agri PDF must NOT match KV2R workspace');
+}}
+console.log('WS_ISOLATION_OK');
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"Workspace isolation harness failed: {res.stderr}\n{res.stdout}")
+            self.assertIn("WS_ISOLATION_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

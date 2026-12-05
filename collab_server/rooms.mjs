@@ -116,6 +116,15 @@ export class RoomRegistry {
     return this.rooms.get(String(roomId || '').trim()) || null;
   }
 
+  deleteRoom(roomId) {
+    const id = String(roomId || '').trim();
+    const existing = this.rooms.get(id) || null;
+    if (!existing) return null;
+    this.rooms.delete(id);
+    this._save();
+    return existing;
+  }
+
   listRooms() {
     return Array.from(this.rooms.values()).map((r) => ({
       roomId: r.roomId,

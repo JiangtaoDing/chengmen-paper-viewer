@@ -65,9 +65,42 @@
   let lastToolResult = null;
   let lastSyncedPdf = '';
   let lastSyncedOpenedAt = '';
+  let myWorkspaceUris = [];
   let activeCalls = 0;
   let nextSeq = 0;
   const pendingQueue = [];
+
+  function normalizeFsPath(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^file:\/\//i.test(s)) {
+      s = s.replace(/^file:\/\//i, '');
+      try { s = decodeURIComponent(s); } catch (_) {}
+    }
+    s = s.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (/^\/[a-zA-Z]:\//.test(s)) s = s.slice(1);
+    return s.toLowerCase();
+  }
+
+  function pathBelongsToWorkspace(pdfPath, wsUris) {
+    if (!Array.isArray(wsUris) || wsUris.length === 0) return true;
+    const normPdf = normalizeFsPath(pdfPath);
+    if (!normPdf) return false;
+    for (const u of wsUris) {
+      const normWs = normalizeFsPath(u);
+      if (!normWs) continue;
+      if (normPdf === normWs || normPdf.startsWith(normWs + '/')) return true;
+    }
+    return false;
+  }
+
+  if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
+    window.sidecar.onWorkspaceChange((uris) => {
+      if (Array.isArray(uris)) {
+        myWorkspaceUris = uris.filter((u) => typeof u === 'string' && u.trim());
+      }
+    });
+  }
 
   async function postRpcTool(name, args, signal) {
     const headers = { 'Content-Type': 'application/json' };
@@ -184,32 +217,56 @@
   }
 
   const ready = Promise.resolve().then(async () => {
+    // Wait briefly for this Antigravity window's workspace URIs so each project window
+    // opens its own paper immediately without flashing another project's PDF.
+    if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
+      try {
+        const wsList = await Promise.race([
+          window.sidecar.getWorkspaceUris(),
+          new Promise((r) => setTimeout(() => r(null), 350)),
+        ]);
+        if (Array.isArray(wsList) && wsList.length) {
+          myWorkspaceUris = wsList.filter((u) => typeof u === 'string' && u.trim());
+        }
+      } catch (_) {}
+    }
     try {
-      const sc = await callTool('open_paper', {}, 10);
+      const initArgs = myWorkspaceUris.length ? { workspace_uris: myWorkspaceUris } : {};
+      const sc = await callTool('open_paper', initArgs, 10);
       if (sc) emitToolResult(sc);
     } catch (e) {
       console.warn('[chengmen-sidecar] initial open_paper note:', e);
     }
-    // Watch state.json so calling open_paper from chat updates the open sidecar automatically
-    // without ever closing an open project-picker modal or triggering an opened_at ping-pong loop.
+    // Watch state.json so calling open_paper from chat updates ONLY the matching project's
+    // sidecar window — never hijacking another open project window (e.g., KV2R vs 农业).
     setInterval(async () => {
       if (document.hidden) return;
       const pickerEl = document.getElementById('emptyGuide');
       if (pickerEl && pickerEl.classList.contains('open')) return;
+      if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
       try {
         const st = await callTool('app_get_state', {}, 0);
         const topRecent = st && Array.isArray(st.recent_papers) ? st.recent_papers[0] : null;
         const newestOpenedAt = (topRecent && topRecent.opened_at) || '';
         const newestPdf = (st && st.last_pdf) || '';
         if (!newestPdf) return;
-        const pdfChanged = Boolean(lastSyncedPdf && newestPdf !== lastSyncedPdf);
+        const normNewest = normalizeFsPath(newestPdf);
+        const normLast = normalizeFsPath(lastSyncedPdf);
+        const isSameAsCurrent = Boolean(normLast && normNewest === normLast);
+        const belongsToMyWs = pathBelongsToWorkspace(newestPdf, myWorkspaceUris);
+        // Ignore papers opened in a DIFFERENT project window!
+        if (myWorkspaceUris.length > 0 && !belongsToMyWs && !isSameAsCurrent) {
+          if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
+          return;
+        }
+        const pdfChanged = Boolean(normLast && normNewest !== normLast);
         const externalReopen = Boolean(
           lastSyncedOpenedAt && newestOpenedAt && newestOpenedAt > lastSyncedOpenedAt
         );
         if (pdfChanged || externalReopen) {
           lastSyncedPdf = newestPdf;
           if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
-          const sc = await callTool('open_paper', {}, 8);
+          const sc = await callTool('open_paper', { pdf_path: newestPdf }, 8);
           if (sc) emitToolResult(sc, { fromBackgroundSync: true });
         } else if (newestOpenedAt && !lastSyncedOpenedAt) {
           lastSyncedOpenedAt = newestOpenedAt;

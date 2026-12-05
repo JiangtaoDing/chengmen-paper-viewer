@@ -38,7 +38,7 @@ import paper_lock  # noqa: E402
 import paper_viewer  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.8.3"
+SERVER_VERSION = "0.9.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -306,6 +306,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "zh_path": {"type": "string", "description": "Optional explicit path to *_zh.json companion file."},
                 "jump_id": {"type": "string", "description": "Optional companion item ID to focus (e.g. '2.2-P1', 'Fig1')."},
                 "page": {"type": "integer", "minimum": 1, "description": "Optional 1-based page number to jump to."},
+                "workspace_uris": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional active workspace folder URIs so each project window opens its own paper.",
+                },
             },
             "additionalProperties": False,
         },
@@ -887,9 +892,44 @@ class ChengmenMcpServer:
             matched_last = next((p for p in pdfs if str(p.resolve()) == last_pdf_s), None)
             pdf_path = matched_last or pdfs[0]
         else:
-            # Empty args `{}`: try persisted last_pdf or last_paper_dir
+            # Empty args `{}`: if workspace_uris is provided, resolve THIS workspace's own paper first
+            # so opening the Sidecar in Project B never hijacks or copies Project A's paper.
+            ws_uris = args.get("workspace_uris") if isinstance(args.get("workspace_uris"), list) else None
+            if ws_uris:
+                try:
+                    collab = paper_viewer._require_collab()
+                    plp = state.get("project_last_paper") if isinstance(state.get("project_last_paper"), dict) else {}
+                    for u in ws_uris:
+                        ws_p = collab.uri_to_local_path(str(u))
+                        if ws_p is None or not ws_p.is_dir():
+                            continue
+                        wk = collab.norm_path_key(ws_p)
+                        rem = plp.get(wk)
+                        rem_pdf = rem.get("pdf_path") if isinstance(rem, dict) else (rem if isinstance(rem, str) else "")
+                        if rem_pdf:
+                            rem_p = Path(str(rem_pdf))
+                            if rem_p.is_file():
+                                pdf_path = rem_p.resolve()
+                                paper_dir = pdf_path.parent
+                                break
+                    if pdf_path is None:
+                        cat = paper_viewer.list_projects_for(
+                            workspace_uris=ws_uris,
+                            recent_papers=state.get("recent_papers") or [],
+                            project_last_paper=plp,
+                            scan_roots=state.get("project_roots") or [],
+                        )
+                        rec = cat.get("recommended_paper") if isinstance(cat, dict) else None
+                        if isinstance(rec, dict) and rec.get("pdf_path"):
+                            rp = Path(str(rec["pdf_path"]))
+                            if rp.is_file():
+                                pdf_path = rp.resolve()
+                                paper_dir = pdf_path.parent
+                except Exception:
+                    pass
+            # Fallback to persisted global last_pdf or last_paper_dir
             last_pdf_s = state.get("last_pdf") or ""
-            if last_pdf_s:
+            if pdf_path is None and last_pdf_s:
                 lp = Path(last_pdf_s)
                 if lp.is_file():
                     pdf_path = lp.resolve()
@@ -1742,7 +1782,13 @@ class ChengmenMcpServer:
         host = str(args.get("host") or "0.0.0.0").strip()
         url = str(args.get("url") or "").strip() or None
         pdf_path = None
-        if action not in ("stop", "open_browser"):
+        if action == "stop":
+            if str(args.get("pdf_path") or "").strip():
+                try:
+                    pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=True)
+                except Exception:
+                    pdf_path = None
+        elif action != "open_browser":
             try:
                 pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=(action == "status"))
             except Exception:
