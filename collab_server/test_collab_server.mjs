@@ -803,3 +803,73 @@ test('server e2e: DELETE /api/rooms/<roomId> evicts active HTTP relay clients cl
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('server e2e: reconnecting with same tabId evicts stale relay session while preserving distinct tabs with deviceId', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-tab-evict-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath } = makeMinimalTexAndPdf(paperDir);
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'tab-dedup',
+    dataDir,
+    heartbeatMs: 0,
+    quiet: true,
+  });
+
+  try {
+    const room = srv.initialRooms[0];
+    const base = srv.baseUrl;
+    const headers = { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.owner };
+
+    // 1. First connection from tab_A on dev_1
+    const c1 = await fetch(`${base}/r/tab-dedup/api/relay`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'connect', user: 'Ding', tabId: 'tab_A', deviceId: 'dev_1' }),
+    }).then((r) => r.json());
+    assert.equal(c1.ok, true);
+    assert.equal(srv.relayClients.size, 1);
+
+    // 2. Same tab_A reloads / reconnects without disconnect -> must immediately evict c1!
+    const c2 = await fetch(`${base}/r/tab-dedup/api/relay`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'connect', user: 'Ding', tabId: 'tab_A', deviceId: 'dev_1' }),
+    }).then((r) => r.json());
+    assert.equal(c2.ok, true);
+    assert.notEqual(c2.clientId, c1.clientId);
+    assert.equal(srv.relayClients.size, 1, 'Reconnect from same tabId must evict stale relay session immediately');
+    const welcome2 = c2.messages.find((m) => m.type === 'welcome');
+    assert.equal(welcome2.members.length, 1);
+    assert.equal(welcome2.members[0].clientId, c2.clientId);
+    assert.equal(welcome2.members[0].deviceId, 'dev_1');
+
+    // Old evicted c1 poll must immediately return 404 expired
+    const oldPoll = await fetch(`${base}/r/tab-dedup/api/relay`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'poll', clientId: c1.clientId }),
+    });
+    assert.equal(oldPoll.status, 404);
+
+    // 3. Second distinct tab_B on same dev_1 stays connected alongside tab_A with shared deviceId
+    const c3 = await fetch(`${base}/r/tab-dedup/api/relay`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'connect', user: 'Ding', tabId: 'tab_B', deviceId: 'dev_1' }),
+    }).then((r) => r.json());
+    assert.equal(c3.ok, true);
+    assert.equal(srv.relayClients.size, 2);
+    const welcome3 = c3.messages.find((m) => m.type === 'welcome');
+    assert.equal(welcome3.members.length, 2);
+    assert.ok(welcome3.members.every((m) => m.deviceId === 'dev_1'));
+  } finally {
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

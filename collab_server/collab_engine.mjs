@@ -887,11 +887,15 @@ export class RoomCollabEngine {
 
   // ---- Presence ----
 
-  addClient({ clientId, user, role, ws }) {
+  addClient({ clientId, user, role, ws, tabId = '', deviceId = '' }) {
     const cleanUser = String(user || 'Collaborator').trim().slice(0, 40) || 'Collaborator';
+    const cleanTabId = String(tabId || '').trim().slice(0, 64);
+    const cleanDeviceId = String(deviceId || '').trim().slice(0, 64);
     const color = this.getColorForUser(cleanUser);
     const info = {
       clientId,
+      tabId: cleanTabId,
+      deviceId: cleanDeviceId,
       user: cleanUser,
       userKey: safeUserSlug(cleanUser),
       role,
@@ -907,6 +911,25 @@ export class RoomCollabEngine {
     };
     this.clients.set(clientId, info);
     return info;
+  }
+
+  evictClientsByTabId(tabId, exceptClientId = '') {
+    const cleanTabId = String(tabId || '').trim().slice(0, 64);
+    if (!cleanTabId) return [];
+    const evicted = [];
+    for (const [cid, c] of Array.from(this.clients.entries())) {
+      if (cid === exceptClientId) continue;
+      if (c.tabId && c.tabId === cleanTabId) {
+        this.clients.delete(cid);
+        evicted.push(cid);
+        try {
+          if (c.ws && typeof c.ws.close === 'function') {
+            c.ws.close(4000, 'replaced by newer connection from same tab');
+          }
+        } catch {}
+      }
+    }
+    return evicted;
   }
 
   removeClient(clientId) {
@@ -932,6 +955,8 @@ export class RoomCollabEngine {
   listPresence() {
     return Array.from(this.clients.values()).map((c) => ({
       clientId: c.clientId,
+      tabId: c.tabId || '',
+      deviceId: c.deviceId || '',
       user: c.user,
       role: c.role,
       color: c.color,

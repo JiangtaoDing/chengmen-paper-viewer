@@ -46,6 +46,14 @@ try:
     import paper_collab
 except ImportError:
     paper_collab = None  # type: ignore[assignment]
+try:
+    import venue_refs
+except ImportError:
+    venue_refs = None  # type: ignore[assignment]
+try:
+    import paper_updater
+except ImportError:
+    paper_updater = None  # type: ignore[assignment]
 
 # Runtime configuration populated in main()
 PAPER_DIR: Path = Path.cwd()
@@ -55,6 +63,17 @@ PORT: int = 8788
 RENDER_SCALE: float = 2.8
 MAX_POST_BODY_BYTES: int = 8 * 1024 * 1024  # 8 MiB (supports full .tex manuscript saves)
 SESSION_TOKEN: str = secrets.token_urlsafe(32)
+_HTTP_SERVER_REF: Any = None
+_HTTP_UPDATER_INSTANCE: Any = None
+
+
+def _get_http_updater():
+    global _HTTP_UPDATER_INSTANCE
+    if paper_updater is None:
+        raise RuntimeError("paper_updater module is unavailable")
+    if _HTTP_UPDATER_INSTANCE is None:
+        _HTTP_UPDATER_INSTANCE = paper_updater.PaperUpdater()
+    return _HTTP_UPDATER_INSTANCE
 
 
 class _LRUCache(OrderedDict):
@@ -1019,36 +1038,147 @@ def build_regions(
             title_matched_fs: float | None = None
 
             ref_heading_re = re.compile(r"^(?:\d+\.?\s+)?references$")
+            sec_heading_re = re.compile(r"^(?:\d+(?:\.\d+)*\.?|[a-z](?:\.\d+)+\.?|[a-z]\.)\s+[a-z]")
 
-            for p_idx, b in prose_stream:
-                ntxt = b[5]
-                if len(ntxt) <= 24 and ref_heading_re.match(ntxt):
-                    current_id = None
-                    continue
-
-                if has_title_item and p_idx == 0 and ntxt != "abstract":
+            # Pre-identify Title start block on page 0 so prose matching never steals it
+            title_start_idx: int | None = None
+            if has_title_item and "Title" not in used_prose_ids:
+                for k, (p_idx, b) in enumerate(prose_stream):
+                    if p_idx != 0:
+                        break
+                    ntxt = b[5]
+                    if ntxt == "abstract":
+                        continue
                     anc_hit = bool(title_anc and (ntxt.startswith(title_anc) or (len(title_anc) >= 12 and title_anc in ntxt)))
                     fs_hit = (
                         b[1] < p0_ph * 0.22
                         and b[7] >= title_min_fs
                         and "anonymous" not in ntxt
-                        and "Title" not in used_prose_ids
                     )
                     if anc_hit or fs_hit:
-                        current_id = "Title"
-                        used_prose_ids.add("Title")
-                        title_matched_fs = b[7] if b[7] > 0 else max_top_fs
-                        item_page_rects.setdefault(("Title", p_idx), []).append((b[0], b[1], b[2], b[3]))
-                        item_blocks_by_id.setdefault("Title", []).append((p_idx, b[6]))
-                        continue
-
-                matched_id = None
-                for pid, panc in prose_anchors:
-                    if not panc or pid in used_prose_ids:
-                        continue
-                    if ntxt.startswith(panc) or (len(panc) >= 12 and panc in ntxt):
-                        matched_id = pid
+                        title_start_idx = k
                         break
+
+            ref_indices: set[int] = {
+                k for k, (_, b) in enumerate(prose_stream)
+                if len(b[5]) <= 24 and ref_heading_re.match(b[5])
+            }
+
+            # Global two-tier monotonic anchor assignment:
+            #   Tier 0: exact block prefix (`ntxt.startswith(panc)`)
+            #   Tier 1: near-start match (`0 < pos <= 64`, e.g. inline section/paragraph heading prefix)
+            #   Tier 2: deep mid-block substring (`len(panc) >= 12`, `pos > 64`), only used when an item
+            #           has no Tier 0/1 match anywhere — preventing mid-paragraph echoes (such as a phrase
+            #           in Abstract repeating an Introduction paragraph opener) from hijacking earlier blocks.
+            block_start_item: dict[int, str] = {}
+            prose_page_hints: dict[str, int] = {
+                it["id"]: int(it.get("page", 0) or 0) for it in prose_items
+            }
+            ordered_prose = [
+                (pid, panc) for pid, panc in prose_anchors
+                if panc and pid != "Title" and pid not in used_prose_ids
+            ]
+
+            def _scan_anchor_candidates(panc: str) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+                t01: list[tuple[int, int, int]] = []
+                t2: list[tuple[int, int, int]] = []
+                min_near = 8 if len(panc) >= 8 else max(len(panc), 4)
+                for k, (_, b) in enumerate(prose_stream):
+                    if k == title_start_idx or k in ref_indices:
+                        continue
+                    ntxt = b[5]
+                    if ntxt.startswith(panc):
+                        t01.append((0, 0, k))
+                    elif len(panc) >= min_near:
+                        pos = ntxt.find(panc)
+                        if pos > 0:
+                            if pos <= 64:
+                                t01.append((1, pos, k))
+                            elif len(panc) >= 12:
+                                t2.append((2, pos, k))
+                return t01, t2
+
+            cand_cache: dict[str, tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]] = {
+                pid: _scan_anchor_candidates(panc) for pid, panc in ordered_prose
+            }
+            assigned_k_by_pid: dict[str, int] = {}
+            cursor_k = (title_start_idx + 1) if title_start_idx is not None else 0
+
+            # Pass 1: monotonically place all items with Tier 0/1 matches first
+            for pid, _ in ordered_prose:
+                t01, _ = cand_cache[pid]
+                if not t01:
+                    continue
+                avail = [c for c in t01 if c[2] not in block_start_item]
+                if not avail:
+                    continue
+                after = [c for c in avail if c[2] >= cursor_k]
+                pool = after if after else avail
+                t0_pool = [c for c in pool if c[0] == 0]
+                best = min(t0_pool, key=lambda c: c[2]) if t0_pool else min(pool, key=lambda c: (c[1], c[2]))
+                best_k = best[2]
+                block_start_item[best_k] = pid
+                assigned_k_by_pid[pid] = best_k
+                if best_k >= cursor_k and (best[0] == 0 or (best_k - cursor_k) <= 25):
+                    cursor_k = best_k + 1
+
+            # Pass 2: place remaining Tier-2-only items inside the window of neighboring placed items
+            for idx_p, (pid, _) in enumerate(ordered_prose):
+                if pid in assigned_k_by_pid:
+                    continue
+                _, t2 = cand_cache[pid]
+                if not t2:
+                    continue
+                lo_k = (title_start_idx + 1) if title_start_idx is not None else 0
+                for j in range(idx_p - 1, -1, -1):
+                    prev_pid = ordered_prose[j][0]
+                    if prev_pid in assigned_k_by_pid:
+                        lo_k = assigned_k_by_pid[prev_pid] + 1
+                        break
+                hi_k = len(prose_stream)
+                for j in range(idx_p + 1, len(ordered_prose)):
+                    next_pid = ordered_prose[j][0]
+                    if next_pid in assigned_k_by_pid:
+                        hi_k = assigned_k_by_pid[next_pid]
+                        break
+                avail = [c for c in t2 if c[2] not in block_start_item]
+                in_window = [c for c in avail if lo_k <= c[2] < hi_k]
+                if not in_window:
+                    hint_pg = prose_page_hints.get(pid, 0)
+                    in_window = [
+                        c for c in avail
+                        if c[2] >= lo_k and not (hint_pg >= 2 and prose_stream[c[2]][0] == 0)
+                    ]
+                if in_window:
+                    best = min(in_window, key=lambda c: (c[2], c[1]))
+                    best_k = best[2]
+                    block_start_item[best_k] = pid
+                    assigned_k_by_pid[pid] = best_k
+
+            for k, (p_idx, b) in enumerate(prose_stream):
+                ntxt = b[5]
+                if k in ref_indices:
+                    current_id = None
+                    continue
+
+                if k == title_start_idx:
+                    current_id = "Title"
+                    used_prose_ids.add("Title")
+                    title_matched_fs = b[7] if b[7] > 0 else max_top_fs
+                    item_page_rects.setdefault(("Title", p_idx), []).append((b[0], b[1], b[2], b[3]))
+                    item_blocks_by_id.setdefault("Title", []).append((p_idx, b[6]))
+                    continue
+
+                matched_id = block_start_item.get(k)
+                if matched_id is None and current_id is not None and (k + 1) in block_start_item:
+                    next_id = block_start_item[k + 1]
+                    if (
+                        next_id != current_id
+                        and len(ntxt) <= 90
+                        and sec_heading_re.match(ntxt)
+                        and (b[7] >= body_fs + 0.45 or current_id == "Abstract")
+                    ):
+                        matched_id = next_id
 
                 if matched_id is not None:
                     current_id = matched_id
@@ -3199,7 +3329,17 @@ def synctex_inverse_for(
             inputs, boxes = _parse_synctex_gz_fallback(stx)
             pg_boxes = [b for b in boxes if b["page"] == pg_no and b["tag"] in inputs]
             if pg_boxes:
-                best = min(pg_boxes, key=lambda b: abs(b["v"] - float(y_pt)) * 3.0 + abs(b["h"] - float(x_pt)))
+                xf = float(x_pt)
+                yf = float(y_pt)
+                def _stx_box_dist(b: dict[str, Any]) -> tuple[float, float]:
+                    bx0 = float(b["h"])
+                    bx1 = bx0 + float(b["w"])
+                    dx = 0.0 if bx0 <= xf <= bx1 else min(abs(xf - bx0), abs(xf - bx1))
+                    by0 = float(b["v"]) - float(b["ht"])
+                    by1 = float(b["v"]) + 3.0
+                    dy = 0.0 if by0 <= yf <= by1 else min(abs(yf - by0), abs(yf - by1))
+                    return (dx * 6.0 + dy * 4.0, float(b["w"]) * float(b["ht"]))
+                best = min(pg_boxes, key=_stx_box_dist)
                 found_input = str(inputs[best["tag"]])
                 found_line = int(best["line"])
         except Exception:
@@ -5976,6 +6116,158 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 11.5px;
     }
     .collab-popover.open { display: flex; }
+    /* Release updater toolbar button & popover */
+    .upd-menu-wrap { position: relative; }
+    .upd-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 7px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--muted);
+    }
+    .upd-btn.has-update {
+      color: #86efac;
+      border-color: rgba(34, 197, 94, 0.55);
+      background: rgba(34, 197, 94, 0.14);
+      font-weight: 600;
+    }
+    [data-theme="light"] .upd-btn.has-update {
+      color: #15803d;
+      border-color: rgba(21, 128, 61, 0.45);
+      background: rgba(34, 197, 94, 0.12);
+    }
+    .upd-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #22c55e;
+      display: none;
+      flex-shrink: 0;
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.24);
+    }
+    .upd-btn.has-update .upd-dot { display: inline-block; }
+    .upd-popover {
+      display: none;
+      position: fixed;
+      top: 40px;
+      left: 8px;
+      width: min(356px, calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
+      max-height: 76vh;
+      overflow-y: auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+      padding: 10px;
+      z-index: 96;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .upd-popover.open { display: flex; }
+    .upd-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .upd-ver-pill {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .upd-mode-badge {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--btn-bg);
+      color: var(--muted);
+      border: 1px solid var(--border-subtle);
+    }
+    .upd-notice-banner {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: var(--text);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+    .upd-notice-banner.open { display: flex; }
+    .upd-notes-box {
+      display: none;
+      max-height: 140px;
+      overflow-y: auto;
+      padding: 6px 8px;
+      border-radius: 5px;
+      background: var(--bg);
+      border: 1px solid var(--border-subtle);
+      color: var(--text);
+      font-size: 11px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .upd-notes-box.open { display: block; }
+    .upd-actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: center;
+    }
+    .upd-actions-row button {
+      height: 25px;
+      font-size: 11px;
+      padding: 0 9px;
+    }
+    .upd-settings-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .upd-setting-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .upd-setting-row label {
+      min-width: 62px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .upd-setting-row select, .upd-setting-row input {
+      flex: 1;
+      height: 24px;
+      font-size: 11px;
+      padding: 0 6px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      box-sizing: border-box;
+    }
+    .upd-mirror-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding-left: 68px;
+    }
+    .upd-mirror-chips button {
+      height: 20px;
+      font-size: 10px;
+      padding: 0 6px;
+    }
     .collab-head {
       display: flex;
       align-items: center;
@@ -6498,6 +6790,242 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 10px;
       padding: 0 6px;
     }
+    /* Target Venue & Top-Exemplar Reference Library UI */
+    #venueRefsBtn.vr-ok {
+      border-color: rgba(34, 197, 94, 0.55);
+      background: rgba(34, 197, 94, 0.14);
+      color: #4ade80;
+    }
+    #venueRefsBtn.vr-warn {
+      border-color: rgba(245, 158, 11, 0.6);
+      background: rgba(245, 158, 11, 0.15);
+      color: #fbbf24;
+    }
+    [data-theme="light"] #venueRefsBtn.vr-ok {
+      color: #15803d;
+      background: rgba(34, 197, 94, 0.12);
+    }
+    [data-theme="light"] #venueRefsBtn.vr-warn {
+      color: #b45309;
+      background: rgba(245, 158, 11, 0.14);
+    }
+    .vr-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 225;
+      background: rgba(0, 0, 0, 0.58);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      backdrop-filter: blur(2px);
+    }
+    .vr-modal-backdrop.open { display: flex; }
+    .vr-modal {
+      width: min(860px, 95vw);
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+      overflow: hidden;
+    }
+    .vr-modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .vr-modal-title {
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .vr-quota-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: rgba(245, 158, 11, 0.18);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+    }
+    .vr-quota-pill.ok {
+      background: rgba(34, 197, 94, 0.16);
+      color: #4ade80;
+      border-color: rgba(34, 197, 94, 0.45);
+    }
+    [data-theme="light"] .vr-quota-pill { color: #b45309; }
+    [data-theme="light"] .vr-quota-pill.ok { color: #15803d; }
+    .vr-modal-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding-right: 4px;
+    }
+    .vr-form-grid {
+      display: grid;
+      grid-template-columns: 1.5fr 1.1fr 0.65fr;
+      gap: 8px;
+    }
+    .vr-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .vr-field label {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .vr-field input, .vr-field select, .vr-field textarea {
+      width: 100%;
+      padding: 6px 8px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .vr-field textarea {
+      resize: vertical;
+      line-height: 1.5;
+    }
+    .vr-actions-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+    .vr-actions-bar button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .vr-section-box {
+      background: var(--panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .vr-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .vr-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 250px;
+      overflow-y: auto;
+    }
+    .vr-paper-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 7px 8px;
+      background: var(--card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      font-size: 11.5px;
+    }
+    .vr-paper-row input[type="checkbox"] {
+      margin-top: 3px;
+      flex-shrink: 0;
+    }
+    .vr-paper-main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .vr-paper-title {
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.38;
+      word-break: break-word;
+    }
+    .vr-paper-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .vr-paper-btns {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .vr-paper-btns button {
+      height: 22px;
+      font-size: 10.5px;
+      padding: 0 7px;
+      white-space: nowrap;
+    }
+    .vr-tier-badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .vr-tier-best { background: rgba(245, 158, 11, 0.22); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.5); }
+    .vr-tier-spotlight { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.5); }
+    .vr-tier-oral { background: rgba(59, 130, 246, 0.22); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.5); }
+    .vr-tier-high { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.45); }
+    .vr-tier-other { background: var(--btn-bg); color: var(--muted); border: 1px solid var(--border); }
+    [data-theme="light"] .vr-tier-best { color: #b45309; }
+    [data-theme="light"] .vr-tier-spotlight { color: #7e22ce; }
+    [data-theme="light"] .vr-tier-oral { color: #1d4ed8; }
+    [data-theme="light"] .vr-tier-high { color: #15803d; }
+    .vr-status-line {
+      font-size: 11px;
+      color: var(--muted);
+      min-height: 16px;
+    }
+    .review-venue-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .review-venue-pill {
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 99px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--accent);
+      cursor: pointer;
+    }
+    .review-venue-pill:hover { background: var(--accent-soft); }
   </style>
 </head>
 <body>
@@ -6540,6 +7068,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="spacer"></div>
       <div class="group">
+        <button id="venueRefsBtn" title="设置目标期刊/会议并检索下载 ≥12 篇顶配标杆论文 (Best/Spotlight → Oral) (Alt+V)">🎯 会刊/参考</button>
         <div class="collab-menu-wrap">
           <button id="collabMenuBtn" title="多人实时同屏协同 / TeXPage 风格异步草稿与邀请链接">🌐 协同</button>
           <div id="collabPopover" class="collab-popover">
@@ -6629,6 +7158,60 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <button id="gitPushBtn" class="tex-compile-btn" title="提交并推送到远端（自动忽略锁与中文对照文件）">⬆ 推送</button>
             </div>
             <div id="gitCommitsList" class="git-commits-list"></div>
+          </div>
+        </div>
+        <div class="upd-menu-wrap" id="updMenuWrap">
+          <button id="updMenuBtn" class="upd-btn" title="检查 Chengmen Paper Viewer Release 更新与自动升级设置">
+            <span id="updBtnDot" class="upd-dot"></span>
+            <span id="updBtnLabel">v--</span>
+          </button>
+          <div id="updPopover" class="upd-popover">
+            <div class="upd-head">
+              <span id="updVersionTitle" class="upd-ver-pill">Chengmen Paper Viewer</span>
+              <span id="updInstallBadge" class="upd-mode-badge">Release</span>
+            </div>
+            <div id="updStatusLine" class="muted" style="font-size:11px;line-height:1.45;">正在读取版本状态...</div>
+            <div id="updHostNoticeBox" class="upd-notice-banner">
+              <div id="updHostNoticeText"></div>
+              <div style="display:flex;justify-content:flex-end;">
+                <button id="updDismissNoticeBtn" type="button" style="height:21px;font-size:10.5px;padding:0 7px;">知道了</button>
+              </div>
+            </div>
+            <div id="updNotesBox" class="upd-notes-box"></div>
+            <div class="upd-actions-row">
+              <button id="updApplyBtn" type="button" class="tex-compile-btn" style="display:none;">⬇ 立即更新</button>
+              <button id="updCheckBtn" type="button">↻ 检查更新</button>
+              <button id="updSkipBtn" type="button" style="display:none;">跳过此版</button>
+              <button id="updRollbackBtn" type="button" style="display:none;" title="一键回滚至更新前自动备份的上一版本">↩ 回滚上一版</button>
+            </div>
+            <div class="upd-settings-box">
+              <div class="upd-setting-row">
+                <label for="updPolicySelect">更新策略</label>
+                <select id="updPolicySelect">
+                  <option value="notify">检测到提示 + 一键热更新（推荐）</option>
+                  <option value="auto">空闲时后台自动静默更新</option>
+                  <option value="off">关闭自动联网检查（仅手动）</option>
+                </select>
+              </div>
+              <div class="upd-setting-row">
+                <label for="updChannelSelect">发布通道</label>
+                <select id="updChannelSelect">
+                  <option value="stable">稳定版 (stable)</option>
+                  <option value="beta">抢先版 (beta)</option>
+                </select>
+              </div>
+              <div class="upd-setting-row">
+                <label for="updMirrorInput">国内镜像</label>
+                <input id="updMirrorInput" type="text" placeholder="留空直连 GitHub（失败自动回退镜像）" />
+                <button id="updSaveMirrorBtn" type="button" style="height:24px;font-size:10.5px;padding:0 7px;">保存</button>
+              </div>
+              <div class="upd-mirror-chips">
+                <button type="button" data-mirror="">直连 GitHub</button>
+                <button type="button" data-mirror="https://ghfast.top/">ghfast.top</button>
+                <button type="button" data-mirror="https://gh-proxy.com/">gh-proxy.com</button>
+              </div>
+              <div id="updMetaFooter" class="muted" style="font-size:10px;line-height:1.4;"></div>
+            </div>
           </div>
         </div>
         <span class="live-badge" title="自动检测 PDF 与中文对照更新">
@@ -6973,14 +7556,93 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div id="reviewPresetsRow" class="review-presets"></div>
       <textarea id="reviewPromptInput" class="review-prompt-input" placeholder="输入你想问的问题或具体审校要求（例如：检查这一段的数字与表 1 是否一致 / 按 ICML 审稿人视角挑逻辑漏洞 / 压缩 2 行版面）..."></textarea>
       <div class="review-modal-foot">
-        <label class="review-lock-hint">
-          <input id="reviewRespectLockChk" type="checkbox" checked />
-          <span>已锁段落仅给建议不改源码</span>
-        </label>
+        <div class="review-venue-row">
+          <label class="review-lock-hint">
+            <input id="reviewRespectLockChk" type="checkbox" checked />
+            <span>已锁段落仅给建议不改源码</span>
+          </label>
+          <label class="review-lock-hint" title="在审校/提问 Prompt 中附带当前目标期刊/会议与勾选的顶配参考论文基准">
+            <input id="reviewIncludeVenueChk" type="checkbox" checked />
+            <span>🎯 带入会刊参考标杆</span>
+          </label>
+          <button id="reviewVenuePill" type="button" class="review-venue-pill" title="点击打开目标会刊与参考论文库">未设会刊</button>
+        </div>
         <div class="review-modal-actions">
           <button id="reviewCopyBtn" title="复制完整提问与段落上下文到剪贴板（适合粘贴到 /btw 支线对话）">📋 仅复制</button>
           <button id="reviewCancelBtn">取消</button>
           <button id="reviewSendBtn" class="primary">🚀 发送到左侧对话</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="venueRefsModal" class="vr-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vrModalTitle">
+    <div class="vr-modal">
+      <div class="vr-modal-head">
+        <div id="vrModalTitle" class="vr-modal-title">
+          <span>🎯 目标期刊/会议 &amp; 顶配参考论文库</span>
+          <span id="vrQuotaPill" class="vr-quota-pill">0/12 篇</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="review-modal-kbd">优先 Best Paper / Spotlight → Oral · Alt+V</span>
+          <button id="vrCloseBtn" type="button" style="height:22px;padding:0 7px;" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="vr-modal-body">
+        <div class="vr-form-grid">
+          <div class="vr-field">
+            <label for="vrVenueInput">目标期刊 / 会议（每篇论文必设）</label>
+            <input id="vrVenueInput" type="text" placeholder="例如：ICML 2027 / NeurIPS 2026 / ICLR 2027 / IEEE TPAMI" />
+          </div>
+          <div class="vr-field">
+            <label for="vrVenueTypeSelect">类型与顶配选文优先级</label>
+            <select id="vrVenueTypeSelect">
+              <option value="conference">顶会（Best Paper / Spotlight → Oral）</option>
+              <option value="journal">期刊（Best / Featured → 高引标杆）</option>
+            </select>
+          </div>
+          <div class="vr-field">
+            <label for="vrMinPapersInput">至少下载参考数</label>
+            <input id="vrMinPapersInput" type="number" min="1" max="50" value="12" />
+          </div>
+        </div>
+        <div class="vr-field">
+          <label for="vrKeywordsInput">相关领域检索关键词（逗号分隔，用于检索同会刊同领域顶配工作）</label>
+          <input id="vrKeywordsInput" type="text" placeholder="例如：KV cache, latent reasoning, LLM communication, activation steering, cache compression" />
+        </div>
+        <div class="vr-actions-bar">
+          <button id="vrSaveBtn" type="button">💾 保存配置</button>
+          <button id="vrSearchBtn" type="button" class="primary">🔎 检索顶配标杆 (Best/Spotlight → Oral)</button>
+          <button id="vrAgentCurateBtn" type="button" title="发指令到左侧对话，让 Agent 自动检索补齐 ≥12 篇顶配论文并提炼会刊风格基准报告">✨ 让 Agent 深度补齐并提炼基准</button>
+          <button id="vrRefreshBtn" type="button" title="重新扫描 ref_papers/ 与本地参考目录">↻ 刷新本地库</button>
+        </div>
+        <div id="vrStatusLine" class="vr-status-line"></div>
+
+        <div id="vrSearchSection" class="vr-section-box" style="display:none;">
+          <div class="vr-section-head">
+            <span id="vrSearchSummary">检索候选（按 Best Paper / Spotlight → Oral 排序）</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="vrSelectTopBtn" type="button" style="height:22px;font-size:11px;padding:0 8px;">全选前 12 篇</button>
+              <button id="vrDownloadSelectedBtn" type="button" class="primary" style="height:22px;font-size:11px;padding:0 10px;">⬇ 下载选中 PDF 到 ref_papers/</button>
+            </div>
+          </div>
+          <div id="vrSearchList" class="vr-list"></div>
+        </div>
+
+        <div class="vr-section-box">
+          <div class="vr-section-head">
+            <span id="vrLibraryTitle">📚 当前项目参考论文库（勾选的条目将自动注入审校 Prompt）</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="vrImportLocalBtn" type="button" style="display:none;height:22px;font-size:11px;padding:0 8px;">➕ 导入未登记本地 PDF</button>
+              <span id="vrRefDirHint" class="muted" style="font-size:10.5px;"></span>
+            </div>
+          </div>
+          <div id="vrLibraryList" class="vr-list"></div>
+          <div id="vrLocalDossiersRow" class="muted" style="font-size:11px;display:none;"></div>
+        </div>
+
+        <div class="vr-field">
+          <label for="vrStyleSummaryInput">目标会刊写作与审稿风格基准摘要（自动读取 VENUE_STYLE_BENCHMARK.md，审校时随 Prompt 注入）</label>
+          <textarea id="vrStyleSummaryInput" rows="4" placeholder="提炼该期刊/会议 Best Paper / Spotlight / Oral 的结构范式、实验标准、图表风格与审稿人高频关注点..."></textarea>
         </div>
       </div>
     </div>
@@ -7504,10 +8166,42 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const reviewPresetsRow = document.getElementById('reviewPresetsRow');
     const reviewPromptInput = document.getElementById('reviewPromptInput');
     const reviewRespectLockChk = document.getElementById('reviewRespectLockChk');
+    const reviewIncludeVenueChk = document.getElementById('reviewIncludeVenueChk');
+    const reviewVenuePill = document.getElementById('reviewVenuePill');
     const reviewCloseBtn = document.getElementById('reviewCloseBtn');
     const reviewCopyBtn = document.getElementById('reviewCopyBtn');
     const reviewCancelBtn = document.getElementById('reviewCancelBtn');
     const reviewSendBtn = document.getElementById('reviewSendBtn');
+
+    const venueRefsBtn = document.getElementById('venueRefsBtn');
+    const venueRefsModal = document.getElementById('venueRefsModal');
+    const vrQuotaPill = document.getElementById('vrQuotaPill');
+    const vrCloseBtn = document.getElementById('vrCloseBtn');
+    const vrVenueInput = document.getElementById('vrVenueInput');
+    const vrVenueTypeSelect = document.getElementById('vrVenueTypeSelect');
+    const vrMinPapersInput = document.getElementById('vrMinPapersInput');
+    const vrKeywordsInput = document.getElementById('vrKeywordsInput');
+    const vrSaveBtn = document.getElementById('vrSaveBtn');
+    const vrSearchBtn = document.getElementById('vrSearchBtn');
+    const vrAgentCurateBtn = document.getElementById('vrAgentCurateBtn');
+    const vrRefreshBtn = document.getElementById('vrRefreshBtn');
+    const vrStatusLine = document.getElementById('vrStatusLine');
+    const vrSearchSection = document.getElementById('vrSearchSection');
+    const vrSearchSummary = document.getElementById('vrSearchSummary');
+    const vrSelectTopBtn = document.getElementById('vrSelectTopBtn');
+    const vrDownloadSelectedBtn = document.getElementById('vrDownloadSelectedBtn');
+    const vrSearchList = document.getElementById('vrSearchList');
+    const vrLibraryTitle = document.getElementById('vrLibraryTitle');
+    const vrImportLocalBtn = document.getElementById('vrImportLocalBtn');
+    const vrRefDirHint = document.getElementById('vrRefDirHint');
+    const vrLibraryList = document.getElementById('vrLibraryList');
+    const vrLocalDossiersRow = document.getElementById('vrLocalDossiersRow');
+    const vrStyleSummaryInput = document.getElementById('vrStyleSummaryInput');
+
+    let venueRefsData = null;
+    let vrSearchResults = [];
+    let vrSearchSelectedIds = new Set();
+    let vrBusy = false;
 
     const pickedIds = new Set();
     let lastPickedId = null;
@@ -7770,6 +8464,573 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       });
     }
 
+    function isVenueRefsModalOpen() {
+      return Boolean(venueRefsModal && venueRefsModal.classList.contains('open'));
+    }
+
+    function vrTierMeta(tier) {
+      const t = String(tier || 'Other');
+      const low = t.toLowerCase();
+      if (low.includes('best') || low.includes('outstanding')) return { cls: 'vr-tier-best', text: '🏆 ' + t };
+      if (low.includes('spotlight') || low.includes('featured')) return { cls: 'vr-tier-spotlight', text: '⭐ ' + t };
+      if (low.includes('oral')) return { cls: 'vr-tier-oral', text: '🎤 ' + t };
+      if (low.includes('high') || low.includes('dossier')) return { cls: 'vr-tier-high', text: '🔥 ' + t };
+      return { cls: 'vr-tier-other', text: t };
+    }
+
+    async function callVenueRefsApi(kind, payload = {}) {
+      if (IS_MCP_APP) {
+        if (!MCP_BRIDGE) throw new Error('MCP 桥接未就绪');
+        const toolMap = {
+          get: 'app_get_venue_refs',
+          save: 'app_save_venue_refs',
+          search: 'app_search_venue_refs',
+          download: 'app_download_venue_ref',
+        };
+        const toolName = toolMap[kind] || 'app_get_venue_refs';
+        return await MCP_BRIDGE.callTool(
+          toolName,
+          {
+            ...payload,
+            pdf_path: currentPdfPath || undefined,
+            file: currentFile || undefined,
+            zh_path: currentZhPath || undefined,
+          },
+          7,
+        );
+      }
+      if (kind === 'get') {
+        const url = `/api/venue_refs${currentFile ? '?file=' + encodeURIComponent(currentFile) : ''}`;
+        const res = await fetch(url, { cache: 'no-store' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error || ('HTTP ' + res.status));
+        return data;
+      }
+      const epMap = {
+        save: '/api/venue_refs',
+        search: '/api/venue_refs/search',
+        download: '/api/venue_refs/download',
+      };
+      const res = await fetch(epMap[kind] || '/api/venue_refs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': VIEWER_TOKEN },
+        body: JSON.stringify({ file: currentFile, ...payload }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || ('HTTP ' + res.status));
+      return data;
+    }
+
+    function updateVenueRefsToolbarBtn() {
+      const d = venueRefsData;
+      const tv = (d && d.target_venue) ? d.target_venue.trim() : '';
+      const st = (d && d.stats) ? d.stats : {};
+      const minReq = Number(st.min_ref_papers || d?.min_ref_papers || 12);
+      const localPdfs = Number(st.total_local_pdf_count || 0);
+      const selectedCnt = Number(st.selected_count || 0);
+      const quotaMet = Boolean(st.quota_met);
+
+      if (venueRefsBtn) {
+        venueRefsBtn.classList.remove('vr-ok', 'vr-warn');
+        if (tv) {
+          const shortTv = tv.length > 14 ? tv.slice(0, 14) + '…' : tv;
+          venueRefsBtn.textContent = `🎯 ${shortTv} · ${localPdfs}/${minReq}`;
+          venueRefsBtn.classList.add(quotaMet ? 'vr-ok' : 'vr-warn');
+          venueRefsBtn.title = `目标会刊：${tv}｜本地参考 PDF：${localPdfs}/${minReq} 篇（已选 ${selectedCnt} 篇注入审校）· Alt+V`;
+        } else {
+          venueRefsBtn.textContent = `🎯 设会刊 (${localPdfs}/${minReq})`;
+          venueRefsBtn.classList.add('vr-warn');
+          venueRefsBtn.title = '尚未设置目标期刊/会议！点击设置并检索下载 ≥12 篇顶配参考论文 (Alt+V)';
+        }
+      }
+      if (reviewVenuePill) {
+        if (tv) {
+          reviewVenuePill.textContent = `${tv} · ${selectedCnt || localPdfs} 篇标杆`;
+        } else {
+          reviewVenuePill.textContent = '未设会刊（点击设置）';
+        }
+      }
+      if (vrQuotaPill) {
+        vrQuotaPill.classList.toggle('ok', quotaMet);
+        vrQuotaPill.textContent = tv
+          ? `${tv} · ${localPdfs}/${minReq} PDF${quotaMet ? ' ✓达标' : ' · 需补齐'}`
+          : `未设会刊 · ${localPdfs}/${minReq} PDF`;
+      }
+    }
+
+    function buildVenueBenchmarkPromptBlock() {
+      if (!venueRefsData) return '';
+      const tv = (venueRefsData.target_venue || '').trim();
+      const papers = Array.isArray(venueRefsData.papers) ? venueRefsData.papers : [];
+      const selected = papers.filter(p => p && p.selected);
+      const summary = (venueRefsData.style_summary || venueRefsData.style_guide_excerpt || '').trim();
+      if (!tv && !selected.length && !summary) return '';
+
+      const lines = ['### 🎯 目标会刊与顶配参考标杆'];
+      if (tv) {
+        const vtLabel = venueRefsData.venue_type === 'journal'
+          ? '期刊（优先 Best / Featured / 高引标杆）'
+          : '顶会（优先 Best Paper / Spotlight，不足再补 Oral）';
+        lines.push(`- **目标会刊**: ${tv} · ${vtLabel}`);
+      }
+      const kws = Array.isArray(venueRefsData.domain_keywords) ? venueRefsData.domain_keywords : [];
+      if (kws.length) {
+        lines.push(`- **对标领域**: ${kws.join(', ')}`);
+      }
+      if (venueRefsData.style_guide_exists && venueRefsData.style_guide_path) {
+        lines.push(`- **风格基准文档**: \`${venueRefsData.style_guide_path}\``);
+      }
+      if (summary) {
+        lines.push(`- **会刊写作与审稿基准要点**: ${summary.slice(0, 650)}`);
+      }
+      if (selected.length) {
+        lines.push(`- **当前对标的同会刊顶配参考论文（共 ${selected.length} 篇，展示前 ${Math.min(12, selected.length)} 篇）**:`);
+        selected.slice(0, 12).forEach(p => {
+          const vPart = [p.venue, p.year && !String(p.venue || '').includes(String(p.year)) ? String(p.year) : ''].filter(Boolean).join(' ');
+          const locPart = p.local_path ? ` · \`${p.local_path}\`` : '';
+          const tkPart = p.takeaway ? ` — ${p.takeaway}` : '';
+          lines.push(`  - [${p.tier || 'Ref'}] **${p.title}**${vPart ? ' (' + vPart + ')' : ''}${locPart}${tkPart}`);
+        });
+      }
+      return lines.join('\n');
+    }
+
+    async function loadVenueRefs(silent = true) {
+      if (IS_MCP_APP && !currentPdfPath && !currentFile) return null;
+      try {
+        const res = await callVenueRefsApi('get');
+        if (res && res.ok) {
+          venueRefsData = res;
+          updateVenueRefsToolbarBtn();
+          if (isVenueRefsModalOpen()) renderVenueRefsModal(false);
+          return res;
+        }
+      } catch (e) {
+        if (!silent) showToast('读取会刊配置失败: ' + (e?.message || e));
+      }
+      return null;
+    }
+
+    function setVrStatus(msg) {
+      if (vrStatusLine) vrStatusLine.textContent = msg || '';
+    }
+
+    function renderVrSearchResults() {
+      if (!vrSearchSection || !vrSearchList) return;
+      if (!Array.isArray(vrSearchResults) || !vrSearchResults.length) {
+        vrSearchSection.style.display = 'none';
+        return;
+      }
+      vrSearchSection.style.display = 'flex';
+      vrSearchList.textContent = '';
+      const frag = document.createDocumentFragment();
+      vrSearchResults.forEach(p => {
+        const row = document.createElement('div');
+        row.className = 'vr-paper-row';
+
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = vrSearchSelectedIds.has(p.id);
+        chk.disabled = Boolean(p.already_downloaded);
+        chk.onchange = () => {
+          if (chk.checked) vrSearchSelectedIds.add(p.id);
+          else vrSearchSelectedIds.delete(p.id);
+        };
+        row.appendChild(chk);
+
+        const main = document.createElement('div');
+        main.className = 'vr-paper-main';
+        const ttl = document.createElement('div');
+        ttl.className = 'vr-paper-title';
+        ttl.textContent = p.title || '(无标题)';
+        main.appendChild(ttl);
+
+        const meta = document.createElement('div');
+        meta.className = 'vr-paper-meta';
+        const tm = vrTierMeta(p.tier);
+        const tb = document.createElement('span');
+        tb.className = 'vr-tier-badge ' + tm.cls;
+        tb.textContent = tm.text;
+        meta.appendChild(tb);
+
+        const infoParts = [];
+        if (p.venue) infoParts.push(p.venue);
+        else if (p.year) infoParts.push(String(p.year));
+        if (typeof p.citations === 'number') infoParts.push(`引用 ${p.citations}`);
+        if (typeof p.relevance_score === 'number') infoParts.push(`相关度 ${p.relevance_score}`);
+        if (Array.isArray(p.authors) && p.authors.length) {
+          infoParts.push(p.authors.slice(0, 3).join(', ') + (p.authors.length > 3 ? ' et al.' : ''));
+        }
+        if (p.already_downloaded) infoParts.push('✅ 已在本地库');
+        const infoSpan = document.createElement('span');
+        infoSpan.textContent = infoParts.join(' · ');
+        meta.appendChild(infoSpan);
+        main.appendChild(meta);
+        row.appendChild(main);
+
+        const btns = document.createElement('div');
+        btns.className = 'vr-paper-btns';
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.textContent = p.already_downloaded ? '✅ 已下载' : '⬇ 下载';
+        dlBtn.disabled = vrBusy || Boolean(p.already_downloaded);
+        dlBtn.onclick = () => downloadSingleRef(p);
+        btns.appendChild(dlBtn);
+        if (p.url) {
+          const linkBtn = document.createElement('button');
+          linkBtn.type = 'button';
+          linkBtn.textContent = '🔗 主页';
+          linkBtn.onclick = () => {
+            if (IS_MCP_APP && MCP_BRIDGE && MCP_BRIDGE.openLink) MCP_BRIDGE.openLink(p.url);
+            else window.open(p.url, '_blank', 'noopener,noreferrer');
+          };
+          btns.appendChild(linkBtn);
+        }
+        row.appendChild(btns);
+        frag.appendChild(row);
+      });
+      vrSearchList.appendChild(frag);
+    }
+
+    async function openLocalRefPdf(absPath) {
+      if (!absPath) return;
+      if (IS_MCP_APP && MCP_BRIDGE) {
+        closeVenueRefsModal();
+        await selectPaperViaMcp({ pdf_path: absPath });
+        showToast('已在阅读器中打开参考论文（点「📂 换论文」可一键切回主论文）');
+      } else {
+        showToast('本地路径：' + absPath);
+      }
+    }
+
+    function renderVenueRefsModal(syncInputs = true) {
+      const d = venueRefsData || {};
+      updateVenueRefsToolbarBtn();
+      if (syncInputs) {
+        if (vrVenueInput) vrVenueInput.value = d.target_venue || '';
+        if (vrVenueTypeSelect) vrVenueTypeSelect.value = d.venue_type === 'journal' ? 'journal' : 'conference';
+        if (vrMinPapersInput) vrMinPapersInput.value = String(d.min_ref_papers || 12);
+        if (vrKeywordsInput) vrKeywordsInput.value = Array.isArray(d.domain_keywords) ? d.domain_keywords.join(', ') : '';
+        if (vrStyleSummaryInput) vrStyleSummaryInput.value = d.style_summary || d.style_guide_excerpt || '';
+      }
+      if (vrRefDirHint) {
+        vrRefDirHint.textContent = d.ref_papers_dir ? `保存目录: ${d.ref_papers_dir}` : '';
+      }
+      const unreg = Array.isArray(d.unregistered_pdfs) ? d.unregistered_pdfs : [];
+      if (vrImportLocalBtn) {
+        vrImportLocalBtn.style.display = unreg.length > 0 ? 'inline-flex' : 'none';
+        vrImportLocalBtn.textContent = `➕ 导入 ${unreg.length} 篇本地 PDF`;
+      }
+
+      if (vrLibraryList) {
+        vrLibraryList.textContent = '';
+        const papers = Array.isArray(d.papers) ? d.papers : [];
+        const st = d.stats || {};
+        if (vrLibraryTitle) {
+          vrLibraryTitle.textContent = `📚 当前项目参考论文库（已登记 ${papers.length} 篇 · 本地 PDF ${st.total_local_pdf_count || 0}/${st.min_ref_papers || 12} · 已选注入 ${st.selected_count || 0} 篇）`;
+        }
+        if (!papers.length) {
+          const emp = document.createElement('div');
+          emp.className = 'muted';
+          emp.style.padding = '8px';
+          emp.textContent = '暂未登记顶配参考论文。填写上方目标会刊与领域关键词后，点击「🔎 检索顶配标杆」即可一键批量下载 ≥12 篇 Best Paper / Spotlight / Oral PDF 到 ref_papers/。';
+          vrLibraryList.appendChild(emp);
+        } else {
+          const frag = document.createDocumentFragment();
+          papers.forEach((p, idx) => {
+            const row = document.createElement('div');
+            row.className = 'vr-paper-row';
+
+            const chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.checked = Boolean(p.selected);
+            chk.title = '勾选后在审校/提问 Prompt 中自动带入此标杆论文';
+            chk.onchange = async () => {
+              p.selected = chk.checked;
+              await persistVenuePapersMutation(papers);
+            };
+            row.appendChild(chk);
+
+            const main = document.createElement('div');
+            main.className = 'vr-paper-main';
+            const ttl = document.createElement('div');
+            ttl.className = 'vr-paper-title';
+            ttl.textContent = p.title || '(无标题)';
+            main.appendChild(ttl);
+
+            const meta = document.createElement('div');
+            meta.className = 'vr-paper-meta';
+            const tm = vrTierMeta(p.tier);
+            const tb = document.createElement('span');
+            tb.className = 'vr-tier-badge ' + tm.cls;
+            tb.textContent = tm.text;
+            meta.appendChild(tb);
+
+            const parts = [];
+            if (p.venue) parts.push(p.venue);
+            else if (p.year) parts.push(String(p.year));
+            if (typeof p.citations === 'number') parts.push(`引用 ${p.citations}`);
+            parts.push(p.local_exists ? `📄 ${p.local_path}` : '☁ 仅元数据');
+            const mSpan = document.createElement('span');
+            mSpan.textContent = parts.join(' · ');
+            meta.appendChild(mSpan);
+            main.appendChild(meta);
+
+            if (p.takeaway) {
+              const tk = document.createElement('div');
+              tk.className = 'muted';
+              tk.style.fontSize = '10.5px';
+              tk.textContent = '💡 ' + p.takeaway;
+              main.appendChild(tk);
+            }
+            row.appendChild(main);
+
+            const btns = document.createElement('div');
+            btns.className = 'vr-paper-btns';
+            if (p.local_exists && p.local_abs_path && p.local_abs_path.toLowerCase().endsWith('.pdf')) {
+              const openBtn = document.createElement('button');
+              openBtn.type = 'button';
+              openBtn.textContent = '📄 阅读 PDF';
+              openBtn.onclick = () => openLocalRefPdf(p.local_abs_path);
+              btns.appendChild(openBtn);
+            } else if (!p.local_exists) {
+              const dlBtn = document.createElement('button');
+              dlBtn.type = 'button';
+              dlBtn.textContent = '⬇ 下载 PDF';
+              dlBtn.disabled = vrBusy;
+              dlBtn.onclick = () => downloadSingleRef(p);
+              btns.appendChild(dlBtn);
+            }
+            const rmBtn = document.createElement('button');
+            rmBtn.type = 'button';
+            rmBtn.textContent = '✕ 移除';
+            rmBtn.onclick = async () => {
+              const next = papers.filter((_, j) => j !== idx);
+              await persistVenuePapersMutation(next);
+            };
+            btns.appendChild(rmBtn);
+            row.appendChild(btns);
+            frag.appendChild(row);
+          });
+          vrLibraryList.appendChild(frag);
+        }
+      }
+
+      if (vrLocalDossiersRow) {
+        const notes = (d.local_scan && Array.isArray(d.local_scan.notes)) ? d.local_scan.notes : [];
+        const dirs = (d.local_scan && Array.isArray(d.local_scan.dirs)) ? d.local_scan.dirs : [];
+        if (notes.length || dirs.length > 1) {
+          vrLocalDossiersRow.style.display = 'block';
+          vrLocalDossiersRow.textContent = `📁 已自动发现本地参考目录：${dirs.join('、') || 'ref_papers'}（含 ${notes.length} 份 Markdown 拆解笔记 / 风格基准）`;
+        } else {
+          vrLocalDossiersRow.style.display = 'none';
+        }
+      }
+      renderVrSearchResults();
+    }
+
+    async function persistVenuePapersMutation(nextPapers) {
+      try {
+        const res = await callVenueRefsApi('save', { papers: nextPapers });
+        if (res && res.ok) {
+          venueRefsData = res;
+          renderVenueRefsModal(false);
+        }
+      } catch (e) {
+        showToast('更新参考库失败: ' + (e?.message || e));
+      }
+    }
+
+    async function saveVenueRefsFromModal(silent = false) {
+      const payload = {
+        target_venue: (vrVenueInput ? vrVenueInput.value : '').trim(),
+        venue_type: vrVenueTypeSelect ? vrVenueTypeSelect.value : 'conference',
+        min_ref_papers: Math.max(1, Math.min(50, Number(vrMinPapersInput ? vrMinPapersInput.value : 12) || 12)),
+        domain_keywords: (vrKeywordsInput ? vrKeywordsInput.value : '').trim(),
+        style_summary: (vrStyleSummaryInput ? vrStyleSummaryInput.value : '').trim(),
+      };
+      try {
+        const res = await callVenueRefsApi('save', payload);
+        if (res && res.ok) {
+          venueRefsData = res;
+          renderVenueRefsModal(false);
+          if (!silent) {
+            setVrStatus(`✅ 已保存目标会刊配置：${res.target_venue || '(未填)'}（最低要求 ${res.min_ref_papers} 篇）`);
+            showToast('已保存目标会刊与参考库配置');
+          }
+          return res;
+        }
+      } catch (e) {
+        setVrStatus('❌ 保存失败: ' + (e?.message || e));
+        if (!silent) showToast('保存会刊配置失败: ' + (e?.message || e));
+      }
+      return null;
+    }
+
+    async function searchVenueRefsFromModal() {
+      if (vrBusy) return;
+      const tv = (vrVenueInput ? vrVenueInput.value : '').trim();
+      if (!tv) {
+        showToast('请先填写目标期刊或会议（例如 ICML 2027）');
+        if (vrVenueInput) vrVenueInput.focus();
+        return;
+      }
+      vrBusy = true;
+      if (vrSearchBtn) vrSearchBtn.disabled = true;
+      setVrStatus(`🔎 正在检索 ${tv} 顶配标杆论文（Best Paper / Spotlight → Oral）...`);
+      try {
+        await saveVenueRefsFromModal(true);
+        const res = await callVenueRefsApi('search', {
+          target_venue: tv,
+          venue_type: vrVenueTypeSelect ? vrVenueTypeSelect.value : 'conference',
+          domain_keywords: (vrKeywordsInput ? vrKeywordsInput.value : '').trim(),
+          limit: 24,
+        });
+        vrSearchResults = Array.isArray(res?.results) ? res.results : [];
+        vrSearchSelectedIds.clear();
+        const quota = Number(vrMinPapersInput ? vrMinPapersInput.value : 12) || 12;
+        let picked = 0;
+        for (const r of vrSearchResults) {
+          if (!r.already_downloaded && picked < quota) {
+            vrSearchSelectedIds.add(r.id);
+            picked += 1;
+          }
+        }
+        const tb = res?.tier_breakdown || {};
+        const tbText = Object.entries(tb).map(([k, v]) => `${k}: ${v}`).join(' · ');
+        if (vrSearchSummary) {
+          vrSearchSummary.textContent = `检索到 ${vrSearchResults.length} 篇候选（${tbText || '按顶配排序'}）`;
+        }
+        setVrStatus(`✅ 检索完成：扫描 ${res?.total_candidates_scanned || 0} 篇，精选 ${vrSearchResults.length} 篇顶配候选（来源：${(res?.sources_used || []).join(', ') || 'online'}）`);
+        renderVrSearchResults();
+      } catch (e) {
+        setVrStatus('❌ 检索失败: ' + (e?.message || e));
+        showToast('检索顶配参考论文失败: ' + (e?.message || e));
+      } finally {
+        vrBusy = false;
+        if (vrSearchBtn) vrSearchBtn.disabled = false;
+      }
+    }
+
+    async function downloadSingleRef(paper) {
+      if (vrBusy || !paper) return;
+      vrBusy = true;
+      setVrStatus(`⬇ 正在下载：${paper.title}...`);
+      try {
+        const res = await callVenueRefsApi('download', { paper });
+        if (res && res.ok) {
+          if (res.venue_refs) venueRefsData = res.venue_refs;
+          paper.already_downloaded = true;
+          vrSearchSelectedIds.delete(paper.id);
+          setVrStatus(`✅ 已下载 ${res.downloaded?.local_path || ''} (${res.downloaded?.size_kb || 0} KB)`);
+          renderVenueRefsModal(false);
+          showToast(`✅ 已下载参考论文 (${res.downloaded?.size_kb || 0} KB)`);
+        }
+      } catch (e) {
+        setVrStatus('❌ 下载失败: ' + (e?.message || e));
+        showToast('下载 PDF 失败: ' + (e?.message || e));
+      } finally {
+        vrBusy = false;
+        renderVenueRefsModal(false);
+      }
+    }
+
+    async function downloadSelectedSearchRefs() {
+      if (vrBusy) return;
+      const queue = vrSearchResults.filter(p => vrSearchSelectedIds.has(p.id) && !p.already_downloaded);
+      if (!queue.length) {
+        showToast('请先勾选至少一篇未下载的候选论文');
+        return;
+      }
+      vrBusy = true;
+      if (vrDownloadSelectedBtn) vrDownloadSelectedBtn.disabled = true;
+      let okCnt = 0;
+      let failCnt = 0;
+      for (let i = 0; i < queue.length; i += 1) {
+        const p = queue[i];
+        setVrStatus(`⬇ 批量下载中 (${i + 1}/${queue.length})：[${p.tier}] ${p.title.slice(0, 60)}...`);
+        try {
+          const res = await callVenueRefsApi('download', { paper: p });
+          if (res && res.ok) {
+            if (res.venue_refs) venueRefsData = res.venue_refs;
+            p.already_downloaded = true;
+            vrSearchSelectedIds.delete(p.id);
+            okCnt += 1;
+            renderVenueRefsModal(false);
+          } else {
+            failCnt += 1;
+          }
+        } catch (_) {
+          failCnt += 1;
+        }
+      }
+      vrBusy = false;
+      if (vrDownloadSelectedBtn) vrDownloadSelectedBtn.disabled = false;
+      setVrStatus(`✅ 批量下载完成：成功 ${okCnt} 篇${failCnt ? '，跳过/失败 ' + failCnt + ' 篇（无开放 PDF 或受限）' : ''}`);
+      showToast(`已下载 ${okCnt} 篇参考 PDF 到 ref_papers/`);
+      renderVenueRefsModal(false);
+    }
+
+    async function importUnregisteredLocalPdfs() {
+      if (!venueRefsData || !Array.isArray(venueRefsData.unregistered_pdfs) || !venueRefsData.unregistered_pdfs.length) return;
+      const cur = Array.isArray(venueRefsData.papers) ? venueRefsData.papers.slice() : [];
+      venueRefsData.unregistered_pdfs.forEach(item => {
+        cur.push({
+          title: item.name.replace(/\.pdf$/i, '').replace(/[_]+/g, ' '),
+          venue: venueRefsData.target_venue || '',
+          tier: item.name.toLowerCase().includes('best') ? 'Best Paper'
+            : (item.name.toLowerCase().includes('spotlight') ? 'Spotlight'
+              : (item.name.toLowerCase().includes('oral') ? 'Oral' : 'High-Impact')),
+          local_path: item.rel_path,
+          selected: true,
+          source: 'local_scan',
+        });
+      });
+      await persistVenuePapersMutation(cur);
+      showToast(`已导入 ${venueRefsData.unregistered_pdfs.length} 篇本地 PDF`);
+    }
+
+    async function askAgentCurateVenueRefs() {
+      const saved = await saveVenueRefsFromModal(true);
+      const d = saved || venueRefsData || {};
+      const tv = (d.target_venue || (vrVenueInput ? vrVenueInput.value : '') || '').trim() || '(请先确认目标会刊)';
+      const kws = (vrKeywordsInput ? vrKeywordsInput.value : '').trim() || '(请根据当前论文主题提炼领域关键词)';
+      const minReq = Number(d.min_ref_papers || 12);
+      const prompt = [
+        `请为论文 ${currentFile || '(当前论文)'} 建立并补齐目标会刊顶配参考论文库：`,
+        `- **目标期刊/会议**: ${tv}`,
+        `- **相关领域关键词**: ${kws}`,
+        `- **选文梯度硬性要求**: 至少下载 **${minReq} 篇**同会刊相关领域真实 PDF 至 \`ref_papers/\`；**优先选 Best Paper / Outstanding / Spotlight**，若同领域数量不足再选正常 **Oral**（期刊优先 Featured / 高引标杆）。`,
+        `- **产出要求**: 下载 PDF 后，通读摘要/引言/实验结构，生成或更新 \`ref_papers/VENUE_STYLE_BENCHMARK.md\`（总结该会刊顶配论文的叙事范式、图表设计、实验/消融标准与审稿人常见挑刺点），并同步写入 \`paper/.paper_viewer/venue_refs.json\`。`,
+      ].join('\n');
+      if (IS_MCP_APP && MCP_BRIDGE && MCP_BRIDGE.getCapabilities()?.message) {
+        const res = await MCP_BRIDGE.sendMessage(prompt);
+        if (res && res.ok) {
+          showToast('已发送会刊标杆补齐任务到左侧对话');
+          closeVenueRefsModal();
+          return;
+        }
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(prompt);
+        showToast('已复制会刊标杆补齐指令到剪贴板');
+      }
+    }
+
+    async function openVenueRefsModal() {
+      if (!venueRefsModal) return;
+      venueRefsModal.classList.add('open');
+      setVrStatus('正在读取当前论文的目标会刊与本地参考库...');
+      await loadVenueRefs(true);
+      renderVenueRefsModal(true);
+      setVrStatus('');
+      if (vrVenueInput && !vrVenueInput.value) vrVenueInput.focus();
+    }
+
+    function closeVenueRefsModal() {
+      if (venueRefsModal) venueRefsModal.classList.remove('open');
+    }
+
     function buildReviewComposerPrompt() {
       const customText = (reviewPromptInput ? reviewPromptInput.value : '').trim();
       const targets = reviewDraftItems;
@@ -7785,7 +9046,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         ? `关于论文 ${currentFile || '(当前论文)'} 的 ${label}${lockClause}：\n${customText}`
         : `请审校论文 ${currentFile || '(当前论文)'} 的 ${label}${lockClause}：`;
       const md = formatMultiItemContextMarkdown(targets, reviewDraftExcerpt);
-      return { prompt: `${head}\n\n${md}`, label };
+      const venueBlock = (reviewIncludeVenueChk && reviewIncludeVenueChk.checked)
+        ? buildVenueBenchmarkPromptBlock()
+        : '';
+      const body = venueBlock ? `${head}\n\n${venueBlock}\n\n${md}` : `${head}\n\n${md}`;
+      return { prompt: body, label };
     }
 
     function closeReviewComposer() {
@@ -7828,6 +9093,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const canSendDirect = Boolean(IS_MCP_APP && MCP_BRIDGE && (MCP_BRIDGE.getCapabilities()?.message));
       if (reviewSendBtn) {
         reviewSendBtn.textContent = canSendDirect ? '🚀 发送到左侧对话' : '📋 复制 Prompt';
+      }
+      updateVenueRefsToolbarBtn();
+      if (reviewIncludeVenueChk && venueRefsData) {
+        reviewIncludeVenueChk.checked = Boolean(venueRefsData.target_venue || (venueRefsData.papers && venueRefsData.papers.some(p => p.selected)));
       }
       hideSelectionActionBar();
       reviewModalBackdrop.classList.add('open');
@@ -7919,7 +9188,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           const label = targets.length > 1
             ? `${targets.length} 个段落（${targets.map(it => it.id).join(', ')}）`
             : (targets[0] ? `${targets[0].id}${targets[0].lines ? ' (' + targets[0].lines + ')' : ''}` : `第 ${currentPage} 页选中片段`);
-          const prompt = `请审校论文 ${currentFile} 的 ${label}（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
+          const venueBlock = buildVenueBenchmarkPromptBlock();
+          const prompt = venueBlock
+            ? `请审校论文 ${currentFile} 的 ${label}（如已锁定请仅给修改建议不要直接改源码）：\n\n${venueBlock}\n\n${md}`
+            : `请审校论文 ${currentFile} 的 ${label}（如已锁定请仅给修改建议不要直接改源码）：\n\n${md}`;
           const res = await MCP_BRIDGE.sendMessage(prompt);
           if (res && res.ok) {
             showToast(`已秒发 ${label} 给 Agent 审校`);
@@ -8338,6 +9610,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         inlineCardEdit = null;
         commentsData = null;
         historyData = null;
+        venueRefsData = null;
+        vrSearchResults = [];
+        vrSearchSelectedIds.clear();
+        closeVenueRefsModal();
         if (diffPdfState && diffPdfState.active) {
           diffPdfState = null;
           if (diffPdfBanner) diffPdfBanner.classList.remove('open');
@@ -11423,6 +12699,42 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    function syncPdfHitToZh(pageNum, nx, ny, fallbackItemId = null) {
+      const sentHit = (typeof nx === 'number' && typeof ny === 'number')
+        ? hitTestSentence(pageNum, nx, ny)
+        : null;
+      const regHit = sentHit
+        ? { id: sentHit.itemId }
+        : ((typeof nx === 'number' && typeof ny === 'number') ? hitTestRegion(pageNum, nx, ny) : null);
+      const zhId = (regHit && itemById[regHit.id])
+        ? regHit.id
+        : (fallbackItemId && itemById[fallbackItemId] ? fallbackItemId : null);
+      if (!zhId) return { sentHit: null, zhId: null };
+      currentPage = pageNum;
+      if (pageInput) pageInput.value = pageNum;
+      if (sentHit && sentHit.itemId === zhId) {
+        activeSent = {
+          itemId: sentHit.itemId,
+          zhIndices: sentHit.zhIndices || [],
+          enIndices: [sentHit.enIdx],
+        };
+      } else {
+        activeSent = null;
+      }
+      jumpToZhItem(zhId, true);
+      renderPdfHoverOverlays();
+      requestAnimationFrame(() => {
+        updateZhSentenceClasses();
+        if (sentHit && sentHit.itemId === zhId && sentHit.zhIndices && sentHit.zhIndices.length) {
+          const targetSpan = zhList.querySelector(
+            `.zh-card[data-id="${CSS.escape(zhId)}"] .zh-sent[data-sidx="${sentHit.zhIndices[0]}"]`
+          );
+          if (targetSpan) scrollChildIntoContainer(zhList, targetSpan, 'center', 'smooth');
+        }
+      });
+      return { sentHit: (sentHit && sentHit.itemId === zhId) ? sentHit : null, zhId };
+    }
+
     async function runSynctexForward(explicitLine = null) {
       if (!texTextarea || !currentTex || !currentTex.available) return;
       syncCursorToTexSpan();
@@ -11458,6 +12770,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         if (res && res.ok && res.page && Array.isArray(res.rect)) {
           flashSynctexPdfRect(res.page, res.rect);
+          const cx = (res.rect[0] + res.rect[2]) * 0.5;
+          const cy = (res.rect[1] + res.rect[3]) * 0.5;
+          syncPdfHitToZh(res.page, cx, cy, activeTexItemId);
           showToast(`SyncTeX → 第 ${res.page} 页 (${activeRel}:L${lineNo})`);
           return;
         }
@@ -11466,6 +12781,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cid = activeTexItemId || selectedZhId;
       if (cid && itemById[cid]) {
         selectedZhId = cid;
+        jumpToZhItem(cid, true);
         jumpToPdfItem(cid, itemById[cid].page || currentPage);
         flashPdfBlock(cid);
         showToast(`已按段落定位至 ${cid}（提示：点击「保存并编译」一次即可启用 SyncTeX 精准行级跳转）`);
@@ -11475,6 +12791,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     async function runSynctexInverse(pageNum, xPt, yPt, nx, ny) {
+      // Immediately align Chinese companion card & matched sentence on PDF double-click
+      const { sentHit, zhId } = syncPdfHitToZh(pageNum, nx, ny);
       try {
         let res;
         if (diffPdfState && diffPdfState.active && diffPdfState.isUserBuild && typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase) {
@@ -11518,17 +12836,30 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               await loadTex(false, false, res.tex_rel);
             }
           }
-          jumpToTexLine(res.line, res.line, null, true);
+          jumpToTexLine(res.line, res.line, zhId, true);
           syncCursorToTexSpan();
-          showToast(`SyncTeX ← ${res.tex_rel}:L${res.line}`);
+          if (!zhId && activeTexItemId && itemById[activeTexItemId]) {
+            jumpToZhItem(activeTexItemId, true);
+          }
+          const finalId = zhId || activeTexItemId;
+          const sentNote = sentHit ? ` · 第 ${sentHit.enIdx + 1} 句` : '';
+          showToast(`SyncTeX ← ${res.tex_rel}:L${res.line}${finalId ? ` (${finalId}${sentNote})` : ''}`);
           return;
         }
       } catch (_) {}
-      // Fallback to companion paragraph anchor on double-click when .synctex.gz is not yet built
-      const hit = hitTestRegion(pageNum, nx, ny);
-      if (hit && itemById[hit.id]) {
-        await setRightPaneMode('tex', hit.id, true);
-        showToast(`已定位段落 ${hit.id}（编译一次后可启用 SyncTeX 精确行反跳）`);
+      // Fallback to companion paragraph/sentence anchor on double-click when .synctex.gz is not yet built
+      if (zhId && itemById[zhId]) {
+        await setRightPaneMode('tex', zhId, true);
+        if (sentHit) {
+          activeSent = {
+            itemId: sentHit.itemId,
+            zhIndices: sentHit.zhIndices || [],
+            enIndices: [sentHit.enIdx],
+          };
+          renderPdfHoverOverlays();
+          requestAnimationFrame(() => updateZhSentenceClasses());
+        }
+        showToast(`已对齐 ${zhId}${sentHit ? ` 第 ${sentHit.enIdx + 1} 句` : ''}（编译一次后可启用 SyncTeX 精确行反跳）`);
       } else {
         showToast('尚未生成 .synctex.gz，请点击右侧「保存并编译」以开启双击 PDF 精确反跳源码');
       }
@@ -14314,6 +15645,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!isAuto) {
           loadGitStatus(true);
           loadComments(true);
+          loadVenueRefs(true);
           if (isTexPaneVisible()) loadProjectFiles(false);
         }
         setTimeout(() => liveDot.classList.remove('updating'), 400);
@@ -14900,7 +16232,68 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         showToast(panMode ? '已切换为抓手平移模式' : '已切换为英文划词复制模式');
       };
     }
+    if (venueRefsBtn) {
+      venueRefsBtn.onclick = () => openVenueRefsModal();
+    }
+    if (reviewVenuePill) {
+      reviewVenuePill.onclick = () => {
+        closeReviewComposer();
+        openVenueRefsModal();
+      };
+    }
+    if (vrCloseBtn) vrCloseBtn.onclick = () => closeVenueRefsModal();
+    if (venueRefsModal) {
+      venueRefsModal.addEventListener('click', (e) => {
+        if (e.target === venueRefsModal) closeVenueRefsModal();
+      });
+    }
+    if (vrSaveBtn) vrSaveBtn.onclick = () => saveVenueRefsFromModal(false);
+    if (vrSearchBtn) vrSearchBtn.onclick = () => searchVenueRefsFromModal();
+    if (vrAgentCurateBtn) vrAgentCurateBtn.onclick = () => askAgentCurateVenueRefs();
+    if (vrRefreshBtn) {
+      vrRefreshBtn.onclick = async () => {
+        setVrStatus('正在刷新本地参考库...');
+        await loadVenueRefs(false);
+        renderVenueRefsModal(true);
+        setVrStatus('✅ 本地参考库已刷新');
+      };
+    }
+    if (vrSelectTopBtn) {
+      vrSelectTopBtn.onclick = () => {
+        const quota = Number(vrMinPapersInput ? vrMinPapersInput.value : 12) || 12;
+        vrSearchSelectedIds.clear();
+        let cnt = 0;
+        for (const r of vrSearchResults) {
+          if (!r.already_downloaded && cnt < quota) {
+            vrSearchSelectedIds.add(r.id);
+            cnt += 1;
+          }
+        }
+        renderVrSearchResults();
+        showToast(`已勾选前 ${cnt} 篇顶配候选`);
+      };
+    }
+    if (vrDownloadSelectedBtn) vrDownloadSelectedBtn.onclick = () => downloadSelectedSearchRefs();
+    if (vrImportLocalBtn) vrImportLocalBtn.onclick = () => importUnregisteredLocalPdfs();
+    if (vrKeywordsInput) {
+      vrKeywordsInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          searchVenueRefsFromModal();
+        }
+      });
+    }
+
     window.addEventListener('keydown', (e) => {
+      if (isVenueRefsModalOpen()) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeVenueRefsModal();
+          return;
+        }
+        return;
+      }
       if (isReviewComposerOpen()) {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -14955,6 +16348,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           } else {
             setRightPaneMode('both', targetId, false);
           }
+          return;
+        }
+        if (keyLower === 'v') {
+          e.preventDefault();
+          if (isVenueRefsModalOpen()) closeVenueRefsModal();
+          else openVenueRefsModal();
           return;
         }
         if (keyLower === 'l') {
@@ -15849,6 +17248,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cp = document.getElementById('collabPopover');
       const cb = document.getElementById('collabMenuBtn');
       if (cp && cb && cp.classList.contains('open')) positionPopoverBelow(cb, cp);
+      const up = document.getElementById('updPopover');
+      const ub = document.getElementById('updMenuBtn');
+      if (up && ub && up.classList.contains('open')) positionPopoverBelow(ub, up);
     });
 
     function scheduleNextPoll() {
@@ -16027,7 +17429,83 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       draftBehindBy: 0,
       relayReconnectAttempt: 0,
       sessionHeartbeatTimer: null,
+      connectEpoch: 0,
     };
+
+    function getOrCreateCollabId(storageKind, key, prefix) {
+      try {
+        const store = storageKind === 'session' ? window.sessionStorage : null;
+        const existing = store ? store.getItem(key) : safeStorageGet(key, '');
+        if (existing && String(existing).trim()) return String(existing).trim().slice(0, 64);
+      } catch (_) {}
+      const fresh = `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      try {
+        if (storageKind === 'session') window.sessionStorage.setItem(key, fresh);
+        else safeStorageSet(key, fresh);
+      } catch (_) {}
+      return fresh;
+    }
+    const COLLAB_TAB_ID = getOrCreateCollabId('session', 'chengmen_collab_tab_id', 'tab');
+    const COLLAB_DEVICE_ID = getOrCreateCollabId('local', 'chengmen_collab_device_id', 'dev');
+
+    function isGenericCollabNick(name) {
+      const norm = String(name || '').trim().toLowerCase();
+      return !norm || norm === 'collaborator' || norm === 'user' || /^user-[0-9a-f]{4}$/.test(norm);
+    }
+
+    function dedupeCollabMembers(rawMembers) {
+      const members = Array.isArray(rawMembers) ? rawMembers : [];
+      const groups = new Map();
+      const myNormUser = String(collabState.user || '').trim().toLowerCase();
+      for (const m of members) {
+        if (!m || typeof m !== 'object') continue;
+        const userName = String(m.user || 'User').trim() || 'User';
+        const normUser = userName.toLowerCase();
+        const devId = String(m.deviceId || '').trim();
+        const role = String(m.role || '').trim().toLowerCase();
+        const generic = isGenericCollabNick(userName);
+        let key;
+        if (devId) {
+          key = generic ? `dev:${devId}|u:${normUser}` : `u:${normUser}|r:${role}`;
+        } else if (!generic) {
+          key = `u:${normUser}|r:${role}`;
+        } else {
+          key = `cid:${m.clientId || Math.random()}`;
+        }
+        const isDirectMe = Boolean(collabState.clientId && m.clientId === collabState.clientId);
+        const isSameDeviceMe = Boolean(
+          devId && devId === COLLAB_DEVICE_ID && (!myNormUser || normUser === myNormUser)
+        );
+        const existing = groups.get(key);
+        if (!existing) {
+          groups.set(key, {
+            ...m,
+            user: userName,
+            isMe: isDirectMe || isSameDeviceMe,
+            connections: 1,
+            files: m.file ? [m.file] : [],
+          });
+        } else {
+          existing.connections += 1;
+          if (m.file && !existing.files.includes(m.file)) existing.files.push(m.file);
+          if (isDirectMe || isSameDeviceMe) existing.isMe = true;
+          // Prefer the active window's own metadata, or an entry viewing the same file
+          if (
+            isDirectMe ||
+            (!existing.file && m.file) ||
+            (collabState.file && existing.file !== collabState.file && m.file === collabState.file && !existing.isMe)
+          ) {
+            existing.clientId = m.clientId;
+            existing.file = m.file || existing.file;
+            existing.line = m.line || existing.line;
+            existing.mode = m.mode || existing.mode;
+            existing.color = m.color || existing.color;
+          }
+        }
+      }
+      // Put self first so UI order stays stable
+      return Array.from(groups.values()).sort((a, b) => (b.isMe ? 1 : 0) - (a.isMe ? 1 : 0));
+    }
 
     const COLLAB_SESSION_STORAGE_KEY = 'paper_collab_session';
     const COLLAB_HOST_AUTO_RESTART_TTL_MS = 15 * 60 * 1000;
@@ -16235,7 +17713,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabState.reconnectTimer = setTimeout(() => {
         collabState.reconnectTimer = null;
         if (collabState.manualDisconnect || collabState.connected) return;
-        connectCollabViaRelay();
+        collabState.connectEpoch = (collabState.connectEpoch || 0) + 1;
+        connectCollabViaRelay(collabState.connectEpoch);
       }, delay);
     }
 
@@ -16497,7 +17976,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function collabUpdateUi() {
       const online = collabState.connected;
       const isDraft = collabIsDraftMode();
-      const memberCount = Array.isArray(collabState.members) ? collabState.members.length : 0;
+      const uniqueMembers = dedupeCollabMembers(collabState.members);
+      const memberCount = uniqueMembers.length;
 
       if (collabMenuBtn) {
         if (online) {
@@ -16564,13 +18044,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             : '个人草稿模式：可随时保存草稿或独立编译预览 PDF');
       }
 
-      // Render online collaborator chips in both popover and editor strip
+      // Render deduplicated online collaborator chips in both popover and editor strip
       const renderChipsInto = (container, filterSameFile) => {
         if (!container) return;
         container.textContent = '';
-        const list = (collabState.members || []).filter((m) => {
+        const list = uniqueMembers.filter((m) => {
           if (!filterSameFile) return true;
-          return m.clientId !== collabState.clientId && (!collabState.file || !m.file || m.file === collabState.file);
+          if (m.isMe) return false;
+          return !collabState.file || !m.file || m.file === collabState.file || (Array.isArray(m.files) && m.files.includes(collabState.file));
         });
         if (!list.length) {
           if (!filterSameFile) {
@@ -16592,18 +18073,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         for (const m of list) {
           const chip = document.createElement('span');
           chip.className = 'collab-member-chip';
-          const isMe = m.clientId === collabState.clientId;
+          const isMe = Boolean(m.isMe);
           const swatch = document.createElement('span');
           swatch.className = 'collab-member-swatch';
           swatch.style.background = m.color || '#6aa1ff';
           chip.appendChild(swatch);
           const loc = m.file ? ` · ${m.file.split('/').pop()}:L${m.line || 1}` : '';
           const modeTag = m.mode === 'draft' ? ' [草稿]' : '';
+          const winTag = (m.connections && m.connections > 1) ? ` ×${m.connections}` : '';
           const txt = document.createElement('span');
-          txt.textContent = `${m.user || 'User'}${isMe ? ' (我)' : ''}${loc}${modeTag}`;
+          txt.textContent = `${m.user || 'User'}${isMe ? ' (我)' : ''}${winTag}${loc}${modeTag}`;
           chip.appendChild(txt);
-          if (!isMe && m.file) {
-            chip.title = `点击跳转到 ${m.user} 正在编辑的 ${m.file} 第 ${m.line || 1} 行`;
+          if (isMe && m.connections > 1) {
+            chip.title = `你当前在 ${m.connections} 个窗口/面板中打开了本协同房间（已自动合并显示）`;
+          } else if (!isMe && m.file) {
+            chip.title = `点击跳转到 ${m.user} 正在编辑的 ${m.file} 第 ${m.line || 1} 行` + (m.connections > 1 ? `（共 ${m.connections} 个窗口在线）` : '');
             chip.onclick = async () => {
               if (currentTex && currentTex.tex_rel !== m.file) {
                 await loadTex(false, false, m.file);
@@ -17150,6 +18634,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function disconnectCollabRoom(manual = true) {
+      collabState.connectEpoch = (collabState.connectEpoch || 0) + 1;
       collabState.manualDisconnect = manual;
       if (manual) {
         collabState.relayReconnectAttempt = 0;
@@ -17179,6 +18664,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         try { collabState.ws.close(1000, 'user disconnect'); } catch (_) {}
         collabState.ws = null;
       }
+      collabState.clientId = '';
       collabState.transport = 'ws';
       collabState.relayOutbox = [];
       collabState.relaySending = false;
@@ -17293,23 +18779,40 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    async function connectCollabViaRelay() {
+    async function connectCollabViaRelay(expectedEpoch) {
+      const epoch = Number.isFinite(expectedEpoch) ? expectedEpoch : (++collabState.connectEpoch);
       if (!collabState.apiBase) {
         collabState.connecting = false;
         collabUpdateUi();
         showToast('缺少协同房间 API 地址');
         return;
       }
+      const reqApiBase = collabState.apiBase;
       const wasReconnecting = (collabState.relayReconnectAttempt || 0) > 0;
       collabState.transport = 'relay';
       collabState.relayOutbox = [];
       collabState.relaySending = false;
       try {
-        const res = await collabProxyRequest(collabState.apiBase + '/relay', {
+        const res = await collabProxyRequest(reqApiBase + '/relay', {
           method: 'POST',
-          payload: { action: 'connect', user: collabState.user },
+          payload: {
+            action: 'connect',
+            user: collabState.user,
+            tabId: COLLAB_TAB_ID,
+            deviceId: COLLAB_DEVICE_ID,
+          },
           timeout: 12,
         });
+        if (epoch !== collabState.connectEpoch || collabState.manualDisconnect) {
+          if (res && res.ok && res.clientId && reqApiBase) {
+            collabProxyRequest(reqApiBase + '/relay', {
+              method: 'POST',
+              payload: { action: 'disconnect', clientId: res.clientId },
+              timeout: 5,
+            }).catch(() => {});
+          }
+          return;
+        }
         if (!res || !res.ok || !res.clientId) {
           if (res && res.status === 403) {
             collabState.connecting = false;
@@ -17350,10 +18853,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
         let consecutiveFails = 0;
         const scheduleRelayPoll = (delayMs) => {
-          if (!collabState.connected || collabState.transport !== 'relay') return;
+          if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
           collabState.relayPollTimer = setTimeout(async () => {
             collabState.relayPollTimer = null;
-            if (!collabState.connected || collabState.transport !== 'relay') return;
+            if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
             if (document.hidden) {
               scheduleRelayPoll(1200);
               return;
@@ -17365,6 +18868,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
                 payload: { action: 'poll', clientId: collabState.clientId },
                 timeout: 8,
               });
+              if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
               if (p && p.expired) {
                 scheduleRelayReconnect('协同房间已重启，正在自动重连…', 1000);
                 return;
@@ -17384,8 +18888,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
                 }
               }
             } catch (_) {
+              if (epoch !== collabState.connectEpoch) return;
               consecutiveFails += 1;
             }
+            if (epoch !== collabState.connectEpoch) return;
             if (consecutiveFails >= 4) {
               scheduleRelayReconnect('与房主通道暂时超时，正在自动重连…');
               return;
@@ -17399,6 +18905,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         };
         scheduleRelayPoll(500);
       } catch (err) {
+        if (epoch !== collabState.connectEpoch) return;
         if (!collabState.manualDisconnect) {
           scheduleRelayReconnect('协同连接中断，正在自动重连…');
           return;
@@ -17413,6 +18920,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function connectCollabRoom(cfg) {
       if (!cfg || !cfg.wsUrl || !cfg.token) return;
       disconnectCollabRoom(false);
+      const epoch = collabState.connectEpoch;
       collabState.manualDisconnect = false;
       collabState.connecting = true;
       collabState.roomId = cfg.roomId || '';
@@ -17429,18 +18937,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       // In HTTPS webviews (like Antigravity Sidecar), browsers block ws:// Mixed Content.
       // Automatically switch to the HTTPS-safe MCP HTTP relay channel with zero cert friction!
       if (collabNeedsHttpRelay(cfg.wsUrl) && collabState.apiBase) {
-        connectCollabViaRelay();
+        connectCollabViaRelay(epoch);
         return;
       }
 
       const sep = cfg.wsUrl.includes('?') ? '&' : '?';
-      const fullWs = `${cfg.wsUrl}${sep}token=${encodeURIComponent(cfg.token)}&user=${encodeURIComponent(collabState.user)}`;
+      const fullWs = `${cfg.wsUrl}${sep}token=${encodeURIComponent(cfg.token)}&user=${encodeURIComponent(collabState.user)}&tabId=${encodeURIComponent(COLLAB_TAB_ID)}&deviceId=${encodeURIComponent(COLLAB_DEVICE_ID)}`;
       let ws;
       try {
         ws = new WebSocket(fullWs);
       } catch (err) {
         if (IS_MCP_APP && MCP_BRIDGE && collabState.apiBase) {
-          connectCollabViaRelay();
+          connectCollabViaRelay(epoch);
           return;
         }
         collabState.connecting = false;
@@ -17453,6 +18961,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       let everOpened = false;
 
       ws.onopen = () => {
+        if (collabState.ws !== ws || epoch !== collabState.connectEpoch) {
+          try { ws.close(1000, 'superseded'); } catch (_) {}
+          return;
+        }
         everOpened = true;
         collabState.connecting = false;
         collabState.connected = true;
@@ -17477,7 +18989,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           collabState.ws = null;
           collabState.connecting = true;
           collabUpdateUi();
-          connectCollabViaRelay();
+          connectCollabViaRelay(epoch);
           return;
         }
         collabUpdateUi();
@@ -17564,7 +19076,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     // to automatically load the host's PDF, Chinese companion, .tex tree & compile
     // directly inside the Sidecar with ZERO git clone!
     let _origLocalCallTool = null;
-    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_list_projects']);
+    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_list_projects', 'app_updater']);
 
     function uninstallRemoteRoomRpcProxy() {
       if (MCP_BRIDGE && _origLocalCallTool) {
@@ -17639,6 +19151,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           showToast('链接需包含 /r/<roomId>?token=<token>');
           return;
         }
+        // In standalone browser HTTP mode, navigate straight to the full remote room page
         if (!IS_MCP_APP) {
           window.location.href = rawUrl;
           return;
@@ -17653,6 +19166,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const wsUrl = `${wsProto}//${parsed.host}/r/${encodeURIComponent(rid)}/ws`;
         const apiBase = `${parsed.origin}/r/${encodeURIComponent(rid)}/api`;
 
+        // Route all paper reading/editing/compile tools to the host's room so zero git clone is needed!
         installRemoteRoomRpcProxy(rpcUrl, tok);
         connectCollabRoom({
           roomId: rid,
@@ -17722,6 +19236,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       sharedRooms: [],
     };
 
+    // Hide local LAN host panel when already browsing a remote collaborator room URL
     if (collabLanBox && window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) {
       collabLanBox.style.display = 'none';
     }
@@ -18032,7 +19547,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       try {
         const st = await callLanRoomApi('status', { pdf_path: currentPdfPath });
         if (st && st.running && st.current_pdf_shared && st.local_ws_url && st.owner_token) {
-          if (!collabState.connected || normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
+          if ((!collabState.connected && !collabState.connecting) || normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
             attachHostToLanRoom(st);
           }
         } else {
@@ -18121,12 +19636,522 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       } catch (_) {}
     }
 
+    // Best-effort clean disconnect on tab close / reload so relay presence disappears immediately
+    let collabUnloadSent = false;
+    function collabNotifyUnloadDisconnect() {
+      if (collabUnloadSent) return;
+      collabUnloadSent = true;
+      if (collabState.ws) {
+        try { collabState.ws.close(1000, 'page unload'); } catch (_) {}
+      }
+      if (collabState.transport === 'relay' && collabState.clientId && collabState.apiBase) {
+        const cid = collabState.clientId;
+        const api = collabState.apiBase;
+        const tok = collabState.token || '';
+        const body = JSON.stringify({ action: 'disconnect', clientId: cid });
+        if (!IS_MCP_APP && typeof fetch === 'function') {
+          try {
+            fetch(api + '/relay', {
+              method: 'POST',
+              keepalive: true,
+              headers: {
+                'Content-Type': 'application/json',
+                ...(tok ? { 'X-Collab-Token': tok } : {}),
+              },
+              body,
+            }).catch(() => {});
+          } catch (_) {}
+        } else {
+          try {
+            collabProxyRequest(api + '/relay', {
+              method: 'POST',
+              payload: { action: 'disconnect', clientId: cid },
+              timeout: 3,
+            }).catch(() => {});
+          } catch (_) {}
+        }
+      }
+    }
+    window.addEventListener('pagehide', collabNotifyUnloadDisconnect);
+    window.addEventListener('beforeunload', collabNotifyUnloadDisconnect);
+
     // Auto-connect immediately when served directly by collab_server/server.mjs,
     // otherwise seamlessly restore persisted host/guest collaboration sessions in Sidecar / HTTP mode.
     if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl && window.__CHENGMEN_COLLAB__.token) {
       connectCollabRoom(window.__CHENGMEN_COLLAB__);
     } else if (!IS_MCP_APP || window.__CHENGMEN_RPC_TOKEN__ || window.sidecar || loadCollabSessionMetaLocal()) {
       setTimeout(() => { autoRestoreCollabSession(); }, 600);
+    }
+
+    // =================================================================
+    // Release Update Checker, Idle Auto-Updater & Hot-Reload Controller
+    // =================================================================
+    const updMenuWrap = document.getElementById('updMenuWrap');
+    const updMenuBtn = document.getElementById('updMenuBtn');
+    const updBtnLabel = document.getElementById('updBtnLabel');
+    const updPopover = document.getElementById('updPopover');
+    const updVersionTitle = document.getElementById('updVersionTitle');
+    const updInstallBadge = document.getElementById('updInstallBadge');
+    const updStatusLine = document.getElementById('updStatusLine');
+    const updHostNoticeBox = document.getElementById('updHostNoticeBox');
+    const updHostNoticeText = document.getElementById('updHostNoticeText');
+    const updDismissNoticeBtn = document.getElementById('updDismissNoticeBtn');
+    const updNotesBox = document.getElementById('updNotesBox');
+    const updApplyBtn = document.getElementById('updApplyBtn');
+    const updCheckBtn = document.getElementById('updCheckBtn');
+    const updSkipBtn = document.getElementById('updSkipBtn');
+    const updRollbackBtn = document.getElementById('updRollbackBtn');
+    const updPolicySelect = document.getElementById('updPolicySelect');
+    const updChannelSelect = document.getElementById('updChannelSelect');
+    const updMirrorInput = document.getElementById('updMirrorInput');
+    const updSaveMirrorBtn = document.getElementById('updSaveMirrorBtn');
+    const updMetaFooter = document.getElementById('updMetaFooter');
+
+    const updaterUiState = {
+      data: null,
+      busy: false,
+      idleRetryTimer: null,
+      idleRetryCount: 0,
+      hostNoticeToasted: false,
+    };
+
+    const _IS_REMOTE_GUEST_PAGE = Boolean(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl);
+    if (_IS_REMOTE_GUEST_PAGE && updMenuWrap) {
+      updMenuWrap.style.display = 'none';
+    }
+
+    async function callUpdaterApi(action, opts = {}) {
+      if (IS_MCP_APP) {
+        if (!MCP_BRIDGE) throw new Error('MCP bridge unavailable');
+        return await MCP_BRIDGE.callTool('app_updater', { action, ...opts }, 2);
+      }
+      if (action === 'status' || action === 'check') {
+        const qs = new URLSearchParams({ action });
+        if (opts.force) qs.set('force', '1');
+        const resp = await fetch('/api/update?' + qs.toString(), { cache: 'no-store' });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok && !data.error) throw new Error('HTTP ' + resp.status);
+        return data;
+      }
+      const resp = await fetch('/api/update', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Viewer-Token': VIEWER_TOKEN,
+        },
+        body: JSON.stringify({ action, ...opts }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok && !data.error) throw new Error('HTTP ' + resp.status);
+      return data;
+    }
+
+    function isEditorIdleForAutoUpdate() {
+      if (document.hidden) return false;
+      if (typeof texDirty !== 'undefined' && texDirty) return false;
+      if (typeof texCompiling !== 'undefined' && texCompiling) return false;
+      if (typeof collabState !== 'undefined' && collabState && (collabState.connected || collabState.connecting)) return false;
+      if (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running) return false;
+      return true;
+    }
+
+    async function waitForServerVersionReady(healthUrl, expectedVer, maxAttempts = 28) {
+      for (let i = 0; i < maxAttempts; i += 1) {
+        await new Promise((r) => setTimeout(r, 450));
+        try {
+          const resp = await fetch(healthUrl, { cache: 'no-store' });
+          if (!resp.ok) continue;
+          const info = await resp.json().catch(() => null);
+          if (info && info.ok && (!expectedVer || !info.version || info.version === expectedVer)) {
+            return true;
+          }
+        } catch (_) {
+          // Server is restarting; keep polling
+        }
+      }
+      return false;
+    }
+
+    async function triggerPostUpdateReload(res) {
+      const targetVer = String((res && res.new_version) || '').trim();
+      const verb = targetVer ? `v${targetVer}` : '新版本';
+      if (IS_MCP_APP) {
+        if (res && res.server_mjs_changed && window.__CHENGMEN_RPC_TOKEN__) {
+          showToast(`✅ 已切换至 ${verb}，正在平滑重启 Sidecar...`);
+          try {
+            await fetch('/_chengmen_restart', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Chengmen-Token': window.__CHENGMEN_RPC_TOKEN__,
+              },
+              body: '{}',
+            });
+          } catch (_) {}
+          await waitForServerVersionReady('/healthz', targetVer, 28);
+          window.location.reload();
+          return;
+        }
+        showToast(`✅ 已切换至 ${verb}，正在热重载界面...`);
+        setTimeout(() => { window.location.reload(); }, 650);
+        return;
+      }
+      showToast(`✅ 已切换至 ${verb}，正在重启本地服务...`);
+      try {
+        await fetch('/api/restart', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Viewer-Token': VIEWER_TOKEN,
+          },
+          body: '{}',
+        });
+        await waitForServerVersionReady('/api/healthz', targetVer, 28);
+      } catch (_) {}
+      window.location.reload();
+    }
+
+    function renderUpdaterUi(data) {
+      if (!data || typeof data !== 'object') return;
+      updaterUiState.data = data;
+      const curVer = String(data.current_version || '0.0.0');
+      const latVer = String(data.latest_version || '');
+      const hasUpd = Boolean(data.update_available);
+      const isSkipped = Boolean(data.is_skipped);
+      const showAlert = hasUpd && !isSkipped;
+      const install = (data.install && typeof data.install === 'object') ? data.install : {};
+      const manifest = (data.manifest && typeof data.manifest === 'object') ? data.manifest : null;
+      const backups = Array.isArray(data.backups) ? data.backups : [];
+
+      if (updMenuBtn) {
+        updMenuBtn.classList.toggle('has-update', showAlert);
+        updMenuBtn.title = showAlert
+          ? `发现新版本 v${latVer}（当前 v${curVer}），点击查看更新并一键热升级`
+          : `Chengmen Paper Viewer v${curVer}（点击检查更新与配置自动更新）`;
+      }
+      if (updBtnLabel) {
+        updBtnLabel.textContent = showAlert ? `⬆ v${latVer}` : `v${curVer}`;
+      }
+      if (updVersionTitle) {
+        updVersionTitle.textContent = hasUpd ? `v${curVer} → v${latVer}` : `当前版本 v${curVer}`;
+      }
+      if (updInstallBadge) {
+        if (install.dev_protected) {
+          updInstallBadge.textContent = '开发保护';
+        } else if (install.mode === 'git') {
+          updInstallBadge.textContent = 'Git 安装';
+        } else {
+          updInstallBadge.textContent = 'Release';
+        }
+      }
+
+      if (updStatusLine) {
+        if (updaterUiState.busy) {
+          updStatusLine.textContent = '正在执行更新/校验操作，请勿关闭窗口...';
+        } else if (data.error && !hasUpd) {
+          updStatusLine.textContent = `检查更新失败：${data.error}`;
+        } else if (hasUpd) {
+          const skipTag = isSkipped ? '（已跳过提醒）' : '';
+          const brkTag = manifest && manifest.breaking ? ' · 含破坏性变更，请手动确认' : '';
+          updStatusLine.textContent = `发现新版本 v${latVer}${skipTag}${brkTag}`;
+        } else if (data.last_checked_iso) {
+          updStatusLine.textContent = `已是最新版本 v${curVer}`;
+        } else {
+          updStatusLine.textContent = `当前运行 v${curVer}，点击「检查更新」获取最新 Release`;
+        }
+      }
+
+      const notice = String(data.pending_host_reload_notice || '').trim();
+      if (updHostNoticeBox && updHostNoticeText) {
+        updHostNoticeText.textContent = notice;
+        updHostNoticeBox.classList.toggle('open', Boolean(notice));
+        if (notice && !updaterUiState.hostNoticeToasted) {
+          updaterUiState.hostNoticeToasted = true;
+          showToast(notice);
+        }
+      }
+
+      const notes = String((manifest && (manifest.notes_zh || manifest.notes_en)) || '').trim();
+      if (updNotesBox) {
+        if (hasUpd && notes) {
+          updNotesBox.textContent = notes;
+          updNotesBox.classList.add('open');
+        } else {
+          updNotesBox.textContent = '';
+          updNotesBox.classList.remove('open');
+        }
+      }
+
+      if (updApplyBtn) {
+        updApplyBtn.style.display = hasUpd ? 'inline-flex' : 'none';
+        updApplyBtn.disabled = updaterUiState.busy || Boolean(install.dev_protected);
+        updApplyBtn.textContent = updaterUiState.busy ? '⏳ 更新中...' : `⬇ 立即更新到 v${latVer}`;
+        updApplyBtn.title = install.dev_protected
+          ? (install.reason || '当前目录处于开发保护状态')
+          : '下载、校验 SHA-256、备份当前版本并原子热替换';
+      }
+      if (updCheckBtn) {
+        updCheckBtn.disabled = updaterUiState.busy;
+        updCheckBtn.textContent = updaterUiState.busy ? '检查中...' : '↻ 检查更新';
+      }
+      if (updSkipBtn) {
+        updSkipBtn.style.display = (hasUpd && !isSkipped) ? 'inline-flex' : 'none';
+        updSkipBtn.disabled = updaterUiState.busy;
+      }
+      if (updRollbackBtn) {
+        const canRb = backups.length > 0 && install.mode !== 'git';
+        updRollbackBtn.style.display = canRb ? 'inline-flex' : 'none';
+        updRollbackBtn.disabled = updaterUiState.busy;
+        if (canRb) {
+          updRollbackBtn.textContent = `↩ 回滚至 v${backups[0].from_version || '上版'}`;
+        }
+      }
+
+      if (updPolicySelect && data.policy) updPolicySelect.value = data.policy;
+      if (updChannelSelect && data.channel) updChannelSelect.value = data.channel;
+      if (updMirrorInput && document.activeElement !== updMirrorInput) {
+        updMirrorInput.value = String(data.mirror_url || '');
+      }
+      if (updMetaFooter) {
+        const parts = [];
+        if (data.last_checked_iso) parts.push(`上次检查: ${data.last_checked_iso}`);
+        if (data.last_source_via_mirror) parts.push('通过镜像获取');
+        if (install.dev_protected && install.reason) parts.push(install.reason);
+        updMetaFooter.textContent = parts.join(' · ');
+      }
+    }
+
+    async function runUpdaterApply({ fromAuto = false } = {}) {
+      if (updaterUiState.busy) return;
+      if (fromAuto && !isEditorIdleForAutoUpdate()) return;
+      if (!fromAuto && !isEditorIdleForAutoUpdate()) {
+        const busyWarn = [];
+        if (typeof texDirty !== 'undefined' && texDirty) busyWarn.push('有未保存的 LaTeX 源码');
+        if (typeof collabState !== 'undefined' && collabState && collabState.connected) busyWarn.push('当前正在多人协同房间中');
+        if (busyWarn.length && !window.confirm(`检测到${busyWarn.join('且')}，更新后将刷新页面。确定现在更新吗？`)) {
+          return;
+        }
+      }
+      updaterUiState.busy = true;
+      renderUpdaterUi(updaterUiState.data || {});
+      try {
+        if (fromAuto) {
+          showToast('⬇ 正在后台自动下载并校验新版本...');
+        }
+        const res = await callUpdaterApi('apply', { auto_pip: false });
+        if (!res || !res.ok) {
+          const msg = (res && res.error) || '更新失败';
+          showToast('❌ 自动更新失败：' + msg);
+          if (res && res.status) renderUpdaterUi(res.status);
+          return;
+        }
+        if (res.already_latest) {
+          showToast(res.message || '当前已是最新版本');
+          if (res.status) renderUpdaterUi(res.status);
+          return;
+        }
+        if (res.pip_required) {
+          showToast('⚠ 新版本更新了 Python 依赖，请在终端执行 pip install -r requirements.txt');
+        }
+        await triggerPostUpdateReload(res);
+      } catch (err) {
+        showToast('❌ 更新异常：' + String((err && err.message) || err));
+      } finally {
+        updaterUiState.busy = false;
+        if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+      }
+    }
+
+    function scheduleIdleAutoUpdate(stData) {
+      if (!stData || !stData.should_auto_apply) return;
+      if (updaterUiState.idleRetryTimer) {
+        clearTimeout(updaterUiState.idleRetryTimer);
+        updaterUiState.idleRetryTimer = null;
+      }
+      if (isEditorIdleForAutoUpdate()) {
+        runUpdaterApply({ fromAuto: true });
+        return;
+      }
+      if (updaterUiState.idleRetryCount >= 12) return;
+      updaterUiState.idleRetryCount += 1;
+      updaterUiState.idleRetryTimer = setTimeout(() => {
+        updaterUiState.idleRetryTimer = null;
+        scheduleIdleAutoUpdate(updaterUiState.data);
+      }, 30000);
+    }
+
+    async function refreshUpdaterStatus(doCheck = false, forceCheck = false) {
+      if (_IS_REMOTE_GUEST_PAGE) return;
+      try {
+        const res = await callUpdaterApi(doCheck ? 'check' : 'status', { force: forceCheck });
+        if (res) {
+          renderUpdaterUi(res);
+          if (doCheck && res.should_auto_apply) {
+            scheduleIdleAutoUpdate(res);
+          }
+        }
+      } catch (err) {
+        if (forceCheck) {
+          showToast('检查更新失败：' + String((err && err.message) || err));
+        }
+      }
+    }
+
+    if (updMenuBtn && updPopover) {
+      updMenuBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (gitPopover) gitPopover.classList.remove('open');
+        if (lockPopover) lockPopover.classList.remove('open');
+        const cp = document.getElementById('collabPopover');
+        if (cp) cp.classList.remove('open');
+        const opening = !updPopover.classList.contains('open');
+        updPopover.classList.toggle('open', opening);
+        if (opening) {
+          positionPopoverBelow(updMenuBtn, updPopover);
+          refreshUpdaterStatus(false, false);
+        }
+      };
+      updPopover.onclick = (e) => e.stopPropagation();
+      document.addEventListener('click', () => updPopover.classList.remove('open'));
+    }
+
+    if (updCheckBtn) {
+      updCheckBtn.onclick = async () => {
+        if (updaterUiState.busy) return;
+        updaterUiState.busy = true;
+        renderUpdaterUi(updaterUiState.data || {});
+        try {
+          const res = await callUpdaterApi('check', { force: true });
+          updaterUiState.busy = false;
+          if (res) renderUpdaterUi(res);
+          if (res && res.update_available) {
+            showToast(`发现新版本 v${res.latest_version}！`);
+          } else if (res && res.ok) {
+            showToast(`当前已是最新版本 v${res.current_version}`);
+          } else {
+            showToast('检查更新失败：' + String((res && res.error) || '请检查网络或配置国内镜像'));
+          }
+        } catch (err) {
+          updaterUiState.busy = false;
+          if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          showToast('检查更新异常：' + String((err && err.message) || err));
+        }
+      };
+    }
+
+    if (updApplyBtn) {
+      updApplyBtn.onclick = () => runUpdaterApply({ fromAuto: false });
+    }
+
+    if (updSkipBtn) {
+      updSkipBtn.onclick = async () => {
+        const lat = updaterUiState.data && updaterUiState.data.latest_version;
+        if (!lat) return;
+        try {
+          const res = await callUpdaterApi('set_config', { skipped_version: lat });
+          if (res) renderUpdaterUi(res);
+          showToast(`已跳过 v${lat} 的更新提醒`);
+        } catch (err) {
+          showToast('设置失败：' + String((err && err.message) || err));
+        }
+      };
+    }
+
+    if (updRollbackBtn) {
+      updRollbackBtn.onclick = async () => {
+        if (updaterUiState.busy) return;
+        if (!window.confirm('确认回滚到更新前自动备份的上一版本吗？回滚完成后将重载界面。')) return;
+        updaterUiState.busy = true;
+        renderUpdaterUi(updaterUiState.data || {});
+        try {
+          const res = await callUpdaterApi('rollback', {});
+          if (!res || !res.ok) {
+            showToast('❌ 回滚失败：' + String((res && res.error) || 'unknown error'));
+            return;
+          }
+          await triggerPostUpdateReload(res);
+        } catch (err) {
+          showToast('❌ 回滚异常：' + String((err && err.message) || err));
+        } finally {
+          updaterUiState.busy = false;
+          if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+        }
+      };
+    }
+
+    if (updPolicySelect) {
+      updPolicySelect.addEventListener('change', async () => {
+        try {
+          const res = await callUpdaterApi('set_config', { policy: updPolicySelect.value });
+          if (res) {
+            renderUpdaterUi(res);
+            if (res.should_auto_apply) scheduleIdleAutoUpdate(res);
+          }
+          showToast('已保存更新策略');
+        } catch (err) {
+          showToast('保存策略失败：' + String((err && err.message) || err));
+        }
+      });
+    }
+
+    if (updChannelSelect) {
+      updChannelSelect.addEventListener('change', async () => {
+        try {
+          const res = await callUpdaterApi('set_config', { channel: updChannelSelect.value });
+          if (res) renderUpdaterUi(res);
+          showToast(`已切换至 ${updChannelSelect.value} 通道`);
+        } catch (err) {
+          showToast('切换通道失败：' + String((err && err.message) || err));
+        }
+      });
+    }
+
+    if (updSaveMirrorBtn && updMirrorInput) {
+      updSaveMirrorBtn.onclick = async () => {
+        try {
+          const res = await callUpdaterApi('set_config', { mirror_url: updMirrorInput.value.trim() });
+          if (res) renderUpdaterUi(res);
+          showToast(updMirrorInput.value.trim() ? '已保存自定义镜像加速地址' : '已恢复默认直连 GitHub');
+        } catch (err) {
+          showToast('镜像地址无效：' + String((err && err.message) || err));
+        }
+      };
+    }
+
+    if (updPopover) {
+      const chips = updPopover.querySelectorAll('.upd-mirror-chips button[data-mirror]');
+      chips.forEach((btn) => {
+        btn.onclick = async () => {
+          const val = btn.getAttribute('data-mirror') || '';
+          if (updMirrorInput) updMirrorInput.value = val;
+          try {
+            const res = await callUpdaterApi('set_config', { mirror_url: val });
+            if (res) renderUpdaterUi(res);
+            showToast(val ? `已启用镜像 ${val}` : '已切换为直连 GitHub');
+          } catch (err) {
+            showToast('镜像设置失败：' + String((err && err.message) || err));
+          }
+        };
+      });
+    }
+
+    if (updDismissNoticeBtn) {
+      updDismissNoticeBtn.onclick = async () => {
+        try {
+          const res = await callUpdaterApi('set_config', { clear_host_reload_notice: true });
+          if (res) renderUpdaterUi(res);
+        } catch (_) {}
+      };
+    }
+
+    // Delayed, non-blocking startup check (respects 6h cache & policy='off')
+    if (!_IS_REMOTE_GUEST_PAGE) {
+      setTimeout(async () => {
+        await refreshUpdaterStatus(false, false);
+        if (updaterUiState.data && updaterUiState.data.policy !== 'off') {
+          await refreshUpdaterStatus(true, false);
+        }
+      }, 4500);
     }
   </script>
 </body>
@@ -18272,6 +20297,12 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     explicit_zh=EXPLICIT_ZH_PATH, default_file=DEFAULT_FILE or None,
                 )
                 self._send_json(200, data)
+            elif parsed.path == "/api/venue_refs":
+                if venue_refs is None:
+                    raise RuntimeError("venue_refs module is not available")
+                pdf_path = resolve_pdf(file_param)
+                data = venue_refs.get_venue_refs_for(pdf_path)
+                self._send_json(200, data)
             elif parsed.path == "/api/comments":
                 pdf_path = resolve_pdf(file_param)
                 act = qs.get("action", ["list"])[0]
@@ -18327,6 +20358,15 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     current_pdf=cur_pdf,
                     include_all_pdfs=inc_all,
                 )
+                self._send_json(200, data)
+            elif parsed.path == "/api/healthz":
+                ver = paper_updater.get_local_version() if paper_updater is not None else "0.0.0"
+                self._send_json(200, {"ok": True, "version": ver, "mode": "standalone"})
+            elif parsed.path == "/api/update":
+                upd = _get_http_updater()
+                act = qs.get("action", ["status"])[0].strip().lower()
+                force_flag = qs.get("force", ["0"])[0].strip().lower() in ("1", "true", "yes")
+                data = upd.check_for_updates(force=force_flag) if act == "check" else upd.get_status()
                 self._send_json(200, data)
             elif parsed.path == "/api/lan_room":
                 try:
@@ -18390,7 +20430,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room", "/api/venue_refs", "/api/venue_refs/search", "/api/venue_refs/download"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -18494,6 +20534,43 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, out)
                 return
 
+            if parsed.path == "/api/venue_refs":
+                if venue_refs is None:
+                    self._send_json(500, {"error": "venue_refs module is not available"})
+                    return
+                pdf_path = resolve_pdf(file_param)
+                out = venue_refs.save_venue_refs_for(pdf_path, payload)
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/venue_refs/search":
+                if venue_refs is None:
+                    self._send_json(500, {"error": "venue_refs module is not available"})
+                    return
+                pdf_path = resolve_pdf(file_param)
+                out = venue_refs.search_venue_refs_for(
+                    pdf_path,
+                    target_venue=str(payload.get("target_venue") or ""),
+                    domain_keywords=payload.get("domain_keywords"),
+                    venue_type=str(payload.get("venue_type") or ""),
+                    limit=int(payload.get("limit") or 24),
+                )
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/venue_refs/download":
+                if venue_refs is None:
+                    self._send_json(500, {"error": "venue_refs module is not available"})
+                    return
+                pdf_path = resolve_pdf(file_param)
+                paper_obj = payload.get("paper")
+                if not isinstance(paper_obj, dict):
+                    self._send_json(400, {"error": "'paper' must be a JSON object"})
+                    return
+                out = venue_refs.download_venue_ref_for(pdf_path, paper_obj)
+                self._send_json(200, out)
+                return
+
             if parsed.path == "/api/comments":
                 pdf_path = resolve_pdf(file_param)
                 out = manage_comments_for(
@@ -18582,6 +20659,67 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     include_all_pdfs=bool(payload.get("include_all_pdfs")),
                 )
                 self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/update":
+                upd = _get_http_updater()
+                act = str(payload.get("action") or "status").strip().lower()
+                if act == "status":
+                    out = upd.get_status()
+                elif act == "check":
+                    out = upd.check_for_updates(force=bool(payload.get("force")))
+                elif act == "set_config":
+                    out = upd.set_config(
+                        policy=payload.get("policy"),
+                        channel=payload.get("channel"),
+                        mirror_url=payload.get("mirror_url"),
+                        skipped_version=payload.get("skipped_version"),
+                        check_interval_hours=payload.get("check_interval_hours"),
+                        clear_host_reload_notice=bool(payload.get("clear_host_reload_notice")),
+                    )
+                elif act == "apply":
+                    out = upd.apply_update(
+                        auto_pip=bool(payload.get("auto_pip")),
+                        force=bool(payload.get("force")),
+                    )
+                elif act == "rollback":
+                    out = upd.rollback_update(
+                        backup_id=str(payload.get("backup_id") or "").strip() or None
+                    )
+                else:
+                    self._send_json(400, {"ok": False, "error": f"Unknown update action: {act}"})
+                    return
+                self._send_json(200, out)
+                return
+
+            if parsed.path == "/api/restart":
+                if _HTTP_SERVER_REF is None:
+                    self._send_json(400, {"ok": False, "error": "Standalone restart unavailable in embedded server"})
+                    return
+                ver = paper_updater.get_local_version() if paper_updater is not None else "0.0.0"
+                self._send_json(200, {"ok": True, "restarting": True, "version": ver})
+
+                def _do_standalone_restart() -> None:
+                    time.sleep(0.35)
+                    srv_ref = _HTTP_SERVER_REF
+                    try:
+                        if srv_ref is not None:
+                            srv_ref.shutdown()
+                            srv_ref.server_close()
+                    except Exception:
+                        pass
+                    try:
+                        script_path = str(Path(__file__).resolve())
+                        cmd = [sys.executable, script_path, *sys.argv[1:]]
+                        if os.name == "nt":
+                            subprocess.Popen(cmd, close_fds=True)
+                            os._exit(0)
+                        else:
+                            os.execv(sys.executable, cmd)
+                    except Exception:
+                        os._exit(0)
+
+                threading.Thread(target=_do_standalone_restart, daemon=True).start()
                 return
 
             if parsed.path == "/api/lan_room":
@@ -18721,7 +20859,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None):
-    global PAPER_DIR, DEFAULT_FILE, EXPLICIT_ZH_PATH, PORT, SESSION_TOKEN
+    global PAPER_DIR, DEFAULT_FILE, EXPLICIT_ZH_PATH, PORT, SESSION_TOKEN, _HTTP_SERVER_REF
     args = parse_args(argv)
     if args.port < 0 or args.port > 65535:
         raise SystemExit(f"Invalid --port {args.port}: must be between 0 and 65535")
@@ -18764,6 +20902,7 @@ def main(argv: list[str] | None = None):
         raise SystemExit(f"Failed to bind 127.0.0.1:{PORT}: {exc}")
 
     PORT = server.server_address[1]
+    _HTTP_SERVER_REF = server
     target_display = (PAPER_DIR / DEFAULT_FILE) if DEFAULT_FILE else PAPER_DIR
     print(f"[paper_viewer] Serving {target_display} at http://127.0.0.1:{PORT}", flush=True)
     if EXPLICIT_ZH_PATH:
@@ -18773,6 +20912,7 @@ def main(argv: list[str] | None = None):
     except KeyboardInterrupt:
         pass
     finally:
+        _HTTP_SERVER_REF = None
         server.server_close()
 
 

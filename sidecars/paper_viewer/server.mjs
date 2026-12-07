@@ -24,7 +24,20 @@ const MCP_SERVER_PY = join(PLUGIN_ROOT, 'mcp_server.py');
 const PAPER_VIEWER_PY = join(PLUGIN_ROOT, 'paper_viewer.py');
 const PAPER_LOCK_PY = join(PLUGIN_ROOT, 'paper_lock.py');
 const PAPER_COLLAB_PY = join(PLUGIN_ROOT, 'paper_collab.py');
+const VENUE_REFS_PY = join(PLUGIN_ROOT, 'venue_refs.py');
+const PAPER_UPDATER_PY = join(PLUGIN_ROOT, 'paper_updater.py');
+const PLUGIN_JSON = join(PLUGIN_ROOT, 'plugin.json');
 const SIDECAR_BRIDGE_JS = join(__dirname, 'sidecar_bridge.js');
+
+function readPluginVersion() {
+  try {
+    const raw = readFileSync(PLUGIN_JSON, 'utf-8').replace(/^\uFEFF/, '').replace(/,\s*([}\]])/g, '$1');
+    const obj = JSON.parse(raw);
+    return String(obj?.version || '0.0.0').trim() || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 const BIND_HOST = '127.0.0.1';
 const PORT = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || '18788', 10);
@@ -171,7 +184,7 @@ const pendingRpc = new Map();
 
 function getWorkerCodeMtime() {
   let m = 0;
-  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, SIDECAR_BRIDGE_JS]) {
+  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY, PAPER_UPDATER_PY, SIDECAR_BRIDGE_JS]) {
     try {
       m = Math.max(m, statSync(p).mtimeMs);
     } catch {
@@ -366,10 +379,28 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && pathname === '/healthz') {
     sendJson(res, 200, {
       ok: true,
+      version: readPluginVersion(),
       python: PYTHON_EXE,
       dataDir: DATA_DIR,
       mcpServerExists: existsSync(MCP_SERVER_PY),
     });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/_chengmen_restart') {
+    const tok = req.headers['x-chengmen-token'];
+    if (typeof tok !== 'string' || tok.trim() !== RPC_TOKEN) {
+      sendJson(res, 403, { error: { code: 403, message: 'Forbidden: invalid X-Chengmen-Token' } });
+      return;
+    }
+    sendJson(res, 200, { ok: true, restarting: true, version: readPluginVersion() });
+    setTimeout(() => {
+      try {
+        shutdown();
+      } catch {
+        process.exit(0);
+      }
+    }, 300);
     return;
   }
 
@@ -386,7 +417,14 @@ const server = createServer(async (req, res) => {
         sendJson(res, 400, { error: { code: 400, message: 'Missing tool name' } });
         return;
       }
-      const rpcTimeout = (body.name === 'app_compile_tex' || body.name === 'app_git_sync' || body.name === 'app_build_diff_pdf') ? 130000 : 65000;
+      const rpcTimeout = (
+        body.name === 'app_compile_tex'
+        || body.name === 'app_git_sync'
+        || body.name === 'app_build_diff_pdf'
+        || body.name === 'app_search_venue_refs'
+        || body.name === 'app_download_venue_ref'
+        || body.name === 'app_updater'
+      ) ? 130000 : 65000;
       const rpcResp = await callMcpRpc('tools/call', {
         name: body.name,
         arguments: body.arguments && typeof body.arguments === 'object' ? body.arguments : {},

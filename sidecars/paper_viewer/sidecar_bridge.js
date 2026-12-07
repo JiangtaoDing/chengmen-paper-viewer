@@ -65,6 +65,7 @@
   let lastToolResult = null;
   let lastSyncedPdf = '';
   let lastSyncedOpenedAt = '';
+  let lastSyncedZhPath = '';
   let myWorkspaceUris = [];
   let activeCalls = 0;
   let nextSeq = 0;
@@ -218,6 +219,9 @@
             } else if (val.pdf_path) {
               lastSyncedPdf = val.pdf_path;
             }
+            if (typeof val.zh_path === 'string') {
+              lastSyncedZhPath = val.zh_path;
+            }
             const matchedOpened = findOpenedAtForPdf(val.recent_papers, lastSyncedPdf);
             if (matchedOpened) {
               lastSyncedOpenedAt = matchedOpened;
@@ -255,6 +259,9 @@
       lastSyncedPdf = structured.meta.pdf_path;
     } else if (structured && structured.pdf_path) {
       lastSyncedPdf = structured.pdf_path;
+    }
+    if (structured && typeof structured.zh_path === 'string') {
+      lastSyncedZhPath = structured.zh_path;
     }
     if (structured && Array.isArray(structured.recent_papers) && lastSyncedPdf) {
       const matchedOpened = findOpenedAtForPdf(structured.recent_papers, lastSyncedPdf);
@@ -313,7 +320,14 @@
         const wsPdfChanged = Boolean(
           normLast && normNewest && normNewest !== normLast && (currentBelongsToMyWs || externalReopen)
         );
-        if (firstWsLoad || wsPdfChanged || externalReopen) {
+        const newestZh = (normNewest === normalizeFsPath(st.last_pdf || '')) ? String(st.last_zh || '').trim() : '';
+        const zhTargetChanged = Boolean(
+          normNewest === normLast
+          && lastSyncedZhPath
+          && normalizeFsPath(newestZh) !== normalizeFsPath(lastSyncedZhPath)
+          && (newestZh !== '' || !lastSyncedZhPath.toLowerCase().includes('.paper_viewer'))
+        );
+        if (firstWsLoad || wsPdfChanged || externalReopen || zhTargetChanged) {
           lastSyncedPdf = newestPdf;
           if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
           const sc = await callTool('open_paper', { pdf_path: newestPdf }, 8);

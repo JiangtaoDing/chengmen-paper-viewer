@@ -10,7 +10,11 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Key Features / 核心特性
 
-1. **Project-Based Paper Switcher & Overleaf-Style Per-User Isolated Incremental Compilation (New in v0.8.0)**
+0. **GitHub Releases One-Line Install, Automatic Update Detection & Atomic Hot-Reload (New in v1.0.0)**
+   - **Zero-Git One-Line Installer (`install.ps1` / `install.sh`)**: Installs directly from verified GitHub Releases (auto-checking Python 3.9+ & `pymupdf`, SHA-256 verifying the archive, backing up prior installs, and supporting domestic mirror acceleration via `-Mirror` / `--mirror`).
+   - **Rate-Limit-Free Update Detection (`paper_updater.py`)**: Checks `releases/latest/download/manifest.json` asynchronously in the backend (bypasses GitHub's 60 req/hr unauthenticated API limit, 6-hour local cache, automatic mirror fallback with mandatory SHA-256 verification).
+   - **One-Click Atomic Upgrade, Idle Auto-Update & Instant Rollback**: Toolbar version badge (`v1.0.0` → `⬆ v1.0.1`) opens a clean update popover with Chinese release notes, **One-Click Update**, **Skip Version**, **Rollback to Previous Backup**, and configurable policies (**Notify + 1-Click Update** [default] / **Idle Background Auto-Update** / **Manual Only**). Protects active `.tex` edits, active collaboration rooms, and dirty developer `.git` worktrees; seamlessly hot-reloads Sidecar & Python workers after upgrading.
+1. **Project-Based Paper Switcher & Overleaf-Style Per-User Isolated Incremental Compilation (v0.8.0–v0.9.x)**
    - **Project-Grouped Paper Switcher (`📁 项目 · 换论文`)**: Automatically discovers research projects and primary manuscript PDFs across your active Antigravity workspace, open history, and sibling project roots (e.g. `G:\科研项目`), filtering out `ref_papers/`, `figures/`, and `_diff.pdf` noise while ranking `.tex`-backed & `*_zh.json`-paired manuscripts first.
    - **Per-Project Memory & Workspace Auto-Switch (`window.sidecar.onWorkspaceChange`)**: Remembers each project's last opened manuscript independently (`project_last_paper` in `state.json`) and automatically switches to that project's manuscript whenever you switch Antigravity workspaces (with a 1-click toggle and toolbar project badge).
    - **Overleaf-Style Per-User Independent Incremental Compilation (`.paper_viewer/collab_builds/<user>/`)**: In multi-user collaboration rooms, every collaborator compiles in their own persistent incremental build cache (reusing `.aux`/`.bbl` for fast rebuilds, Unicode-safe user slugs, per-user single-flight lock + global concurrency cap). Each user gets their own isolated PDF preview, diagnostics, and pixel-accurate SyncTeX without ever colliding on file locks or interrupting teammates' reading; includes **`🧹 清缓存重编`** (*Clear cached files*) and atomic **`📤 发布为公共 PDF`** (auto-published for `Owner`, opt-in for `Editor`, with non-intrusive notifications).
@@ -61,6 +65,25 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 
 ## Install as an Antigravity Plugin (Recommended) / 作为 Antigravity 插件一键安装
 
+### Option A: Official Release One-Line Installer (Recommended, No Git Required)
+
+Windows PowerShell:
+```powershell
+irm https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/latest/download/install.ps1 | iex
+```
+
+macOS / Linux:
+```bash
+curl -fsSL https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/latest/download/install.sh | bash
+```
+
+> **Mainland China / Mirror Acceleration**: You can pass a custom HTTPS mirror prefix (every downloaded archive is still strictly SHA-256 verified against `manifest.json`):
+> - Windows: `.\install.ps1 -Mirror "https://ghfast.top/"`
+> - macOS / Linux: `bash install.sh --mirror https://ghfast.top/`
+> - After installation, click the version badge (`v1.0.0`) on the right side of the viewer toolbar to check for updates, switch to **Idle Auto-Update**, configure mirrors, or roll back to the previous backup in one click. You can also run `python paper_updater.py check|apply|rollback` from CLI.
+
+### Option B: Developer `git clone` Install
+
 Antigravity automatically discovers plugins placed under `~/.gemini/config/plugins/<name>/` (no extra registration step required):
 
 ```bash
@@ -79,16 +102,18 @@ git clone https://github.com/JiangtaoDing/chengmen-paper-viewer.git `
   "$HOME\.gemini\config\plugins\chengmen-paper-viewer"
 ```
 
-Once cloned, **Chengmen Paper Viewer** appears automatically in:
+Once installed, **Chengmen Paper Viewer** appears automatically in:
 - **UI Plugins (`插件`) Menu**, **Side Pane (`+` menu)**, and **Left Sidebar** (opens with your last paper or a paper picker when launched empty).
 - **MCP Tools** (`chengmen_viewer`):
   - `open_paper` — open or jump to a paper/paragraph (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, all optional).
   - `list_paper_locks` — inspect locked sections and lock mode.
   - `sync_paper_companion` — audit PDF region & `.tex` span alignment for `*_zh.json`.
-  - App-only tools (`app_select_paper`, `app_list_projects`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_edits`, `app_get_diff_page_svg`, `app_lan_room`, `app_collab_proxy`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`) hidden from the model and called directly by the embedded UI.
+  - App-only tools (`app_select_paper`, `app_list_projects`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_get_venue_refs`, `app_save_venue_refs`, `app_search_venue_refs`, `app_download_venue_ref`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_edits`, `app_get_diff_page_svg`, `app_lan_room`, `app_collab_proxy`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`, `app_updater`) hidden from the model and called directly by the embedded UI.
 - **Built-in `PreToolUse` Lock Guard** (`hooks.json`), **Workspace Rules** (`rules/AGENTS.md`), and **Agent Skill** (`skills/chengmen-paper-viewer/SKILL.md`).
 
-> **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the MCP server. To rebuild `mcp_app/dist/mcp_bridge.js` after editing `mcp_app/bridge.mjs`, run `cd mcp_app && npm install && npm run build`.
+> **Cutting a New Release (Maintainers)**: Update `"version"` in `plugin.json`, commit, and push a matching SemVer tag (`git tag -a v1.0.0 -m "v1.0.0" && git push origin v1.0.0`). GitHub Actions (`.github/workflows/release.yml`) automatically builds `mcp_bridge.js`, runs all Python & Node test suites, packages `chengmen-paper-viewer-vX.Y.Z.zip` + `manifest.json` + `SHA256SUMS.txt`, and publishes the GitHub Release so all installed users are notified automatically.
+
+> **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the MCP server. Run `.\scripts\dev_sync.ps1` to sync the source repo to `~/.gemini/config/plugins/chengmen-paper-viewer`. To rebuild `mcp_app/dist/mcp_bridge.js` after editing `mcp_app/bridge.mjs`, run `cd mcp_app && npm install && npm run build`.
 
 ---
 
@@ -96,21 +121,27 @@ Once cloned, **Chengmen Paper Viewer** appears automatically in:
 
 | Path | Description |
 |---|---|
-| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v0.8.0) |
+| `plugin.json` | Antigravity plugin manifest (`chengmen-paper-viewer`, v1.0.0 — single version source of truth) |
 | `mcp_config.json` | MCP server registration (`chengmen_viewer` over stdio) |
 | `hooks.json` | Bundled Antigravity `PreToolUse` paragraph-lock hook |
 | `sidecars/paper_viewer/` | Native Antigravity UI Sidecar (`sidecar.json`, `server.mjs`, `sidecar_bridge.js`) |
 | `collab_server/` | Zero-dependency Node.js multi-user live OT + async draft server, sandbox compiler, Dockerfile & Compose bundle |
 | `mcp_server.py` | Zero-extra-dependency MCP JSON-RPC 2.0 stdio server + `ui://chengmen/viewer.html` resource |
 | `mcp_app/` | Official `@modelcontextprotocol/ext-apps` bridge source & prebuilt `dist/mcp_bridge.js` |
-| `paper_viewer.py` | Dual-mode vector-SVG viewer + in-place `.tex` editor, SyncTeX & compiler engine |
+| `paper_viewer.py` | Dual-mode vector-SVG viewer + in-place `.tex` editor, SyncTeX, compiler & updater UI |
 | `paper_collab.py` | Threaded review comments, Git history & lock-aware rollback, and 2-tier Track-Changes Diff PDF engine |
 | `paper_lock.py` | Paragraph/section lock engine + `PreToolUse` hook guard (Antigravity & Claude Code) |
+| `paper_updater.py` | Rate-limit-free Release update checker, SHA-256 verified atomic self-updater & rollback engine |
+| `venue_refs.py` | Target-venue lock & top-exemplar (Best/Spotlight → Oral) reference corpus manager |
+| `install.ps1` / `install.sh` | One-click Windows PowerShell & macOS/Linux Release installers with mirror + SHA-256 verification |
+| `scripts/build_release.py` | Deterministic Release zip + `manifest.json` + `SHA256SUMS.txt` packager |
+| `scripts/dev_sync.ps1` | Developer helper syncing source repo → local installed Antigravity plugin directory |
+| `.github/workflows/release.yml` | Automated CI test + build + GitHub Release publishing workflow on `v*.*.*` tags |
 | `assets/logo.svg` | 128×128 high-contrast plugin icon |
 | `rules/AGENTS.md` | Bundled Antigravity workspace rules |
 | `skills/chengmen-paper-viewer/SKILL.md` | Bundled Antigravity plugin skill |
 | `skill/bilingual-paper-workflow/SKILL.md` | Standalone agent skill prompt for non-plugin setups |
-| `tests/` | Automated Python unittest & Node-VM + live WebSocket OT/Draft test suites (`77` tests total) |
+| `tests/` | Automated Python unittest & Node-VM + live WebSocket OT/Draft + Release Updater test suites |
 | `start_viewer.ps1` | Windows PowerShell launcher with pre-flight path/port/Python checks |
 | `zh_template.json` | Starter schema for a new paper's bilingual companion JSON |
 | `requirements.txt` | Python dependencies (`pymupdf>=1.24.0,<2.0`) |

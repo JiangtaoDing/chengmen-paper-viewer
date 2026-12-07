@@ -112,7 +112,7 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "0.9.2")
+        self.assertEqual(pj["version"], "1.0.0")
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))
@@ -190,9 +190,10 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "app_select_paper", "app_list_projects", "app_get_meta", "app_get_zh",
                 "app_get_tex", "app_save_tex", "app_compile_tex",
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
+                "app_get_venue_refs", "app_save_venue_refs", "app_search_venue_refs", "app_download_venue_ref",
                 "app_comments", "app_git_history", "app_build_diff_pdf", "app_edits", "app_get_diff_page_svg", "app_lan_room", "app_collab_proxy",
                 "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
-                "app_update_locks", "app_get_state", "app_save_state",
+                "app_update_locks", "app_get_state", "app_save_state", "app_updater",
             }
             self.assertEqual(set(tools.keys()), expected_names)
 
@@ -1780,6 +1781,69 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                     mgr.stop(data_dir=lan_store)
                 except Exception:
                     pass
+
+    def test_venue_refs_mcp_tools_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir(parents=True)
+            pdf, _tex, _zh = _make_sample_paper(pdir, use_paper_viewer_dir=True)
+
+            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
+            })
+
+            r_get = srv.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "app_get_venue_refs", "arguments": {}},
+            })
+            self.assertFalse(r_get["result"]["isError"])
+            self.assertEqual(r_get["result"]["structuredContent"]["min_ref_papers"], 12)
+
+            r_save = srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "app_save_venue_refs",
+                    "arguments": {
+                        "target_venue": "ICML 2027",
+                        "venue_type": "conference",
+                        "domain_keywords": ["KV cache", "latent reasoning"],
+                        "min_ref_papers": 12,
+                        "style_summary": "Benchmark against ICML Best Paper / Spotlight -> Oral.",
+                        "papers": [
+                            {
+                                "title": "ShadowKV: KV Cache in Shadows",
+                                "venue": "ICML 2025 Spotlight",
+                                "tier": "Spotlight",
+                                "year": 2025,
+                                "selected": True,
+                            }
+                        ],
+                    },
+                },
+            })
+            self.assertFalse(r_save["result"]["isError"])
+            sc = r_save["result"]["structuredContent"]
+            self.assertEqual(sc["target_venue"], "ICML 2027")
+            self.assertEqual(len(sc["papers"]), 1)
+            self.assertEqual(sc["papers"][0]["tier"], "Spotlight")
+
+            # Disallowed non-academic host must fail cleanly with isError=True
+            r_bad_dl = srv.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "app_download_venue_ref",
+                    "arguments": {
+                        "paper": {
+                            "title": "Blocked Host",
+                            "pdf_url": "https://evil.example.com/bad.pdf",
+                        }
+                    },
+                },
+            })
+            self.assertTrue(r_bad_dl["result"]["isError"])
 
 
 if __name__ == "__main__":

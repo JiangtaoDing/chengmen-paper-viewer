@@ -2765,7 +2765,9 @@ function connectCollabViaRelay() {{ relayFallbackCalls += 1; collabState.transpo
 function showToast() {{}}
 function collabHandleServerMsg() {{}}
 function collabJoinActiveFile() {{}}
-const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state']);
+const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_updater']);
+const COLLAB_TAB_ID = 'tab_test_1';
+const COLLAB_DEVICE_ID = 'dev_test_1';
 let _origLocalCallTool = null;
 const MCP_BRIDGE = {{
   callTool: async (name) => {{
@@ -3099,8 +3101,10 @@ const collabState = {{
   ws: null, connected: false, connecting: false, manualDisconnect: false,
   apiBase: 'http://10.0.0.2:8790/r/demo/api', wsUrl: 'ws://10.0.0.2:8790/r/demo/ws',
   clientId: '', inFlight: null, reconnectTimer: null, relayPollTimer: null,
-  relayOutbox: [], relaySending: false, relayReconnectAttempt: 0, remoteRpcUrl: 'http://10.0.0.2:8790/r/demo/rpc',
+  relayOutbox: [], relaySending: false, relayReconnectAttempt: 0, connectEpoch: 0, remoteRpcUrl: 'http://10.0.0.2:8790/r/demo/rpc',
 }};
+const COLLAB_TAB_ID = 'tab_test_2';
+const COLLAB_DEVICE_ID = 'dev_test_2';
 const MCP_BRIDGE = {{ callTool: async () => ({{ ok: true }}) }};
 function collabUpdateUi() {{}}
 function showToast(m) {{ toasts.push(String(m)); }}
@@ -3521,6 +3525,208 @@ console.log('V092_BRIDGE_OK');
             res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 0, f"v0.9.2 bridge harness failed: {res.stderr}\n{res.stdout}")
             self.assertIn("V092_BRIDGE_OK", res.stdout)
+
+
+class TestVenueRefsAndTopExemplarLibrary(unittest.TestCase, _ServerTestMixin):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="pv_venue_refs_"))
+        self.paper_dir = self.root / "paper"
+        self.paper_dir.mkdir(parents=True)
+        self.pdf = self.paper_dir / "main_icml2027.pdf"
+        make_test_pdf(self.pdf)
+        import venue_refs as vr_mod
+        self.vr = vr_mod
+
+    def tearDown(self):
+        self.stop_test_server()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_tier_priority_and_ranking_best_spotlight_then_oral(self):
+        self.assertEqual(self.vr.classify_tier("ICML 2025 Best Paper"), (0, "Best Paper"))
+        self.assertEqual(self.vr.classify_tier("ICML 2025 Outstanding Paper"), (0, "Best Paper"))
+        self.assertEqual(self.vr.classify_tier("Accept (spotlight)"), (1, "Spotlight"))
+        self.assertEqual(self.vr.classify_tier("Accept (oral)"), (2, "Oral"))
+        self.assertEqual(self.vr.classify_tier("Accept (poster)"), (4, "Poster"))
+
+        cands = [
+            {"title": "KV Cache Poster Paper", "venue": "ICML 2025 Poster", "year": 2025, "citations": 500, "abstract": "KV cache compression"},
+            {"title": "KV Cache Oral Alpha", "venue": "ICML 2025 Oral", "year": 2025, "citations": 40, "abstract": "KV cache compression"},
+            {"title": "KV Cache Spotlight Beta", "venue": "ICML 2026 Spotlight", "year": 2026, "citations": 10, "abstract": "KV cache compression"},
+            {"title": "KV Cache Best Paper Gamma", "venue": "ICML 2024 Best Paper", "year": 2024, "citations": 200, "abstract": "KV cache compression"},
+            # Duplicate title with lower tier should deduplicate and retain Spotlight
+            {"title": "KV Cache Spotlight Beta", "venue": "ICML 2026 Poster", "year": 2026, "citations": 15, "abstract": "KV cache compression"},
+        ]
+        ranked = self.vr.rank_top_exemplars(cands, ["KV cache"], min_ref_papers=3, limit=3, venue_type="conference")
+        self.assertEqual(len(ranked), 3)
+        self.assertEqual([r["tier"] for r in ranked], ["Best Paper", "Spotlight", "Oral"])
+        self.assertEqual(ranked[1]["citations"], 15)  # merged citations from duplicate
+
+    def test_pdf_url_allowlist_and_download_validation(self):
+        self.assertTrue(self.vr._is_allowed_pdf_url("https://arxiv.org/pdf/2501.00001.pdf"))
+        self.assertTrue(self.vr._is_allowed_pdf_url("https://proceedings.mlr.press/v235/foo24a/foo24a.pdf"))
+        self.assertTrue(self.vr._is_allowed_pdf_url("https://raw.githubusercontent.com/mlresearch/v267/main/assets/a/a.pdf"))
+        self.assertFalse(self.vr._is_allowed_pdf_url("http://arxiv.org/pdf/2501.00001.pdf"))
+        self.assertFalse(self.vr._is_allowed_pdf_url("https://raw.githubusercontent.com/randomuser/repo/main/x.pdf"))
+        self.assertFalse(self.vr._is_allowed_pdf_url("https://127.0.0.1/evil.pdf"))
+        self.assertFalse(self.vr._is_allowed_pdf_url("https://evil.example.com/paper.pdf"))
+
+        with self.assertRaises(ValueError):
+            self.vr.download_venue_ref_for(self.pdf, {"title": "Bad Host Paper", "pdf_url": "https://evil.example.com/x.pdf"})
+
+        # Mock verified PDF download & verify atomic save + venue_refs.json registration
+        fake_pdf = b"%PDF-1.5\n" + (b"0" * 2048) + b"\n%%EOF\n"
+        from unittest import mock
+        with mock.patch.object(self.vr, "_download_pdf_bytes", return_value=(fake_pdf, "https://arxiv.org/pdf/2501.12345.pdf")):
+            out = self.vr.download_venue_ref_for(
+                self.pdf,
+                {
+                    "title": "ShadowKV Test Spotlight",
+                    "venue": "ICML 2025 Spotlight",
+                    "tier": "Spotlight",
+                    "year": 2025,
+                    "pdf_url": "https://arxiv.org/pdf/2501.12345.pdf",
+                },
+            )
+        self.assertTrue(out["ok"])
+        saved_rel = out["downloaded"]["local_path"]
+        self.assertTrue(saved_rel.startswith("ref_papers/"))
+        self.assertTrue((self.root / saved_rel).is_file())
+        self.assertEqual(out["venue_refs"]["stats"]["downloaded_pdf_count"], 1)
+
+    def test_venue_refs_persistence_local_discovery_and_http_api(self):
+        # Seed sibling reference folder + 12 local PDFs -> quota_met should flip True
+        (self.root / "ICML参考论文").mkdir(parents=True)
+        (self.root / "ICML参考论文" / "notes.md").write_text("# ICML notes\n", encoding="utf-8")
+        ref_dir = self.root / "ref_papers"
+        ref_dir.mkdir(parents=True)
+        for i in range(12):
+            (ref_dir / f"ICML2025_Spotlight_Paper_{i:02d}.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 1200)
+
+        init_data = self.vr.get_venue_refs_for(self.pdf)
+        self.assertEqual(init_data["target_venue"], "ICML 2027")
+        self.assertTrue(init_data["stats"]["quota_met"])
+        self.assertEqual(init_data["stats"]["total_local_pdf_count"], 12)
+        self.assertEqual(init_data["stats"]["local_dossier_count"], 1)
+
+        self.start_test_server(self.paper_dir, "main_icml2027.pdf")
+        st_get, _, raw_get = self.request("GET", "/api/venue_refs?file=main_icml2027.pdf")
+        self.assertEqual(st_get, 200)
+        got = json.loads(raw_get.decode("utf-8"))
+        self.assertEqual(got["target_venue"], "ICML 2027")
+
+        # Unauthenticated POST rejected (403)
+        st_noauth, _, _ = self.request(
+            "POST",
+            "/api/venue_refs",
+            body=json.dumps({"file": "main_icml2027.pdf", "target_venue": "NeurIPS 2026"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_noauth, 403)
+
+        # Authenticated POST saves config cleanly
+        st_save, _, raw_save = self.request(
+            "POST",
+            "/api/venue_refs",
+            body=json.dumps({
+                "file": "main_icml2027.pdf",
+                "target_venue": "NeurIPS 2026",
+                "domain_keywords": ["KV cache", "latent reasoning"],
+                "min_ref_papers": 12,
+                "style_summary": "Prioritize Spotlight/Best Paper rigor.",
+            }).encode("utf-8"),
+            headers=self.authed_headers(),
+        )
+        self.assertEqual(st_save, 200)
+        saved = json.loads(raw_save.decode("utf-8"))
+        self.assertEqual(saved["target_venue"], "NeurIPS 2026")
+        self.assertEqual(saved["domain_keywords"], ["KV cache", "latent reasoning"])
+
+        # Frontend HTML includes target-venue & benchmark injection markers
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        for marker in (
+            'id="venueRefsBtn"',
+            'id="venueRefsModal"',
+            'id="reviewIncludeVenueChk"',
+            'id="reviewVenuePill"',
+            "function buildVenueBenchmarkPromptBlock(",
+            "function searchVenueRefsFromModal(",
+            "function downloadSelectedSearchRefs(",
+        ):
+            self.assertIn(marker, html)
+
+
+class TestRegionMatchingAndSynctexSync(unittest.TestCase):
+    """Regression tests for mid-paragraph substring non-hijack and double-click ZH+LaTeX sync."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pv_reg_sync_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_mid_paragraph_echo_in_abstract_does_not_hijack_later_anchor(self):
+        pdf_path = self.tmp / "paper.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((72, 90), "A Sample Paper Title", fontsize=16)
+        p1.insert_text((72, 160), "Abstract", fontsize=12)
+        p1.insert_textbox(
+            pymupdf.Rect(72, 180, 285, 500),
+            "First sentence introduces our frozen model setting. "
+            "Second sentence describes our method clearly. "
+            "Across seven Qwen and Llama sharers and six benchmarks, we evaluate thoroughly. "
+            "Final sentence concludes with low latency.",
+            fontsize=9.5,
+        )
+        p1.insert_text((320, 160), "1. Introduction", fontsize=12)
+        p1.insert_textbox(
+            pymupdf.Rect(320, 185, 540, 340),
+            "Separating heavy context ingestion from fast response generation is central. "
+            "This paragraph motivates the problem.",
+            fontsize=9.5,
+        )
+        p2 = doc.new_page(width=612, height=792)
+        p2.insert_textbox(
+            pymupdf.Rect(72, 100, 285, 320),
+            "Across seven Qwen and Llama sharers and six benchmarks, our channel delivers strong gains. "
+            "Second sentence of P4 reports F1.",
+            fontsize=9.5,
+        )
+        doc.save(str(pdf_path))
+        doc.close()
+
+        items = [
+            {"id": "Title", "page": 1, "anchor": "A Sample Paper Title", "zh": "标题。"},
+            {"id": "Abstract", "page": 1, "anchor": "Abstract", "zh": "摘要一。摘要二。摘要三。摘要四。"},
+            {"id": "1-P1", "page": 1, "anchor": "Separating heavy context ingestion", "zh": "引言一。引言二。"},
+            {"id": "1-P4", "page": 2, "anchor": "Across seven Qwen and Llama sharers", "zh": "实验一。实验二。"},
+        ]
+        st = pdf_path.stat()
+        regions, sents = paper_viewer.build_regions(pdf_path, st.st_mtime, 1.0, items)
+
+        p1_ids = {r["id"] for r in regions if r["page"] == 1}
+        p2_ids = {r["id"] for r in regions if r["page"] == 2}
+        self.assertIn("Abstract", p1_ids)
+        self.assertIn("1-P1", p1_ids)
+        self.assertNotIn("1-P4", p1_ids, f"1-P4 must not hijack page 1 Abstract: {regions}")
+        self.assertIn("1-P4", p2_ids)
+        self.assertEqual(len(sents["Abstract"]["en_sents"]), 4)
+        self.assertEqual(len(sents["1-P1"]["en_sents"]), 2)
+        self.assertEqual(len(sents["1-P4"]["en_sents"]), 2)
+
+    def test_viewer_html_double_click_syncs_zh_and_passes_node_check(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app")
+        self.assertIn("function syncPdfHitToZh(", html)
+        self.assertIn("const { sentHit, zhId } = syncPdfHitToZh(pageNum, nx, ny);", html)
+        self.assertIn("syncPdfHitToZh(res.page, cx, cy, activeTexItemId);", html)
+        node_bin = shutil.which("node")
+        if node_bin:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+            for idx, js_src in enumerate(scripts):
+                jf = self.tmp / f"chk_{idx}.js"
+                jf.write_text(js_src, encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(jf)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(chk.returncode, 0, f"Script {idx} JS syntax error:\n{chk.stderr}")
 
 
 if __name__ == "__main__":

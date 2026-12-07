@@ -13,3 +13,6 @@ companions/
 *.locks.locks.json.tmp
 .*.locks.json.*.tmp
 *.log
+dist/
+.chengmen_install.json
+.chengmen_dev_lock

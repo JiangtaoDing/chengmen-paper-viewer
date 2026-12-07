@@ -35,10 +35,12 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 import paper_lock  # noqa: E402
+import paper_updater  # noqa: E402
 import paper_viewer  # noqa: E402
+import venue_refs  # noqa: E402
 
 SERVER_NAME = "chengmen-paper-viewer"
-SERVER_VERSION = "0.9.2"
+SERVER_VERSION = paper_updater.get_local_version(PLUGIN_ROOT)
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 APP_RESOURCE_URI = "ui://chengmen/viewer.html"
@@ -620,6 +622,81 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "_meta": _APP_ONLY_META,
     },
     {
+        "name": "app_get_venue_refs",
+        "title": "Get Target Venue & Reference Library (App)",
+        "description": "Load the paper's target venue configuration, selected top-tier exemplar papers, and scanned local reference library under ref_papers/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_save_venue_refs",
+        "title": "Save Target Venue & Reference Library (App)",
+        "description": "Save target venue, domain keywords, minimum reference quota (>=12), style benchmark summary, and selected exemplar papers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_venue": {"type": "string"},
+                "venue_type": {"type": "string", "enum": ["conference", "journal", ""]},
+                "domain_keywords": {"type": ["array", "string"]},
+                "min_ref_papers": {"type": "integer", "minimum": 1, "maximum": 100},
+                "tier_priority": {"type": "array", "items": {"type": "string"}},
+                "ref_dirs": {"type": "array", "items": {"type": "string"}},
+                "style_guide_path": {"type": "string"},
+                "style_summary": {"type": "string"},
+                "papers": {"type": "array", "items": {"type": "object"}},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_search_venue_refs",
+        "title": "Search Target Venue Top-Tier Exemplars (App)",
+        "description": "Search top-tier papers (Best Paper/Outstanding -> Spotlight -> Oral -> High-Impact) for the target venue and domain keywords.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_venue": {"type": "string"},
+                "venue_type": {"type": "string"},
+                "domain_keywords": {"type": ["array", "string"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "app_download_venue_ref",
+        "title": "Download Reference Paper PDF (App)",
+        "description": "Safely download one allowlisted academic PDF into ref_papers/ and register it in venue_refs.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paper": {"type": "object"},
+                "pdf_path": {"type": "string"},
+                "file": {"type": "string"},
+                "zh_path": {"type": "string"},
+            },
+            "required": ["paper"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
         "name": "app_comments",
         "title": "Manage Threaded Review Comments (App)",
         "description": "List, create, reply, resolve/reopen, delete, or export Markdown for paragraph/line review comments.",
@@ -787,6 +864,31 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "_meta": _APP_ONLY_META,
     },
+    {
+        "name": "app_updater",
+        "title": "Check, Configure, Apply, or Rollback Release Updates (App)",
+        "description": "Inspect current Release version, check GitHub Releases manifest.json for updates, configure update policy/mirror/channel, atomically apply verified updates, or rollback to the previous backup.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "check", "apply", "rollback", "set_config"],
+                },
+                "force": {"type": "boolean"},
+                "auto_pip": {"type": "boolean"},
+                "backup_id": {"type": "string"},
+                "policy": {"type": "string", "enum": ["notify", "auto", "off"]},
+                "channel": {"type": "string", "enum": ["stable", "beta"]},
+                "mirror_url": {"type": "string"},
+                "skipped_version": {"type": "string"},
+                "check_interval_hours": {"type": "integer", "minimum": 1, "maximum": 168},
+                "clear_host_reload_notice": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
 ]
 
 _KNOWN_TOOL_NAMES = frozenset(t["name"] for t in TOOL_DEFINITIONS)
@@ -801,6 +903,7 @@ class ChengmenMcpServer:
 
     def __init__(self, data_dir: Path) -> None:
         self.store = StateStore(data_dir)
+        self.updater = paper_updater.PaperUpdater(plugin_root=PLUGIN_ROOT, data_dir=data_dir)
         self._svg_chunk_lock = threading.RLock()
         self._svg_chunk_cache: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
         self._stdout_lock = threading.Lock()
@@ -1494,6 +1597,56 @@ class ChengmenMcpServer:
         msg = f"Git {action}: {'OK' if out.get('ok') else out.get('error', 'failed')}"
         return self._tool_ok(msg, out)
 
+    def _tool_app_get_venue_refs(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        out = venue_refs.get_venue_refs_for(pdf_path)
+        st = out.get("stats") or {}
+        msg = (
+            f"Venue refs for {pdf_path.name}: {out.get('target_venue') or '(unset)'} "
+            f"({st.get('total_local_pdf_count', 0)}/{st.get('min_ref_papers', 12)} PDFs)"
+        )
+        return self._tool_ok(msg, out)
+
+    def _tool_app_save_venue_refs(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        payload = {k: v for k, v in args.items() if k not in ("pdf_path", "file", "zh_path")}
+        out = venue_refs.save_venue_refs_for(pdf_path, payload)
+        st = out.get("stats") or {}
+        msg = (
+            f"Saved venue refs for {pdf_path.name}: {out.get('target_venue') or '(unset)'} "
+            f"({st.get('registered_count', 0)} papers)"
+        )
+        return self._tool_ok(msg, out)
+
+    def _tool_app_search_venue_refs(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        out = venue_refs.search_venue_refs_for(
+            pdf_path,
+            target_venue=str(args.get("target_venue") or ""),
+            domain_keywords=args.get("domain_keywords"),
+            venue_type=str(args.get("venue_type") or ""),
+            limit=int(args.get("limit") or 24),
+        )
+        msg = (
+            f"Found {len(out.get('results') or [])} top-tier exemplars for "
+            f"{out.get('target_venue', '')} ({out.get('tier_breakdown', {})})"
+        )
+        return self._tool_ok(msg, out)
+
+    def _tool_app_download_venue_ref(self, args: dict[str, Any]) -> dict[str, Any]:
+        pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
+        assert pdf_path is not None
+        paper = args.get("paper")
+        if not isinstance(paper, dict):
+            raise ValueError("'paper' must be a JSON object.")
+        out = venue_refs.download_venue_ref_for(pdf_path, paper)
+        dl = out.get("downloaded") or {}
+        msg = f"Downloaded {dl.get('local_path', '')} ({dl.get('size_kb', 0)} KB)"
+        return self._tool_ok(msg, out)
+
     def _tool_app_comments(self, args: dict[str, Any]) -> dict[str, Any]:
         pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
@@ -1929,6 +2082,52 @@ class ChengmenMcpServer:
         )
         return self._tool_ok("Saved viewer state.", {"ok": True, "state": st})
 
+    def _tool_app_updater(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            res = self.updater.get_status()
+            return self._tool_ok(f"Updater status: v{res.get('current_version', '?')}", res)
+        if action == "check":
+            res = self.updater.check_for_updates(force=bool(args.get("force")))
+            summary = (
+                f"Update available: v{res.get('current_version')} -> v{res.get('latest_version')}"
+                if res.get("update_available")
+                else f"Checked updates: v{res.get('current_version')} (latest={res.get('latest_version') or '-'})"
+            )
+            return self._tool_ok(summary, res)
+        if action == "set_config":
+            res = self.updater.set_config(
+                policy=args.get("policy"),
+                channel=args.get("channel"),
+                mirror_url=args.get("mirror_url"),
+                skipped_version=args.get("skipped_version"),
+                check_interval_hours=args.get("check_interval_hours"),
+                clear_host_reload_notice=bool(args.get("clear_host_reload_notice")),
+            )
+            return self._tool_ok(f"Saved updater config (policy={res.get('policy')}).", res)
+        if action == "apply":
+            res = self.updater.apply_update(
+                auto_pip=bool(args.get("auto_pip")),
+                force=bool(args.get("force")),
+            )
+            if not res.get("ok"):
+                return self._tool_ok(f"Update failed: {res.get('error', 'unknown error')}", res)
+            return self._tool_ok(
+                f"Updated v{res.get('previous_version', '?')} -> v{res.get('new_version', '?')}",
+                res,
+            )
+        if action == "rollback":
+            res = self.updater.rollback_update(
+                backup_id=str(args.get("backup_id") or "").strip() or None
+            )
+            if not res.get("ok"):
+                return self._tool_ok(f"Rollback failed: {res.get('error', 'unknown error')}", res)
+            return self._tool_ok(
+                f"Rolled back v{res.get('previous_version', '?')} -> v{res.get('new_version', '?')}",
+                res,
+            )
+        raise ValueError(f"Unsupported app_updater action: {action!r}")
+
     # ---- JSON-RPC 2.0 Dispatcher ----
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -2023,6 +2222,10 @@ class ChengmenMcpServer:
                     "app_manage_file": self._tool_app_manage_file,
                     "app_synctex": self._tool_app_synctex,
                     "app_git_sync": self._tool_app_git_sync,
+                    "app_get_venue_refs": self._tool_app_get_venue_refs,
+                    "app_save_venue_refs": self._tool_app_save_venue_refs,
+                    "app_search_venue_refs": self._tool_app_search_venue_refs,
+                    "app_download_venue_ref": self._tool_app_download_venue_ref,
                     "app_comments": self._tool_app_comments,
                     "app_git_history": self._tool_app_git_history,
                     "app_build_diff_pdf": self._tool_app_build_diff_pdf,
@@ -2036,6 +2239,7 @@ class ChengmenMcpServer:
                     "app_update_locks": self._tool_app_update_locks,
                     "app_get_state": self._tool_app_get_state,
                     "app_save_state": self._tool_app_save_state,
+                    "app_updater": self._tool_app_updater,
                 }
                 try:
                     res = dispatch[tool_name](tool_args)

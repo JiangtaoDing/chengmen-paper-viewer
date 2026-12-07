@@ -759,6 +759,13 @@ export async function startCollabServer({
 
           if (action === 'connect') {
             const user = String(data.user || '').trim() || `User-${randomBytes(2).toString('hex')}`;
+            const tabId = String(data.tabId || '').trim().slice(0, 64);
+            const deviceId = String(data.deviceId || '').trim().slice(0, 64);
+            if (tabId) {
+              for (const evictedCid of engine.evictClientsByTabId(tabId)) {
+                relayClients.delete(evictedCid);
+              }
+            }
             const clientId = `rly_${randomBytes(6).toString('hex')}`;
             const queue = [];
             const virtualWs = {
@@ -770,7 +777,7 @@ export async function startCollabServer({
               },
               close() {},
             };
-            const client = engine.addClient({ clientId, user, role, ws: virtualWs });
+            const client = engine.addClient({ clientId, user, role, ws: virtualWs, tabId, deviceId });
             const entry = { room, role, engine, client, ws: virtualWs, queue, lastSeen: Date.now() };
             relayClients.set(clientId, entry);
             virtualWs.send({
@@ -1383,21 +1390,30 @@ export async function startCollabServer({
       const auth = authenticateRoomRequest(targetRoomId, req, reqUrl);
       if (!auth.ok) return { ok: false, status: auth.status, error: auth.error };
       const user = String(reqUrl.searchParams.get('user') || '').trim() || `User-${randomBytes(2).toString('hex')}`;
+      const tabId = String(reqUrl.searchParams.get('tabId') || '').trim().slice(0, 64);
+      const deviceId = String(reqUrl.searchParams.get('deviceId') || '').trim().slice(0, 64);
       return {
         ok: true,
         context: {
           room: auth.room,
           role: auth.role,
           user,
+          tabId,
+          deviceId,
           origin: buildRequestOrigin(req, host, httpServer.address()?.port || port),
         },
       };
     },
     onConnection(ws, _req, ctx) {
-      const { room, role, user, origin } = ctx;
+      const { room, role, user, tabId, deviceId, origin } = ctx;
       const engine = getOrCreateEngine(room);
+      if (tabId) {
+        for (const evictedCid of engine.evictClientsByTabId(tabId)) {
+          relayClients.delete(evictedCid);
+        }
+      }
       const clientId = `cli_${randomBytes(6).toString('hex')}`;
-      const client = engine.addClient({ clientId, user, role, ws });
+      const client = engine.addClient({ clientId, user, role, ws, tabId, deviceId });
 
       ws.send({
         type: 'welcome',
