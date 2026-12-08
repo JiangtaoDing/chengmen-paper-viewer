@@ -142,3 +142,16 @@ jobs:
             dist/SHA256SUMS.txt
             install.ps1
             install.sh
+
+      - name: Update rolling beta manifest pointer (prereleases only)
+        if: steps.meta.outputs.channel == 'beta'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: beta
+          name: "Chengmen Paper Viewer Beta Channel (Latest Prerelease)"
+          body: "Rolling beta channel manifest pointing to ${{ steps.meta.outputs.tag }}."
+          prerelease: true
+          make_latest: false
+          files: |
+            dist/manifest.json
+            dist/SHA256SUMS.txt

@@ -74,6 +74,8 @@ MAX_MANIFEST_BYTES = 512 * 1024  # 512 KiB
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB
 MAX_BACKUPS = 2
 DEFAULT_CHECK_INTERVAL_HOURS = 6
+FAIL_COOLDOWN_SEC = 600  # 10 min automatic-retry cooldown when offline
+DEFAULT_RELEASES_API_URL = f"https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=10"
 VALID_POLICIES = frozenset({"notify", "auto", "off"})
 VALID_CHANNELS = frozenset({"stable", "beta"})
 
@@ -246,6 +248,11 @@ def _atomic_write_bytes(dst: Path, data: bytes) -> None:
             tf.flush()
             try:
                 os.fsync(tf.fileno())
+            except OSError:
+                pass
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o755 if dst.suffix.lower() == ".sh" else 0o644)
             except OSError:
                 pass
         last_err: OSError | None = None
@@ -787,6 +794,7 @@ class PaperUpdater:
             "skipped_version": "",
             "last_checked_at": 0.0,
             "last_checked_iso": "",
+            "last_failed_at": 0.0,
             "last_error": "",
             "last_source_via_mirror": False,
             "latest_manifest": None,
@@ -811,6 +819,7 @@ class PaperUpdater:
                     "skipped_version",
                     "last_checked_at",
                     "last_checked_iso",
+                    "last_failed_at",
                     "last_error",
                     "last_source_via_mirror",
                     "latest_manifest",
@@ -869,8 +878,12 @@ class PaperUpdater:
     def _prune_old_backups(self) -> None:
         if not self.backups_dir.is_dir():
             return
-        dirs = [d for d in sorted(self.backups_dir.iterdir(), key=lambda p: p.name, reverse=True) if d.is_dir()]
-        for old in dirs[MAX_BACKUPS:]:
+        all_dirs = [d for d in sorted(self.backups_dir.iterdir(), key=lambda p: p.name, reverse=True) if d.is_dir()]
+        valid_dirs = [d for d in all_dirs if (d / "backup_meta.json").is_file()]
+        legacy_dirs = [d for d in all_dirs if not (d / "backup_meta.json").is_file()]
+        for old in valid_dirs[MAX_BACKUPS:]:
+            shutil.rmtree(old, ignore_errors=True)
+        for old in legacy_dirs[MAX_BACKUPS:]:
             shutil.rmtree(old, ignore_errors=True)
 
     def get_status(self) -> dict[str, Any]:
@@ -937,6 +950,9 @@ class PaperUpdater:
             if c != st["channel"]:
                 st["channel"] = c
                 st["last_checked_at"] = 0.0
+                st["last_failed_at"] = 0.0
+                st["last_error"] = ""
+                st["latest_manifest"] = None
         if mirror_url is not None:
             raw_m = str(mirror_url).strip()
             st["mirror_url"] = normalize_mirror_prefix(raw_m) if raw_m else ""
@@ -948,6 +964,51 @@ class PaperUpdater:
             st["pending_host_reload_notice"] = ""
         self.save_state(st)
         return self.get_status()
+
+    def _fetch_beta_manifest_via_releases_api(
+        self,
+        *,
+        mirror_prefix: str,
+        timeout: float,
+    ) -> tuple[dict[str, Any] | None, bool, str]:
+        """Fallback for beta channel when rolling `beta` tag is absent: inspect latest releases list."""
+        try:
+            raw = _fetch_bytes(
+                DEFAULT_RELEASES_API_URL,
+                timeout=timeout,
+                max_bytes=MAX_MANIFEST_BYTES,
+                extra_allowed_hosts=set(ALLOWED_DIRECT_HOSTS),
+            )
+            releases = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(releases, list):
+                return None, False, "Invalid GitHub releases API payload"
+        except Exception as exc:
+            return None, False, f"{DEFAULT_RELEASES_API_URL}: {exc}"
+
+        # Prefer newest prerelease with manifest.json, falling back to newest non-draft release
+        ordered = [r for r in releases if isinstance(r, dict) and not r.get("draft")]
+        ordered.sort(key=lambda r: (0 if r.get("prerelease") else 1))
+        last_err = "未找到包含 manifest.json 的预发版/正式版 Release"
+        for rel in ordered:
+            assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
+            for asset in assets:
+                if not isinstance(asset, dict) or asset.get("name") != "manifest.json":
+                    continue
+                dl_url = str(asset.get("browser_download_url") or "").strip()
+                if not dl_url:
+                    continue
+                cands, extra = _build_candidate_urls(
+                    dl_url,
+                    mirror_prefix=mirror_prefix,
+                    use_builtin_fallbacks=True,
+                )
+                for u, via_m in cands:
+                    try:
+                        b = _fetch_bytes(u, timeout=timeout, max_bytes=MAX_MANIFEST_BYTES, extra_allowed_hosts=extra)
+                        return validate_manifest(json.loads(b.decode("utf-8-sig"))), via_m, ""
+                    except Exception as exc:
+                        last_err = f"{u}: {exc}"
+        return None, False, last_err
 
     def check_for_updates(self, *, force: bool = False, timeout: float = 10.0) -> dict[str, Any]:
         st = self.load_state()
@@ -963,6 +1024,12 @@ class PaperUpdater:
         if not force and st["last_checked_at"] and (now - float(st["last_checked_at"])) < interval_sec:
             res = self.get_status()
             res["cached"] = True
+            return res
+
+        if not force and st.get("last_failed_at") and (now - float(st["last_failed_at"])) < FAIL_COOLDOWN_SEC:
+            res = self.get_status()
+            res["cached"] = True
+            res["cooldown"] = True
             return res
 
         manifest_url = self._resolve_manifest_url(st["channel"])
@@ -993,10 +1060,22 @@ class PaperUpdater:
                 last_err = f"{url}: {exc}"
                 continue
 
+        if fetched_manifest is None and st["channel"] == "beta" and not self._explicit_manifest_url:
+            fb_manifest, fb_mirror, fb_err = self._fetch_beta_manifest_via_releases_api(
+                mirror_prefix=st["mirror_url"],
+                timeout=timeout,
+            )
+            if fb_manifest is not None:
+                fetched_manifest = fb_manifest
+                used_mirror = fb_mirror
+            elif fb_err:
+                last_err = fb_err
+
         if fetched_manifest is not None:
             st["latest_manifest"] = fetched_manifest
             st["last_checked_at"] = now
             st["last_checked_iso"] = _now_iso()
+            st["last_failed_at"] = 0.0
             st["last_error"] = ""
             st["last_source_via_mirror"] = used_mirror
             self.save_state(st)
@@ -1005,7 +1084,7 @@ class PaperUpdater:
             return res
 
         st["last_error"] = last_err or "无法获取更新清单"
-        # Shorten retry window on failure (don't stamp full interval)
+        st["last_failed_at"] = now
         self.save_state(st)
         res = self.get_status()
         res["ok"] = False

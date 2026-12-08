@@ -340,10 +340,18 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
             "function isEditorIdleForAutoUpdate(",
             "async function triggerPostUpdateReload(",
             "/_chengmen_restart",
+            "info.instanceId === oldInstanceId",
+            "if (!window.__CHENGMEN_RPC_TOKEN__)",
         ):
             self.assertIn(marker, html)
         p3_idx = html.index("Phase 3: Multi-User Live OT")
         self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        # Sidecar server.mjs includes instanceId & forced stale worker recycle
+        srv_mjs_src = (REPO_ROOT / "sidecars" / "paper_viewer" / "server.mjs").read_text(encoding="utf-8")
+        self.assertIn("INSTANCE_ID", srv_mjs_src)
+        self.assertIn("workerNeedsRestart", srv_mjs_src)
+        self.assertIn("forceIfStale: true", srv_mjs_src)
 
         node_bin = shutil.which("node")
         if node_bin:
@@ -354,6 +362,133 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(chk_srv.returncode, 0, f"sidecar server.mjs syntax error:\n{chk_srv.stderr}")
+
+    def test_v101_bugfix_regressions(self) -> None:
+        # 1. P0 regression: install.ps1 & install.sh MUST have zero UTF-8 BOM and be pure ASCII
+        #    so `irm ... | iex` in Windows PowerShell 5.1 and `curl ... | bash` never break.
+        for name in ("install.ps1", "install.sh"):
+            raw_bytes = (REPO_ROOT / name).read_bytes()
+            self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), f"{name} must not have a UTF-8 BOM")
+            self.assertTrue(all(b < 128 for b in raw_bytes), f"{name} must remain pure ASCII")
+
+        if os.name == "nt" and shutil.which("powershell"):
+            ps_check = (
+                "$raw = [System.IO.File]::ReadAllText((Resolve-Path 'install.ps1'), [System.Text.Encoding]::ASCII); "
+                "$toks = $null; $errs = $null; "
+                "[void][System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$toks, [ref]$errs); "
+                "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+            )
+            p = subprocess.run(["powershell", "-NoProfile", "-Command", ps_check], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 0, f"install.ps1 ParseInput failed:\n{p.stdout}\n{p.stderr}")
+
+        # 2. Standalone --port 0 restart argument rewriting
+        self.assertEqual(
+            paper_viewer._rewrite_restart_args(["--pdf", "main.pdf", "--port", "0"], 54321),
+            ["--pdf", "main.pdf", "--port", "54321"],
+        )
+        self.assertEqual(
+            paper_viewer._rewrite_restart_args(["--pdf", "main.pdf", "--port=0"], 54321),
+            ["--pdf", "main.pdf", "--port=54321"],
+        )
+        self.assertEqual(
+            paper_viewer._rewrite_restart_args(["--pdf", "main.pdf"], 8788),
+            ["--pdf", "main.pdf", "--port", "8788"],
+        )
+
+        # 3. Channel switch clears stale cached manifest; offline failure cooldown throttles auto-retries;
+        #    backup pruning keeps rollbackable backup_meta.json dirs separate from legacy pre_install dirs.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plug = root / "plug"
+            data = root / "data"
+            _make_minimal_plugin_tree(plug, "1.0.0")
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=data, manifest_url="https://127.0.0.1:1/bad.json")
+
+            st = upd.load_state()
+            st["latest_manifest"] = {"version": "1.0.9"}
+            upd.save_state(st)
+            st_beta = upd.set_config(channel="beta")
+            self.assertIsNone(st_beta["manifest"])
+            self.assertEqual(st_beta["latest_version"], "")
+
+            # Failure cooldown test
+            with mock.patch.object(paper_updater, "_fetch_bytes", side_effect=OSError("offline")):
+                r_fail = upd.check_for_updates(force=True)
+                self.assertFalse(r_fail["ok"])
+                r_cool = upd.check_for_updates(force=False)
+                self.assertTrue(r_cool.get("cooldown"))
+                self.assertTrue(r_cool.get("cached"))
+
+            # Beta channel API fallback test
+            fake_beta_manifest = {
+                "schema_version": 1,
+                "plugin": "chengmen-paper-viewer",
+                "version": "1.1.0-beta.1",
+                "channel": "beta",
+                "asset": {
+                    "name": "chengmen-paper-viewer-v1.1.0-beta.1.zip",
+                    "url": "https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.0-beta.1/chengmen-paper-viewer-v1.1.0-beta.1.zip",
+                    "sha256": "a" * 64,
+                    "size": 1234,
+                },
+            }
+            fake_releases_api = [
+                {
+                    "tag_name": "v1.1.0-beta.1",
+                    "prerelease": True,
+                    "draft": False,
+                    "assets": [
+                        {
+                            "name": "manifest.json",
+                            "browser_download_url": "https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.0-beta.1/manifest.json",
+                        }
+                    ],
+                }
+            ]
+
+            def fake_fetch(url: str, **_kw) -> bytes:
+                if "/releases/download/beta/manifest.json" in url:
+                    raise OSError("404 Not Found")
+                if "api.github.com/repos/" in url:
+                    return json.dumps(fake_releases_api).encode("utf-8")
+                if "/v1.1.0-beta.1/manifest.json" in url:
+                    return json.dumps(fake_beta_manifest).encode("utf-8")
+                raise OSError(f"unexpected url: {url}")
+
+            upd_beta = paper_updater.PaperUpdater(plugin_root=plug, data_dir=data)
+            upd_beta.set_config(channel="beta")
+            with mock.patch.object(paper_updater, "_fetch_bytes", side_effect=fake_fetch):
+                r_beta = upd_beta.check_for_updates(force=True)
+            self.assertTrue(r_beta["ok"])
+            self.assertEqual(r_beta["latest_version"], "1.1.0-beta.1")
+            self.assertTrue(r_beta["update_available"])
+
+            # Legacy pre_install dirs MUST NOT crowd out valid backup_meta.json rollback backups
+            for name in ("z_pre_install_1", "z_pre_install_2", "z_pre_install_3"):
+                (upd.backups_dir / name).mkdir(parents=True, exist_ok=True)
+            for idx, vname in enumerate(("v0.9.0_20260101", "v1.0.0_20260102")):
+                d = upd.backups_dir / vname
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "backup_meta.json").write_text(
+                    json.dumps({"backup_id": vname, "from_version": f"1.0.{idx}", "backed_up_files": []}),
+                    encoding="utf-8",
+                )
+            upd._prune_old_backups()
+            self.assertEqual(len(upd.list_backups()), 2)
+
+        # 4. Pure version-bump + .py change must NOT trigger requires_host_reload; structural change MUST
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plug = root / "plug"
+            _make_minimal_plugin_tree(plug, "1.0.0")
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=root / "data")
+            h1 = upd._snapshot_host_config_hashes()
+            (plug / "plugin.json").write_text(json.dumps({"name": "chengmen-paper-viewer", "version": "1.0.1"}), encoding="utf-8")
+            h2 = upd._snapshot_host_config_hashes()
+            self.assertEqual(h1, h2, "Pure version bump must not trigger host reload")
+            (plug / "hooks.json").write_text('{"x": 1}', encoding="utf-8")
+            h3 = upd._snapshot_host_config_hashes()
+            self.assertNotEqual(h2, h3, "Changing hooks.json must trigger host reload")
 
 
 if __name__ == "__main__":

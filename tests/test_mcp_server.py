@@ -112,7 +112,9 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertTrue(set(pj.keys()).issubset(allowed), f"Disallowed keys: {set(pj.keys()) - allowed}")
         self.assertEqual(pj["name"], "chengmen-paper-viewer")
         self.assertEqual(pj["displayName"], "Chengmen Paper Viewer")
-        self.assertEqual(pj["version"], "1.0.0")
+        import paper_updater as pu
+        self.assertTrue(pu.is_valid_semver(pj["version"]))
+        self.assertEqual(mcp_server.SERVER_VERSION, pj["version"])
         self.assertEqual(pj["logo"], "assets/logo.svg")
         self.assertEqual(len(pj["suggestedPrompts"]), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in pj["suggestedPrompts"]))

@@ -1,12 +1,13 @@
-﻿<#
+<#
 .SYNOPSIS
-  Chengmen Paper Viewer — One-Click Windows Release Installer & Upgrader.
+  Chengmen Paper Viewer - One-Click Windows Release Installer & Upgrader.
 
 .DESCRIPTION
   Downloads the latest verified Release archive from GitHub Releases (with
   optional mirror acceleration), strictly verifies SHA-256 against manifest.json,
-  installs PyMuPDF if missing, backs up any previous installation, and installs
-  the plugin into ~/.gemini/config/plugins/chengmen-paper-viewer.
+  installs PyMuPDF if missing, backs up any previous installation with full
+  rollback metadata, cleans stale managed files, and installs the plugin into
+  ~/.gemini/config/plugins/chengmen-paper-viewer.
 
 .EXAMPLE
   irm https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/latest/download/install.ps1 | iex
@@ -158,7 +159,6 @@ try {
         throw "Refused to overwrite developer git/locked directory at $InstallDir. Use git pull or specify a different -InstallDir."
     }
 
-    # Backup existing installation if present
     $UnpackDir = Join-Path $TmpRoot "unpacked"
     Expand-Archive -LiteralPath $ZipFile -DestinationPath $UnpackDir -Force
     $SrcRoot = $UnpackDir
@@ -171,12 +171,67 @@ try {
         }
     }
 
+    # Collect new release relative paths
+    $NewRelSet = New-Object System.Collections.Generic.HashSet[string]
+    Get-ChildItem -LiteralPath $SrcRoot -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($SrcRoot.Length + 1).Replace("\", "/")
+        [void]$NewRelSet.Add($rel)
+    }
+
+    # Read old managed files (if upgrading an existing Release install)
+    $OldManaged = New-Object System.Collections.Generic.List[string]
+    $OldVer = ""
+    if (Test-Path (Join-Path $InstallDir "plugin.json")) {
+        try {
+            $oldPj = Get-Content -LiteralPath (Join-Path $InstallDir "plugin.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($oldPj.version) { $OldVer = [string]$oldPj.version }
+        } catch {}
+    }
+    $OldRfPath = Join-Path $InstallDir "release_files.json"
+    if (Test-Path -LiteralPath $OldRfPath) {
+        try {
+            $oldRf = Get-Content -LiteralPath $OldRfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($item in $oldRf.files) {
+                $p = if ($item.path) { [string]$item.path } else { [string]$item }
+                if ($p) { $OldManaged.Add($p.Replace("\", "/")) }
+            }
+        } catch {}
+    }
+
     Write-Host "[4/5] Installing to $InstallDir ..." -ForegroundColor Green
-    if (Test-Path $InstallDir) {
-        $BackupDir = Join-Path $DataDir ("updates\backups\pre_install_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
-        New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
-        Copy-Item -Path (Join-Path $InstallDir "*") -Destination $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "      Previous install backed up to $BackupDir" -ForegroundColor DarkGray
+    if ((Test-Path $InstallDir) -and $OldVer) {
+        $BackupId = "v${OldVer}_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+        $BackupDir = Join-Path $DataDir ("updates\backups\" + $BackupId)
+        $BackupFilesDir = Join-Path $BackupDir "files"
+        New-Item -ItemType Directory -Path $BackupFilesDir -Force | Out-Null
+        $BackedUp = New-Object System.Collections.Generic.List[string]
+        $ToBackup = New-Object System.Collections.Generic.HashSet[string]
+        foreach ($r in $NewRelSet) { [void]$ToBackup.Add($r) }
+        foreach ($r in $OldManaged) { [void]$ToBackup.Add($r) }
+        foreach ($r in $ToBackup) {
+            $srcOld = Join-Path $InstallDir ($r.Replace("/", "\"))
+            if (Test-Path -LiteralPath $srcOld -PathType Leaf) {
+                $dstBk = Join-Path $BackupFilesDir ($r.Replace("/", "\"))
+                $bkParent = Split-Path $dstBk -Parent
+                if (-not (Test-Path -LiteralPath $bkParent)) { New-Item -ItemType Directory -Path $bkParent -Force | Out-Null }
+                Copy-Item -LiteralPath $srcOld -Destination $dstBk -Force
+                $BackedUp.Add($r)
+            }
+        }
+        $AddedOnly = New-Object System.Collections.Generic.List[string]
+        foreach ($r in $NewRelSet) {
+            if (-not $BackedUp.Contains($r)) { $AddedOnly.Add($r) }
+        }
+        $BackupMeta = @{
+            backup_id = $BackupId
+            from_version = $OldVer
+            to_version = $Ver
+            created_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            backed_up_files = $BackedUp
+            added_files = $AddedOnly
+        }
+        $BackupMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BackupDir "backup_meta.json") -Encoding UTF8
+        Write-Host "      Previous v$OldVer backed up to $BackupDir" -ForegroundColor DarkGray
     } else {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
@@ -184,6 +239,16 @@ try {
     # Copy all release files cleanly
     Get-ChildItem -LiteralPath $SrcRoot -Force | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Recurse -Force
+    }
+
+    # Clean stale managed files removed in the new release
+    foreach ($r in $OldManaged) {
+        if (-not $NewRelSet.Contains($r) -and $r -ne ".chengmen_install.json") {
+            $stalePath = Join-Path $InstallDir ($r.Replace("/", "\"))
+            if (Test-Path -LiteralPath $stalePath -PathType Leaf) {
+                Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 
     # Stamp install metadata for automatic updater

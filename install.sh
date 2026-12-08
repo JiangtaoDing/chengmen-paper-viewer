@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Chengmen Paper Viewer — One-Click macOS / Linux Release Installer & Upgrader.
+# Chengmen Paper Viewer - One-Click macOS / Linux Release Installer & Upgrader.
 #
 # Usage:
 #   curl -fsSL https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/latest/download/install.sh | bash
@@ -176,14 +176,69 @@ try:
         else:
             raise SystemExit("Archive missing plugin.json")
 
+    new_rels = sorted(
+        p.relative_to(src_root).as_posix()
+        for p in src_root.rglob("*")
+        if p.is_file()
+    )
+    new_rel_set = set(new_rels)
+
+    old_ver = ""
+    old_pj = install_dir / "plugin.json"
+    if old_pj.is_file():
+        try:
+            old_ver = str(json.loads(old_pj.read_text(encoding="utf-8-sig")).get("version") or "").strip()
+        except Exception:
+            old_ver = ""
+
+    old_managed = []
+    old_rf = install_dir / "release_files.json"
+    if old_rf.is_file():
+        try:
+            raw_rf = json.loads(old_rf.read_text(encoding="utf-8-sig"))
+            for item in (raw_rf.get("files") if isinstance(raw_rf, dict) else raw_rf) or []:
+                rp = (item.get("path") if isinstance(item, dict) else str(item)).replace("\\", "/").strip("/")
+                if rp:
+                    old_managed.append(rp)
+        except Exception:
+            pass
+
     print(f"[4/5] Installing to {install_dir} ...")
-    if install_dir.exists():
-        bdir = data_dir / "updates" / "backups" / f"pre_install_{time.strftime('%Y%m%d_%H%M%S')}"
-        bdir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(install_dir, bdir / "files", dirs_exist_ok=True)
-        print(f"      Previous install backed up to {bdir}")
+    if install_dir.exists() and old_ver:
+        backup_id = f"v{old_ver}_{time.strftime('%Y%m%d_%H%M%S')}"
+        bdir = data_dir / "updates" / "backups" / backup_id
+        bfiles = bdir / "files"
+        bfiles.mkdir(parents=True, exist_ok=True)
+        backed_up = []
+        for rel in sorted(new_rel_set | set(old_managed)):
+            src_old = install_dir / rel
+            if src_old.is_file():
+                dst_bk = bfiles / rel
+                dst_bk.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_old, dst_bk)
+                backed_up.append(rel)
+        backed_set = set(backed_up)
+        bmeta = {
+            "backup_id": backup_id,
+            "from_version": old_ver,
+            "to_version": ver,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "backed_up_files": backed_up,
+            "added_files": sorted(r for r in new_rels if r not in backed_set),
+        }
+        (bdir / "backup_meta.json").write_text(json.dumps(bmeta, indent=2) + "\n", encoding="utf-8")
+        print(f"      Previous v{old_ver} backed up to {bdir}")
     install_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src_root, install_dir, dirs_exist_ok=True)
+
+    for rel in old_managed:
+        if rel not in new_rel_set and rel != ".chengmen_install.json":
+            stale_fp = install_dir / rel
+            if stale_fp.is_file():
+                try:
+                    stale_fp.unlink()
+                except OSError:
+                    pass
 
     for sh_f in install_dir.glob("*.sh"):
         sh_f.chmod(0o755)

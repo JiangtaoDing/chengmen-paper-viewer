@@ -48,6 +48,7 @@ const UI_TOKEN = (
   ''
 ).trim();
 const RPC_TOKEN = randomBytes(24).toString('hex');
+const INSTANCE_ID = randomBytes(8).toString('hex');
 
 function resolvePythonExe() {
   if (process.env.CHENGMEN_PYTHON && process.env.CHENGMEN_PYTHON.trim()) {
@@ -179,8 +180,21 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
 
 let pyProc = null;
 let pyProcCodeMtime = 0;
+let workerNeedsRestart = false;
 let nextRpcId = 1;
 const pendingRpc = new Map();
+
+function recyclePythonWorkerIfIdle() {
+  if (!workerNeedsRestart || !pyProc || pyProc.killed || pyProc.exitCode !== null) return;
+  if (pendingRpc.size > 0) return;
+  try {
+    pyProc.kill();
+  } catch {
+    // ignore
+  }
+  pyProc = null;
+  workerNeedsRestart = false;
+}
 
 function getWorkerCodeMtime() {
   let m = 0;
@@ -194,10 +208,11 @@ function getWorkerCodeMtime() {
   return m;
 }
 
-function ensurePythonWorker() {
+function ensurePythonWorker({ forceIfStale = false } = {}) {
   const curMtime = getWorkerCodeMtime();
+  const isStale = workerNeedsRestart || curMtime > pyProcCodeMtime;
   if (pyProc && !pyProc.killed && pyProc.exitCode === null) {
-    if (curMtime <= pyProcCodeMtime || pendingRpc.size > 0) {
+    if (!isStale || (!forceIfStale && pendingRpc.size > 0)) {
       return pyProc;
     }
     try {
@@ -207,6 +222,7 @@ function ensurePythonWorker() {
     }
     pyProc = null;
   }
+  workerNeedsRestart = false;
   pyProcCodeMtime = curMtime;
   const child = spawn(
     PYTHON_EXE,
@@ -260,11 +276,11 @@ function ensurePythonWorker() {
   return child;
 }
 
-function callMcpRpc(method, params = {}, timeoutMs = 65000) {
+function callMcpRpc(method, params = {}, timeoutMs = 65000, { forceIfStale = false } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = ensurePythonWorker();
+      child = ensurePythonWorker({ forceIfStale });
     } catch (err) {
       reject(err);
       return;
@@ -380,6 +396,7 @@ const server = createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true,
       version: readPluginVersion(),
+      instanceId: INSTANCE_ID,
       python: PYTHON_EXE,
       dataDir: DATA_DIR,
       mcpServerExists: existsSync(MCP_SERVER_PY),
@@ -393,7 +410,7 @@ const server = createServer(async (req, res) => {
       sendJson(res, 403, { error: { code: 403, message: 'Forbidden: invalid X-Chengmen-Token' } });
       return;
     }
-    sendJson(res, 200, { ok: true, restarting: true, version: readPluginVersion() });
+    sendJson(res, 200, { ok: true, restarting: true, version: readPluginVersion(), instanceId: INSTANCE_ID });
     setTimeout(() => {
       try {
         shutdown();
@@ -429,6 +446,14 @@ const server = createServer(async (req, res) => {
         name: body.name,
         arguments: body.arguments && typeof body.arguments === 'object' ? body.arguments : {},
       }, rpcTimeout);
+      if (body.name === 'app_updater') {
+        const act = String(body.arguments?.action || '').toLowerCase();
+        const sc = rpcResp?.result?.structuredContent;
+        if ((act === 'apply' || act === 'rollback') && sc && sc.ok && !sc.already_latest) {
+          workerNeedsRestart = true;
+          setTimeout(recyclePythonWorkerIfIdle, 20);
+        }
+      }
       sendJson(res, 200, rpcResp);
     } catch (err) {
       sendJson(res, 500, { error: { code: 500, message: String(err?.message || err) } });
@@ -484,7 +509,7 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/ui.html')) {
     try {
-      const rpcResp = await callMcpRpc('resources/read', { uri: 'ui://chengmen/viewer.html' }, 15000);
+      const rpcResp = await callMcpRpc('resources/read', { uri: 'ui://chengmen/viewer.html' }, 15000, { forceIfStale: true });
       const rawHtml = rpcResp?.result?.contents?.[0]?.text || '';
       if (!rawHtml) {
         throw new Error('Empty viewer HTML returned by mcp_server.py');

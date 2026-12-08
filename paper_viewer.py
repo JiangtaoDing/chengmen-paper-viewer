@@ -65,6 +65,34 @@ MAX_POST_BODY_BYTES: int = 8 * 1024 * 1024  # 8 MiB (supports full .tex manuscri
 SESSION_TOKEN: str = secrets.token_urlsafe(32)
 _HTTP_SERVER_REF: Any = None
 _HTTP_UPDATER_INSTANCE: Any = None
+_STANDALONE_INSTANCE_ID: str = secrets.token_hex(8)
+
+
+def _rewrite_restart_args(raw_argv: list[str], bound_port: int) -> list[str]:
+    """Preserve CLI args across standalone restart while replacing --port 0 with the actual bound port."""
+    out: list[str] = []
+    i = 0
+    replaced = False
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--port" and i + 1 < len(raw_argv):
+            val = raw_argv[i + 1].strip()
+            out.append("--port")
+            out.append(str(bound_port) if val == "0" else val)
+            replaced = True
+            i += 2
+            continue
+        if tok.startswith("--port="):
+            val = tok.split("=", 1)[1].strip()
+            out.append(f"--port={bound_port}" if val == "0" else tok)
+            replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced and bound_port:
+        out.extend(["--port", str(bound_port)])
+    return out
 
 
 def _get_http_updater():
@@ -17095,6 +17123,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (lockPopover) lockPopover.classList.remove('open');
         const cp = document.getElementById('collabPopover');
         if (cp) cp.classList.remove('open');
+        const up = document.getElementById('updPopover');
+        if (up) up.classList.remove('open');
         const opening = !gitPopover.classList.contains('open');
         gitPopover.classList.toggle('open', opening);
         if (opening) {
@@ -17194,6 +17224,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (gitPopover) gitPopover.classList.remove('open');
         const cp = document.getElementById('collabPopover');
         if (cp) cp.classList.remove('open');
+        const up = document.getElementById('updPopover');
+        if (up) up.classList.remove('open');
         lockPopover.classList.toggle('open');
         if (lockPopover.classList.contains('open')) {
           renderLockControls();
@@ -19018,6 +19050,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         e.stopPropagation();
         if (gitPopover) gitPopover.classList.remove('open');
         if (lockPopover) lockPopover.classList.remove('open');
+        const up = document.getElementById('updPopover');
+        if (up) up.classList.remove('open');
         const opening = !collabPopover.classList.contains('open');
         collabPopover.classList.toggle('open', opening);
         if (opening) {
@@ -19755,16 +19789,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       return true;
     }
 
-    async function waitForServerVersionReady(healthUrl, expectedVer, maxAttempts = 28) {
+    async function waitForServerVersionReady(healthUrl, expectedVer, oldInstanceId = '', maxAttempts = 28) {
       for (let i = 0; i < maxAttempts; i += 1) {
         await new Promise((r) => setTimeout(r, 450));
         try {
           const resp = await fetch(healthUrl, { cache: 'no-store' });
           if (!resp.ok) continue;
           const info = await resp.json().catch(() => null);
-          if (info && info.ok && (!expectedVer || !info.version || info.version === expectedVer)) {
-            return true;
-          }
+          if (!info || !info.ok) continue;
+          if (oldInstanceId && (!info.instanceId || info.instanceId === oldInstanceId)) continue;
+          if (expectedVer && info.version && info.version !== expectedVer) continue;
+          return true;
         } catch (_) {
           // Server is restarting; keep polling
         }
@@ -19776,10 +19811,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const targetVer = String((res && res.new_version) || '').trim();
       const verb = targetVer ? `v${targetVer}` : '新版本';
       if (IS_MCP_APP) {
-        if (res && res.server_mjs_changed && window.__CHENGMEN_RPC_TOKEN__) {
+        if (!window.__CHENGMEN_RPC_TOKEN__) {
+          // Pure SEP-1865 MCP App iframe (non-Sidecar): avoid blank reload; instruct host reopen
+          if (res && res.status) renderUpdaterUi(res.status);
+          showToast(`✅ 已更新至 ${verb}！请关闭并重新打开阅读器面板（或在插件页开关一次）以加载新版本。`);
+          return;
+        }
+        if (res && res.server_mjs_changed) {
           showToast(`✅ 已切换至 ${verb}，正在平滑重启 Sidecar...`);
+          let oldInstanceId = '';
           try {
-            await fetch('/_chengmen_restart', {
+            const rResp = await fetch('/_chengmen_restart', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -19787,8 +19829,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               },
               body: '{}',
             });
+            const rData = await rResp.json().catch(() => null);
+            if (rData && rData.instanceId) oldInstanceId = String(rData.instanceId);
           } catch (_) {}
-          await waitForServerVersionReady('/healthz', targetVer, 28);
+          await waitForServerVersionReady('/healthz', targetVer, oldInstanceId, 30);
           window.location.reload();
           return;
         }
@@ -19797,8 +19841,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       showToast(`✅ 已切换至 ${verb}，正在重启本地服务...`);
+      let oldInstanceId = '';
       try {
-        await fetch('/api/restart', {
+        const rResp = await fetch('/api/restart', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -19806,7 +19851,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           },
           body: '{}',
         });
-        await waitForServerVersionReady('/api/healthz', targetVer, 28);
+        const rData = await rResp.json().catch(() => null);
+        if (rData && rData.instanceId) oldInstanceId = String(rData.instanceId);
+        await waitForServerVersionReady('/api/healthz', targetVer, oldInstanceId, 30);
       } catch (_) {}
       window.location.reload();
     }
@@ -20361,7 +20408,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, data)
             elif parsed.path == "/api/healthz":
                 ver = paper_updater.get_local_version() if paper_updater is not None else "0.0.0"
-                self._send_json(200, {"ok": True, "version": ver, "mode": "standalone"})
+                self._send_json(200, {"ok": True, "version": ver, "instanceId": _STANDALONE_INSTANCE_ID, "mode": "standalone"})
             elif parsed.path == "/api/update":
                 upd = _get_http_updater()
                 act = qs.get("action", ["status"])[0].strip().lower()
@@ -20697,20 +20744,23 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"ok": False, "error": "Standalone restart unavailable in embedded server"})
                     return
                 ver = paper_updater.get_local_version() if paper_updater is not None else "0.0.0"
-                self._send_json(200, {"ok": True, "restarting": True, "version": ver})
+                self._send_json(200, {"ok": True, "restarting": True, "version": ver, "instanceId": _STANDALONE_INSTANCE_ID})
 
                 def _do_standalone_restart() -> None:
                     time.sleep(0.35)
                     srv_ref = _HTTP_SERVER_REF
+                    bound_port = PORT
                     try:
                         if srv_ref is not None:
+                            bound_port = int(srv_ref.server_address[1]) or PORT
                             srv_ref.shutdown()
                             srv_ref.server_close()
                     except Exception:
                         pass
                     try:
                         script_path = str(Path(__file__).resolve())
-                        cmd = [sys.executable, script_path, *sys.argv[1:]]
+                        restart_args = _rewrite_restart_args(list(sys.argv[1:]), bound_port)
+                        cmd = [sys.executable, script_path, *restart_args]
                         if os.name == "nt":
                             subprocess.Popen(cmd, close_fds=True)
                             os._exit(0)
