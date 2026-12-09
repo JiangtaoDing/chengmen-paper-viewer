@@ -122,6 +122,7 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --toolbar: #25282e;
       --panel: #202228;
       --card: #282b33;
+      --cm-popover-bg: #252830;
       --popover-bg: #252830;
       --card-hover: #2f333d;
       --card-active: #2a354a;
@@ -155,6 +156,7 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --toolbar: #ffffff;
       --panel: #f8f9fb;
       --card: #ffffff;
+      --cm-popover-bg: #ffffff;
       --popover-bg: #ffffff;
       --card-hover: #eef2f7;
       --card-active: rgba(37, 99, 235, 0.10);
@@ -265,13 +267,23 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
     if (s) console.error('[chengmen-sidecar][py]', s);
   });
 
-  child.on('exit', (code, sig) => {
-    if (pyProc === child) pyProc = null;
+  const rejectPendingForChild = (err) => {
     for (const [id, entry] of pendingRpc.entries()) {
+      if (entry.child !== child) continue;
       pendingRpc.delete(id);
       clearTimeout(entry.timer);
-      entry.reject(new Error(`mcp_server.py exited (code=${code}, sig=${sig})`));
+      entry.reject(err);
     }
+  };
+
+  child.on('error', (err) => {
+    if (pyProc === child) pyProc = null;
+    rejectPendingForChild(new Error(`mcp_server.py spawn error: ${err?.message || err}`));
+  });
+
+  child.on('exit', (code, sig) => {
+    if (pyProc === child) pyProc = null;
+    rejectPendingForChild(new Error(`mcp_server.py exited (code=${code}, sig=${sig})`));
   });
 
   pyProc = child;
@@ -293,7 +305,7 @@ function callMcpRpc(method, params = {}, timeoutMs = 65000, { forceIfStale = fal
       reject(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    pendingRpc.set(id, { resolve, reject, timer });
+    pendingRpc.set(id, { resolve, reject, timer, child });
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
     child.stdin.write(payload, 'utf-8', (err) => {
       if (err) {
@@ -516,7 +528,7 @@ const server = createServer(async (req, res) => {
       if (!rawHtml) {
         throw new Error('Empty viewer HTML returned by mcp_server.py');
       }
-      const html = rawHtml.replace('<meta charset="UTF-8" />', `<meta charset="UTF-8" />\n  ${HEAD_SHIELD_INJECT}`);
+      const html = rawHtml.replace('<meta charset="UTF-8" />', () => `<meta charset="UTF-8" />\n  ${HEAD_SHIELD_INJECT}`);
       const buf = Buffer.from(html, 'utf-8');
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',

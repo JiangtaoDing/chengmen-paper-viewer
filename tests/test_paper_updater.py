@@ -490,6 +490,97 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
             h3 = upd._snapshot_host_config_hashes()
             self.assertNotEqual(h2, h3, "Changing hooks.json must trigger host reload")
 
+    def test_v103_crlf_normalization_http_update_routes_and_ps1_upgrade_no_nesting(self) -> None:
+        # 1. CRLF vs LF text files must NOT falsely trigger pip_required / requires_host_reload / server_mjs_changed
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f_lf = root / "req_lf.txt"
+            f_crlf = root / "req_crlf.txt"
+            f_lf.write_bytes(b"pymupdf>=1.24.0,<2.0\n# comment\n")
+            f_crlf.write_bytes(b"pymupdf>=1.24.0,<2.0\r\n# comment\r\n")
+            self.assertEqual(
+                paper_updater.sha256_text_normalized(f_lf),
+                paper_updater.sha256_text_normalized(f_crlf),
+            )
+            plug = root / "plug"
+            _make_minimal_plugin_tree(plug, "1.0.2")
+            (plug / "rules").mkdir(parents=True, exist_ok=True)
+            (plug / "rules" / "AGENTS.md").write_bytes(b"line1\r\nline2\r\n")
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=root / "data")
+            h_crlf = upd._snapshot_host_config_hashes()
+            (plug / "rules" / "AGENTS.md").write_bytes(b"line1\nline2\n")
+            h_lf = upd._snapshot_host_config_hashes()
+            self.assertEqual(h_crlf, h_lf, "CRLF vs LF in rules/AGENTS.md must not trigger requires_host_reload")
+
+        # 2. Standalone HTTP ViewerHandler.do_POST must allow /api/update and /api/restart (not 404!)
+        pv_src = (REPO_ROOT / "paper_viewer.py").read_text(encoding="utf-8")
+        m_post = pv_src.find("def do_POST(self):")
+        self.assertGreater(m_post, 0)
+        allow_snip = pv_src[m_post:m_post + 450]
+        self.assertIn('"/api/update"', allow_snip)
+        self.assertIn('"/api/restart"', allow_snip)
+
+        # 3. Real Windows PowerShell 5.1 install.ps1 upgrade over an existing directory must overwrite
+        #    subdirectories cleanly without creating nested sidecars/sidecars folders!
+        if os.name == "nt" and shutil.which("powershell"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                install_dir = root / "existing_plugin"
+                src_v110 = root / "src_v110"
+                dist_dir = root / "dist"
+                _make_minimal_plugin_tree(install_dir, "1.0.0", server_mjs_extra="// OLD_SERVER_V100")
+                _make_minimal_plugin_tree(src_v110, "1.1.0", server_mjs_extra="// NEW_SERVER_V110")
+
+                dist_dir.mkdir(parents=True, exist_ok=True)
+                handler = functools.partial(_QuietStaticHandler, directory=str(dist_dir))
+                httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    base_url = f"http://127.0.0.1:{port}"
+                    build_release.build_release(
+                        repo_root=src_v110,
+                        out_dir=dist_dir,
+                        tag="v1.1.0",
+                        download_base_url=base_url,
+                    )
+                    # Copy install.ps1 and point ManifestUrl to local HTTP test server
+                    test_ps1 = root / "install_test.ps1"
+                    ps1_txt = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+                    ps1_txt = ps1_txt.replace(
+                        'https://github.com/$Repo/releases/latest/download/manifest.json',
+                        f'{base_url}/manifest.json',
+                    )
+                    test_ps1.write_text(ps1_txt, encoding="ascii")
+                    proc = subprocess.run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            str(test_ps1),
+                            "-InstallDir",
+                            str(install_dir),
+                            "-SkipPip",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"install.ps1 upgrade failed:\n{proc.stdout}\n{proc.stderr}")
+                    self.assertEqual(paper_updater.get_local_version(install_dir), "1.1.0")
+                    live_srv = (install_dir / "sidecars" / "paper_viewer" / "server.mjs").read_text(encoding="utf-8")
+                    self.assertIn("NEW_SERVER_V110", live_srv, "Subdirectory server.mjs was NOT updated!")
+                    self.assertFalse(
+                        (install_dir / "sidecars" / "sidecars").exists(),
+                        "install.ps1 created nested sidecars/sidecars directory!",
+                    )
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

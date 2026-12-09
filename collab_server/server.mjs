@@ -41,8 +41,28 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
 const MCP_SERVER_PY = join(PLUGIN_ROOT, 'mcp_server.py');
 const PAPER_VIEWER_PY = join(PLUGIN_ROOT, 'paper_viewer.py');
+const PAPER_LOCK_PY = join(PLUGIN_ROOT, 'paper_lock.py');
 const PAPER_COLLAB_PY = join(PLUGIN_ROOT, 'paper_collab.py');
+const VENUE_REFS_PY = join(PLUGIN_ROOT, 'venue_refs.py');
+const PAPER_UPDATER_PY = join(PLUGIN_ROOT, 'paper_updater.py');
 const COLLAB_BRIDGE_JS = join(__dirname, 'collab_bridge.js');
+
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function normalizeRunBibtexParam(val, defaultVal = 'auto') {
+  if (val === undefined || val === null || val === '') return defaultVal;
+  if (val === true || val === 'true') return true;
+  if (val === false || val === 'false') return false;
+  if (String(val).trim().toLowerCase() === 'auto') return 'auto';
+  return defaultVal;
+}
 
 // Suppress EPIPE when detached collab_server outlives its launching Python worker during hot-reload.
 if (process.stdout && typeof process.stdout.on === 'function') {
@@ -222,7 +242,7 @@ class PythonMcpWorker {
 
   _pySourceMtime() {
     let mt = 0;
-    for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_COLLAB_PY]) {
+    for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY, PAPER_UPDATER_PY, COLLAB_BRIDGE_JS]) {
       try {
         const cur = statSync(p).mtimeMs;
         if (cur > mt) mt = cur;
@@ -283,13 +303,23 @@ class PythonMcpWorker {
       if (s) console.error('[chengmen-collab][py]', s);
     });
 
-    child.on('exit', (code, sig) => {
-      if (this.proc === child) this.proc = null;
+    const rejectForChild = (err) => {
       for (const [id, entry] of this.pending.entries()) {
+        if (entry.child !== child) continue;
         this.pending.delete(id);
         clearTimeout(entry.timer);
-        entry.reject(new Error(`mcp_server.py exited (code=${code}, sig=${sig})`));
+        entry.reject(err);
       }
+    };
+
+    child.on('error', (err) => {
+      if (this.proc === child) this.proc = null;
+      rejectForChild(new Error(`mcp_server.py spawn error: ${err?.message || err}`));
+    });
+
+    child.on('exit', (code, sig) => {
+      if (this.proc === child) this.proc = null;
+      rejectForChild(new Error(`mcp_server.py exited (code=${code}, sig=${sig})`));
     });
 
     this.proc = child;
@@ -310,7 +340,7 @@ class PythonMcpWorker {
         this.pending.delete(id);
         rejectRpc(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(id, { resolve: resolveRpc, reject: rejectRpc, timer });
+      this.pending.set(id, { resolve: resolveRpc, reject: rejectRpc, timer, child });
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
       child.stdin.write(payload, 'utf-8', (err) => {
         if (err) {
@@ -692,7 +722,7 @@ export async function startCollabServer({
       if (!auth.ok) {
         if (req.method === 'GET' && (subPath === '/' || subPath === '')) {
           res.writeHead(auth.status, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>访问受限</title></head><body style="font-family:system-ui;background:#181a20;color:#eaecef;padding:40px"><h2>无法进入协同房间</h2><p>${auth.error}</p></body></html>`);
+          res.end(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>访问受限</title></head><body style="font-family:system-ui;background:#181a20;color:#eaecef;padding:40px"><h2>无法进入协同房间</h2><p>${escapeHtml(auth.error)}</p></body></html>`);
         } else {
           sendJson(res, auth.status, { ok: false, error: { code: auth.status, message: auth.error } });
         }
@@ -720,7 +750,7 @@ export async function startCollabServer({
             inviteLinks: registry.buildInviteLinks(room, origin, role),
           };
           const injectScript = `<script>window.__CHENGMEN_COLLAB__ = ${JSON.stringify(collabConfig).replace(/</g, '\\u003c')};</script>`;
-          const html = rawHtml.replace('<meta charset="UTF-8" />', `<meta charset="UTF-8" />\n  ${injectScript}`);
+          const html = rawHtml.replace('<meta charset="UTF-8" />', () => `<meta charset="UTF-8" />\n  ${injectScript}`);
           const buf = Buffer.from(html, 'utf-8');
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
@@ -904,8 +934,13 @@ export async function startCollabServer({
             return;
           }
           if (action === 'commit') {
+            const rawExpRev = data.expected_rev;
+            const expectedRev = (rawExpRev !== undefined && rawExpRev !== null && rawExpRev !== '' && Number.isInteger(Number(rawExpRev)))
+              ? Number(rawExpRev)
+              : null;
             const commitRes = engine.commitDraft(user, relPath, {
               mergedContent: typeof data.merged_content === 'string' ? data.merged_content : null,
+              expectedRev,
               clientId: String(data.client_id || 'draft-merge'),
               user,
             });
@@ -940,7 +975,7 @@ export async function startCollabServer({
               userKey: user,
               overlayMap: overlay,
               engine: String(data.engine || 'pdflatex'),
-              runBibtex: data.run_bibtex === true || data.run_bibtex === 'true',
+              runBibtex: normalizeRunBibtexParam(data.run_bibtex, 'auto'),
               sandboxMode,
               dockerImage,
             });
@@ -986,9 +1021,14 @@ export async function startCollabServer({
           return;
         }
         try {
+          const svgArgs = { pdf_path: previewPdf, page_idx: pageIdx };
+          const chunkIdxRaw = reqUrl.searchParams.get('chunk_idx');
+          const chunkIdRaw = reqUrl.searchParams.get('chunk_id');
+          if (chunkIdxRaw !== null && /^\d+$/.test(chunkIdxRaw)) svgArgs.chunk_idx = parseInt(chunkIdxRaw, 10);
+          if (chunkIdRaw) svgArgs.chunk_id = chunkIdRaw;
           const svgResp = await worker.call('tools/call', {
             name: 'app_get_page_svg',
-            arguments: { pdf_path: previewPdf, page_idx: pageIdx },
+            arguments: svgArgs,
           }, 30000);
           sendJson(res, 200, svgResp?.result?.structuredContent || {});
         } catch (err) {
@@ -1070,6 +1110,10 @@ export async function startCollabServer({
                   sendJson(res, 409, saveSc);
                   return;
                 }
+                if (!saveSc || !saveSc.ok) {
+                  sendJson(res, 400, saveSc || { ok: false, error: '保存源文件失败，已中止编译' });
+                  return;
+                }
                 if (saveSc && saveSc.ok) {
                   const rel = data.tex_rel || rootTexName;
                   try {
@@ -1090,7 +1134,7 @@ export async function startCollabServer({
                   userKey: user,
                   overlayMap: overlay,
                   engine: String(data.engine || 'auto'),
-                  runBibtex: data.run_bibtex === true || data.run_bibtex === 'true',
+                  runBibtex: normalizeRunBibtexParam(data.run_bibtex, 'auto'),
                   cleanCache: Boolean(data.clean_cache),
                   sandboxMode,
                   dockerImage,
@@ -1151,9 +1195,14 @@ export async function startCollabServer({
           return;
         }
         try {
+          const svgArgs = { pdf_path: userPdf, page_idx: pageIdx };
+          const chunkIdxRaw = reqUrl.searchParams.get('chunk_idx');
+          const chunkIdRaw = reqUrl.searchParams.get('chunk_id');
+          if (chunkIdxRaw !== null && /^\d+$/.test(chunkIdxRaw)) svgArgs.chunk_idx = parseInt(chunkIdxRaw, 10);
+          if (chunkIdRaw) svgArgs.chunk_id = chunkIdRaw;
           const svgResp = await worker.call('tools/call', {
             name: 'app_get_page_svg',
-            arguments: { pdf_path: userPdf, page_idx: pageIdx },
+            arguments: svgArgs,
           }, 30000);
           sendJson(res, 200, svgResp?.result?.structuredContent || {});
         } catch (err) {
@@ -1237,8 +1286,8 @@ export async function startCollabServer({
             return;
           }
 
-          // Flush OT edits before reading/compiling/diffing/git-syncing
-          if (['app_compile_tex', 'app_git_sync', 'app_git_history', 'app_build_diff_pdf', 'app_get_tex', 'app_edits'].includes(toolName)) {
+          // Flush OT edits before reading/saving/compiling/diffing/git-syncing
+          if (['app_save_tex', 'app_compile_tex', 'app_git_sync', 'app_git_history', 'app_build_diff_pdf', 'app_get_tex', 'app_edits'].includes(toolName)) {
             engine.flushAll();
           }
 
@@ -1246,6 +1295,8 @@ export async function startCollabServer({
           if (toolName === 'app_compile_tex') {
             const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
             const actor = String(body.user || body.author || headerUser || role || 'Collaborator').trim();
+            let savedMeta = null;
+            let syncedRev = null;
             if (typeof check.scopedArgs.content === 'string') {
               const saveResp = await worker.call('tools/call', {
                 name: 'app_save_tex',
@@ -1262,11 +1313,20 @@ export async function startCollabServer({
                 sendJson(res, 200, { jsonrpc: '2.0', result: { structuredContent: saveSc } });
                 return;
               }
+              if (!saveSc || !saveSc.ok) {
+                sendJson(res, 200, {
+                  jsonrpc: '2.0',
+                  result: { structuredContent: saveSc || { ok: false, error: '保存源文件失败，已中止编译' } },
+                });
+                return;
+              }
+              savedMeta = saveSc;
               if (saveSc && saveSc.ok) {
                 const rel = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
                 try {
                   const synced = engine.syncDocFromDisk(rel, { user: actor });
                   if (synced) {
+                    syncedRev = synced.rev;
                     engine.broadcast({ type: 'doc_sync', file: rel, rev: synced.rev, content: synced.content, reason: `${actor} 保存了源文件` });
                     engine.broadcast({ type: 'edits_updated', file: rel, edits: engine.getEditsSummary() });
                   }
@@ -1281,11 +1341,20 @@ export async function startCollabServer({
                 rootTexName,
                 userKey: actor,
                 engine: String(check.scopedArgs.engine || 'auto'),
-                runBibtex: check.scopedArgs.run_bibtex === true || check.scopedArgs.run_bibtex === 'true',
+                runBibtex: normalizeRunBibtexParam(check.scopedArgs.run_bibtex, 'auto'),
                 sandboxMode,
                 dockerImage,
               }),
             );
+            if (savedMeta) {
+              compiled.saved = true;
+              compiled.tex_mtime = savedMeta.mtime;
+              compiled.tex_mtime_str = savedMeta.mtime_str;
+              if (savedMeta.spans) compiled.spans = savedMeta.spans;
+              if (savedMeta.item_files) compiled.item_files = savedMeta.item_files;
+              if (savedMeta.tex_files) compiled.tex_files = savedMeta.tex_files;
+              if (syncedRev !== null) compiled.collab_rev = syncedRev;
+            }
             if (compiled.ok && compiled.pdf_path) {
               try {
                 const metaResp = await worker.call('tools/call', {
@@ -1323,9 +1392,11 @@ export async function startCollabServer({
           if (toolName === 'app_save_tex' && sc && sc.ok) {
             const rel = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
             try {
-              const actor = String(body.author || role || 'Editor').trim();
+              const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
+              const actor = String(body.user || body.author || headerUser || role || 'Editor').trim();
               const synced = engine.syncDocFromDisk(rel, { user: actor });
               if (synced) {
+                sc.collab_rev = synced.rev;
                 engine.broadcast({
                   type: 'doc_sync',
                   file: rel,
@@ -1349,7 +1420,7 @@ export async function startCollabServer({
             engine.broadcast({ type: 'pdf_updated', by: role, ts: Date.now() });
           } else if (toolName === 'app_comments' && sc && sc.ok) {
             const act = String(check.scopedArgs.action || '');
-            if (['create_thread', 'reply', 'resolve', 'reopen', 'delete_thread'].includes(act)) {
+            if (['create_thread', 'reply', 'resolve', 'reopen', 'reanchor_thread', 'delete_thread'].includes(act)) {
               engine.broadcast({ type: 'comments_updated', action: act, by: role, ts: Date.now() });
             }
           } else if (toolName === 'app_git_history' && check.scopedArgs.action === 'restore_file' && sc && sc.ok) {

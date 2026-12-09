@@ -64,13 +64,26 @@
   let nextSeq = 0;
   const pendingQueue = [];
 
+  function getCollabUserNick() {
+    try {
+      const v = window.localStorage && window.localStorage.getItem('chengmen_collab_nick');
+      if (v && String(v).trim()) return String(v).trim().slice(0, 40);
+    } catch (_) {}
+    return '';
+  }
+
   async function postRpcTool(name, args, signal) {
     const headers = { 'Content-Type': 'application/json' };
     if (ROOM_TOKEN) headers['X-Collab-Token'] = ROOM_TOKEN;
+    const nick = getCollabUserNick();
+    // Fetch HTTP headers only allow ISO-8859-1 ByteStrings; send UTF-8/CJK nicknames in JSON body
+    if (nick && /^[\x20-\x7e]+$/.test(nick)) headers['X-Collab-User'] = nick;
+    const bodyObj = { name, arguments: args };
+    if (nick) bodyObj.user = nick;
     const resp = await fetch(RPC_URL, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ name, arguments: args }),
+      body: JSON.stringify(bodyObj),
       signal: signal || undefined,
     });
     const data = await resp.json().catch(() => null);

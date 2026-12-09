@@ -262,7 +262,7 @@ def build_release(
     zip_size = zip_path.stat().st_size
 
     req_file = repo_root / "requirements.txt"
-    req_hash = _sha256_file(req_file) if req_file.is_file() else ""
+    req_hash = paper_updater.sha256_text_normalized(req_file) if req_file.is_file() else ""
 
     resolved_prev = prev_tag.strip() or _previous_git_tag(repo_root, clean_tag)
     if requires_host_reload is None:

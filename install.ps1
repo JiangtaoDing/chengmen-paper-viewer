@@ -236,9 +236,16 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
-    # Copy all release files cleanly
-    Get-ChildItem -LiteralPath $SrcRoot -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Recurse -Force
+    # Copy all release files cleanly file-by-file (avoids PowerShell 5.1 Copy-Item -Recurse nesting existing folders)
+    foreach ($rel in $NewRelSet) {
+        $relWin = $rel.Replace("/", "\")
+        $srcFile = Join-Path $SrcRoot $relWin
+        $dstFile = Join-Path $InstallDir $relWin
+        $dstParent = Split-Path $dstFile -Parent
+        if (-not (Test-Path -LiteralPath $dstParent)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
     }
 
     # Clean stale managed files removed in the new release

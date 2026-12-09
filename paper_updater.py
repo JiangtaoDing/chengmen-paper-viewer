@@ -228,6 +228,19 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_text_normalized(path: Path) -> str:
+    """Compute SHA-256 normalizing CRLF/CR line endings to LF for text files.
+
+    Prevents false-positive `pip_required` / `requires_host_reload` / `server_mjs_changed`
+    triggers when upgrading a Windows CRLF installation from a Linux-built LF release zip.
+    Binary files (containing NUL bytes) fall back to raw byte hashing.
+    """
+    raw = path.read_bytes()
+    if b"\x00" not in raw:
+        raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -1098,12 +1111,12 @@ class PaperUpdater:
 
         prev_ver = install["version"]
         prev_server_hash = (
-            sha256_file(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
+            sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
             if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
             else ""
         )
         prev_req_hash = (
-            sha256_file(self.plugin_root / "requirements.txt")
+            sha256_text_normalized(self.plugin_root / "requirements.txt")
             if (self.plugin_root / "requirements.txt").is_file()
             else ""
         )
@@ -1128,12 +1141,12 @@ class PaperUpdater:
 
         new_ver = get_local_version(self.plugin_root)
         new_server_hash = (
-            sha256_file(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
+            sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
             if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
             else ""
         )
         new_req_hash = (
-            sha256_file(self.plugin_root / "requirements.txt")
+            sha256_text_normalized(self.plugin_root / "requirements.txt")
             if (self.plugin_root / "requirements.txt").is_file()
             else ""
         )
@@ -1156,7 +1169,7 @@ class PaperUpdater:
             if any(rel == p or rel.startswith(p) for p in HOST_RELOAD_PREFIXES):
                 fp = self.plugin_root / rel
                 if fp.is_file():
-                    out[rel] = sha256_file(fp)
+                    out[rel] = sha256_text_normalized(fp)
         # Track plugin.json structural fields while ignoring pure version bumps
         pj = read_plugin_manifest(self.plugin_root)
         if pj:
@@ -1297,12 +1310,12 @@ class PaperUpdater:
                 to_backup = sorted(old_managed | new_set)
 
                 prev_server_hash = (
-                    sha256_file(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
+                    sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
                     if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
                     else ""
                 )
                 prev_req_hash = (
-                    sha256_file(self.plugin_root / "requirements.txt")
+                    sha256_text_normalized(self.plugin_root / "requirements.txt")
                     if (self.plugin_root / "requirements.txt").is_file()
                     else ""
                 )
@@ -1366,7 +1379,7 @@ class PaperUpdater:
                         )
 
                     new_req_hash = (
-                        sha256_file(self.plugin_root / "requirements.txt")
+                        sha256_text_normalized(self.plugin_root / "requirements.txt")
                         if (self.plugin_root / "requirements.txt").is_file()
                         else ""
                     )
@@ -1410,7 +1423,7 @@ class PaperUpdater:
 
                 # Post-swap metadata & reload directives
                 new_server_hash = (
-                    sha256_file(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
+                    sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
                     if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
                     else ""
                 )
@@ -1499,7 +1512,7 @@ class PaperUpdater:
 
             cur_ver = get_local_version(self.plugin_root)
             prev_server_hash = (
-                sha256_file(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
+                sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
                 if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
                 else ""
             )
@@ -1519,7 +1532,7 @@ class PaperUpdater:
 
             restored_ver = get_local_version(self.plugin_root)
             new_server_hash = (
-                sha256_file(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
+                sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
                 if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
                 else ""
             )

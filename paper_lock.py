@@ -297,11 +297,11 @@ def get_locks_for_pdf(
 # =====================================================================
 
 def _strip_tex_comment_line(line: str) -> str:
-    """Strip an unescaped `%` comment from a single LaTeX line.
+    r"""Strip an unescaped `%` comment from a single LaTeX line.
 
     A `%` preceded by an even number of backslashes (0, 2, 4, ...) starts a
-    comment (e.g. `foo \\% comment`); an odd number (`\\%`? No: `\\%` has 2 ->
-    comment, `\\%` vs `\\%`? 1 backslash `\\%` is escaped percent `\%` -> literal).
+    comment (e.g. `foo \\% comment`); an odd number (e.g. `\%`) is a literal
+    escaped percent sign.
     """
     n = len(line)
     i = 0
@@ -2057,16 +2057,25 @@ def _inspect_tex_edit_or_write(
         src_n = _normalize_newlines(fpath.read_text(encoding="utf-8-sig", errors="replace"))
 
         edit_pairs: list[tuple[str, str, bool]] = []
-        if isinstance(targs.get("edits"), list):
-            for ed in targs["edits"]:
+        raw_edits_list = None
+        is_antigravity_edits = tname == "edit_file"
+        if isinstance(targs.get("edits"), list) and len(targs["edits"]) > 0:
+            raw_edits_list = targs["edits"]
+        elif isinstance(targs.get("Edits"), list) and len(targs["Edits"]) > 0:
+            raw_edits_list = targs["Edits"]
+            is_antigravity_edits = True
+
+        if raw_edits_list is not None:
+            # Antigravity `edit_file(Edits=[...])` unconditionally replaces all occurrences;
+            # Claude `MultiEdit` defaults to replacing a single match unless `replace_all=True`.
+            for ed in raw_edits_list:
                 if isinstance(ed, dict):
                     old_s = _normalize_newlines(str(ed.get("old_string") or ed.get("Target") or ed.get("target") or ""))
                     new_s = _normalize_newlines(str(ed.get("new_string") or ed.get("Replacement") or ed.get("replacement") or ""))
-                    # Claude MultiEdit defaults to replacing a single match unless replace_all=True
-                    replace_all = bool(ed.get("replace_all", False))
+                    replace_all = True if is_antigravity_edits else bool(ed.get("replace_all", False))
                     if old_s:
                         edit_pairs.append((old_s, new_s, replace_all))
-        elif isinstance(targs.get("ReplacementChunks"), list):
+        elif isinstance(targs.get("ReplacementChunks"), list) and len(targs["ReplacementChunks"]) > 0:
             for ed in targs["ReplacementChunks"]:
                 if isinstance(ed, dict):
                     old_s = _normalize_newlines(str(ed.get("TargetContent") or ""))
@@ -2088,9 +2097,8 @@ def _inspect_tex_edit_or_write(
                 or targs.get("ReplacementContent")
                 or ""
             ))
-            # Antigravity `edit_file` replaces all occurrences; Claude `Edit` replaces 1 unless replace_all=True
-            default_all = tname != "edit"
-            replace_all = bool(targs.get("replace_all", default_all))
+            # Antigravity `edit_file` always replaces all occurrences; Claude `Edit` replaces 1 unless replace_all=True
+            replace_all = True if tname == "edit_file" else bool(targs.get("replace_all", tname != "edit"))
             if old_s:
                 edit_pairs.append((old_s, new_s, replace_all))
 

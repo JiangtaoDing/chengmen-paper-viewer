@@ -5420,6 +5420,62 @@ HTML_PAGE = r"""<!DOCTYPE html>
     [data-theme="light"] .zh-filter-input {
       background: var(--bg);
     }
+    [data-theme="light"] .search-drawer {
+      background: var(--panel);
+    }
+    [data-theme="light"] .search-item {
+      background: var(--card);
+      border-color: var(--border-subtle);
+    }
+    [data-theme="light"] .zh-card:hover {
+      border-color: #b6c2d3;
+    }
+    [data-theme="light"] .zh-card.is-current-page {
+      background: #eef4ff;
+    }
+    [data-theme="light"] .zh-card.is-locked {
+      background: #f0f9ff;
+      border-color: #7dd3fc;
+      border-left-color: #0284c7;
+    }
+    [data-theme="light"] .zh-card.is-locked.is-selected {
+      background: #e0f2fe;
+      border-color: #0284c7;
+    }
+    [data-theme="light"] .badge-id {
+      color: #1d4ed8;
+    }
+    [data-theme="light"] .badge-page {
+      background: #e2e8f0;
+      color: #334155;
+    }
+    [data-theme="light"] .badge-lines {
+      background: #eef2f7;
+      color: #475569;
+    }
+    [data-theme="light"] .badge-lock {
+      background: rgba(2, 132, 199, 0.12);
+      color: #0369a1;
+      border-color: rgba(2, 132, 199, 0.32);
+    }
+    [data-theme="light"] .lock-card-btn {
+      border-color: var(--border);
+      color: var(--muted);
+    }
+    [data-theme="light"] .copy-id-btn {
+      border-color: var(--border);
+    }
+    [data-theme="light"] .lock-sec-row {
+      background: var(--btn-bg);
+    }
+    [data-theme="light"] .lock-sec-row .sec-name {
+      color: var(--text);
+    }
+    [data-theme="light"] .lock-sec-row button.all-locked {
+      border-color: rgba(2, 132, 199, 0.45);
+      color: #0369a1;
+      background: rgba(2, 132, 199, 0.12);
+    }
     .edit-tex-card-btn {
       height: 20px;
       font-size: 10.5px;
@@ -11782,6 +11838,26 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
 
+        let draftOverlay = null;
+        if (data.available && !forceDisk && typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
+          const dRel = data.tex_rel || data.tex || '';
+          if (dRel) {
+            try {
+              const d = await collabDraftApi({ action: 'get', rel_path: dRel });
+              if (epoch !== fileSwitchEpoch) return;
+              if (d && d.ok && d.hasDraft && typeof d.content === 'string' && collabIsDraftMode()) {
+                draftOverlay = d;
+              }
+            } catch (_) {}
+          }
+        }
+        if (texDirty && !forceDisk && targetRel === null && currentTex && currentTex.available) {
+          currentTex.spans = data.spans || currentTex.spans;
+          if (data.item_files) currentTex.item_files = data.item_files;
+          if (data.tex_files) currentTex.tex_files = data.tex_files;
+          return;
+        }
+
         const prevScroll = texTextarea ? texTextarea.scrollTop : 0;
         const switchedSubfile = Boolean(currentTex && data.tex_rel && data.tex_rel !== currentTex.tex_rel);
         currentTex = data;
@@ -11792,11 +11868,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (texTextarea) {
           if (data.available) {
             texTextarea.disabled = false;
-            texTextarea.value = data.content || '';
+            texTextarea.value = draftOverlay ? draftOverlay.content : (data.content || '');
           } else {
             texTextarea.disabled = true;
             texTextarea.value = data.error || '未找到对应的 .tex 源码文件。';
           }
+        }
+        if (draftOverlay && typeof collabState !== 'undefined') {
+          collabState.draftBehindBy = draftOverlay.behindBy || 0;
         }
         texDirty = false;
         texConflictPending = false;
@@ -11919,12 +11998,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function saveAndCompileTex() {
       if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
-      if (typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase) {
-        await collabIsolatedCompile({ cleanCache: false });
-        return;
-      }
       if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
         await collabCompileDraftPreview();
+        return;
+      }
+      if (typeof collabState !== 'undefined' && collabState.connected && collabState.apiBase) {
+        await collabIsolatedCompile({ cleanCache: false });
         return;
       }
       if (typeof collabFlushNow === 'function') collabFlushNow();
@@ -14831,6 +14910,35 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
 
+        // Draft mode protection: never open inline card editor against shared disk text if
+        // this file already has a saved personal draft (would overwrite earlier draft edits).
+        const resolvedRel = data.tex_rel || data.tex || '';
+        if (typeof collabIsDraftMode === 'function' && collabIsDraftMode() && resolvedRel) {
+          try {
+            const dCheck = await collabDraftApi({ action: 'get', rel_path: resolvedRel });
+            if (dCheck && dCheck.ok && dCheck.hasDraft) {
+              showToast(`当前文件 (${resolvedRel}) 已有未提交个人草稿，已为你切至「LaTeX 源码」标签页继续编辑草稿`);
+              await setRightPaneMode('tex', itemId, true);
+              if (
+                texTextarea &&
+                currentTex &&
+                (currentTex.tex_rel || currentTex.tex) === resolvedRel &&
+                !texDirty &&
+                typeof dCheck.content === 'string' &&
+                texTextarea.value !== dCheck.content
+              ) {
+                texTextarea.value = dCheck.content;
+                texDirty = false;
+                if (typeof collabState !== 'undefined') collabState.draftBehindBy = dCheck.behindBy || 0;
+                scheduleRenderTexGutter(60);
+                scheduleRenderTexHighlight(20);
+                if (typeof collabUpdateUi === 'function') collabUpdateUi();
+              }
+              return;
+            }
+          } catch (_) {}
+        }
+
         const fullLines = (data.content || '').split('\n');
         const total = Math.max(1, fullLines.length);
         let sp = data.spans && Array.isArray(data.spans[itemId]) ? data.spans[itemId] : null;
@@ -14923,8 +15031,102 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
 
       try {
+        // Async Personal Draft isolation: save inline card edits to personal draft overlay instead of mutating shared disk .tex
+        if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
+          const dRes = await collabDraftApi({
+            action: 'save',
+            rel_path: st.texRel || undefined,
+            content: fullContent,
+          });
+          if (!dRes || !dRes.ok) {
+            st.errorMsg = dRes?.error || '保存个人草稿失败';
+            showToast('保存个人草稿失败: ' + st.errorMsg);
+            return;
+          }
+          st.fullLines = newLines;
+          st.endLine = newEndLine;
+          st.fullEndLine = Math.max(newEndLine, st.fullEndLine + lineDelta);
+          st.dirty = false;
+          st.conflictPending = false;
+          collabState.draftBehindBy = dRes.behindBy || 0;
+          if (currentTex && (currentTex.tex_rel || currentTex.tex) === st.texRel && texTextarea) {
+            texTextarea.value = fullContent;
+            texDirty = false;
+            scheduleRenderTexGutter(60);
+            scheduleRenderTexHighlight(20);
+          }
+          collabUpdateUi();
+          if (compileAfter) {
+            const pEngine = chosenEngine || 'auto';
+            const prevRes = await collabDraftApi({
+              action: 'compile_preview',
+              rel_path: st.texRel || undefined,
+              content: fullContent,
+              engine: pEngine,
+            });
+            if (!prevRes || !prevRes.ok) {
+              st.errorMsg = (prevRes && prevRes.errors && prevRes.errors[0] && prevRes.errors[0].message) || prevRes?.error || '个人草稿预览编译失败';
+              renderTexDiagnostics(prevRes?.errors || [{ line: null, message: st.errorMsg }], [], null, prevRes?.log_tail || '', true);
+              showToast('个人草稿预览编译失败: ' + st.errorMsg);
+              return;
+            }
+            if (Array.isArray(prevRes.pages) && prevRes.pages.length) {
+              enterDraftPreviewPdfMode(prevRes);
+            }
+            showToast(`👁 个人草稿已保存并预览编译成功 (${((prevRes.elapsed_ms || 0) / 1000).toFixed(1)}s · 公共稿不受影响)`);
+          } else {
+            showToast(`💾 个人草稿已保存 (${dRes.relPath || st.texRel} · 仅自己可见)`);
+          }
+          return;
+        }
+
+        const useHostRoomRpc = Boolean(
+          typeof collabState !== 'undefined'
+          && collabState.connected
+          && collabState.apiBase
+          && !collabState.remoteRpcUrl
+          && !(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl)
+          && typeof collabProxyRequest === 'function'
+        );
+
         let res;
-        if (compileAfter) {
+        if (useHostRoomRpc) {
+          const roomRpcUrl = String(collabState.apiBase).replace(/\/api\/?$/, '/rpc');
+          const toolName = compileAfter ? 'app_compile_tex' : 'app_save_tex';
+          const toolArgs = {
+            content: fullContent,
+            tex_rel: st.texRel || undefined,
+            expected_mtime: st.origMtime || undefined,
+            force,
+            ...(compileAfter ? { engine: chosenEngine, run_bibtex: 'auto' } : {}),
+          };
+          const rpcWrap = await collabProxyRequest(roomRpcUrl, {
+            method: 'POST',
+            payload: { name: toolName, user: collabState.user || undefined, arguments: toolArgs },
+            timeout: compileAfter ? 115 : 25,
+          });
+          if (!rpcWrap || typeof rpcWrap !== 'object') {
+            res = { ok: false, error: '协同房间无响应' };
+          } else if (rpcWrap.error) {
+            const emsg = typeof rpcWrap.error === 'string'
+              ? rpcWrap.error
+              : (rpcWrap.error.message || JSON.stringify(rpcWrap.error));
+            res = { ok: false, error: emsg };
+          } else if (rpcWrap.ok === false && !rpcWrap.result && rpcWrap.structuredContent === undefined) {
+            const rawErr = rpcWrap.error || (rpcWrap.data && rpcWrap.data.error) || '协同请求失败';
+            res = { ok: false, error: typeof rawErr === 'string' ? rawErr : (rawErr.message || JSON.stringify(rawErr)) };
+          } else {
+            const inner = (rpcWrap.result && typeof rpcWrap.result === 'object') ? rpcWrap.result : rpcWrap;
+            if (inner && inner.isError) {
+              const txt = Array.isArray(inner.content)
+                ? inner.content.map((b) => (b && b.text) || '').join('\n').trim()
+                : '协同工具返回错误';
+              res = { ok: false, error: txt || '协同工具返回错误' };
+            } else {
+              res = (inner && inner.structuredContent !== undefined) ? inner.structuredContent : inner;
+            }
+          }
+        } else if (compileAfter) {
           if (IS_MCP_APP) {
             res = await MCP_BRIDGE.callTool(
               'app_compile_tex',
@@ -14995,7 +15197,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
 
-        const savedOk = compileAfter ? Boolean(res && res.saved) : Boolean(res && res.ok);
+        const savedOk = compileAfter ? Boolean(res && (res.saved || res.ok)) : Boolean(res && res.ok);
         if (savedOk) {
           st.origMtime = (compileAfter ? res.tex_mtime : res.mtime) || st.origMtime;
           st.fullLines = newLines;
@@ -15003,7 +15205,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           st.fullEndLine = Math.max(newEndLine, st.fullEndLine + lineDelta);
           st.dirty = false;
           st.conflictPending = false;
-          // Keep full LaTeX tab synchronized if it holds the same file cleanly
+          // Keep full LaTeX tab synchronized if it holds the same file cleanly; only update
+          // OT syncedText together with the exact server rev to preserve syncedText === doc@rev.
           if (currentTex && (currentTex.tex_rel || currentTex.tex) === st.texRel && !texDirty) {
             currentTex.content = fullContent;
             currentTex.mtime = st.origMtime;
@@ -15011,6 +15214,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             if (res.item_files) currentTex.item_files = res.item_files;
             if (res.tex_files) currentTex.tex_files = res.tex_files;
             if (texTextarea) texTextarea.value = fullContent;
+            if (
+              typeof collabState !== 'undefined'
+              && collabState.connected
+              && collabState.file === st.texRel
+              && res.collab_rev !== undefined
+              && Number.isInteger(Number(res.collab_rev))
+            ) {
+              collabState.rev = Number(res.collab_rev);
+              collabState.syncedText = fullContent.replace(/\r\n/g, '\n');
+              collabState.inFlight = null;
+            }
           }
           if (currentMeta && st.origMtime) currentMeta.tex_mtime = st.origMtime;
           loadGitStatus(true);
@@ -17484,6 +17698,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       applyingRemote: false,
       cursorTimer: null,
       draftHasConflict: false,
+      draftConflictRev: null,
       draftBehindBy: 0,
       relayReconnectAttempt: 0,
       relaySilentReconnect: false,
@@ -18349,18 +18564,29 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       });
     }
 
-    async function collabSetMode(nextMode) {
+    async function collabSetMode(nextMode, { skipDirtyPrompt = false } = {}) {
       if (!collabState.connected) return;
       if (nextMode === 'draft' && !collabCanEdit()) {
         showToast(`当前角色 (${collabState.role}) 无编辑权限`);
         return;
       }
       if (nextMode === collabState.mode) return;
+      let autoSavedDraft = false;
+      if (nextMode === 'live' && collabState.mode === 'draft' && texDirty && !skipDirtyPrompt) {
+        // Auto-save private draft non-destructively (avoids window.confirm traps in sandboxed webviews)
+        const savedOk = await collabSaveDraft();
+        if (!savedOk) return;
+        autoSavedDraft = true;
+      }
+      if (nextMode === 'draft') {
+        // Flush pending live OT edits BEFORE flipping mode away from 'live'
+        collabFlushNow();
+      }
       collabState.mode = nextMode;
       collabState.draftHasConflict = false;
+      collabState.draftConflictRev = null;
       collabScheduleCursorBroadcast();
       if (nextMode === 'draft') {
-        collabFlushNow();
         try {
           const d = await collabDraftApi({ action: 'get' });
           if (d && d.ok && d.hasDraft && texTextarea) {
@@ -18385,7 +18611,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           scheduleRenderTexHighlight(20);
         }
         if (collabState.file) collabSendWs({ type: 'join_file', file: collabState.file });
-        showToast('已切回实时同屏协同模式');
+        showToast(autoSavedDraft ? '💾 已自动保存个人草稿，并切回实时同屏协同模式' : '已切回实时同屏协同模式');
       }
       collabUpdateUi();
     }
@@ -18415,7 +18641,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!collabState.connected || !collabState.apiBase) return;
       const isDraft = typeof collabIsDraftMode === 'function' && collabIsDraftMode();
       if (isDraft) {
-        await collabSaveDraftNow(true);
+        const savedDraftOk = await collabSaveDraft();
+        if (!savedDraftOk) return;
       } else if (typeof collabFlushNow === 'function') {
         collabFlushNow();
       }
@@ -18475,6 +18702,39 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    async function loadCollabPreviewPageImage(baseUrl, imgEl) {
+      try {
+        const sc = await collabProxyRequest(baseUrl, { method: 'GET', timeout: 30 });
+        if (!sc || typeof sc !== 'object') return;
+        let svgText = sc.svg || '';
+        if (!svgText && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
+          svgText = await decodeGzipBase64ToText(sc.svg_gz_b64);
+        } else if (!svgText && sc.encoding === 'svg+gzip+chunked' && sc.chunk_b64 && Number(sc.total_chunks) > 0) {
+          const total = Number(sc.total_chunks) || 1;
+          const cid = String(sc.chunk_id || '');
+          const parts = [String(sc.chunk_b64)];
+          const sep = baseUrl.includes('?') ? '&' : '?';
+          for (let ci = 1; ci < total; ci += 1) {
+            const cUrl = `${baseUrl}${sep}chunk_idx=${ci}${cid ? '&chunk_id=' + encodeURIComponent(cid) : ''}`;
+            const nxt = await collabProxyRequest(cUrl, { method: 'GET', timeout: 30 });
+            if (!nxt || !nxt.chunk_b64) return;
+            parts.push(String(nxt.chunk_b64));
+          }
+          svgText = await decodeGzipBase64ToText(parts.join(''));
+        }
+        if (svgText) {
+          const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+          const u = URL.createObjectURL(blob);
+          if (typeof activeBlobUrls !== 'undefined') activeBlobUrls.add(u);
+          imgEl.src = u;
+          return;
+        }
+        if (sc.encoding === 'png_fallback' && sc.png_b64) {
+          imgEl.src = `data:${sc.mime_type || 'image/png'};base64,${sc.png_b64}`;
+        }
+      } catch (_) {}
+    }
+
     function enterUserBuildPdfMode(info) {
       if (!info || !Array.isArray(info.pages) || !info.pages.length) return;
       const keepPg = Math.max(1, Math.min(info.pages.length, currentPage || 1));
@@ -18529,20 +18789,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         viewerInner.appendChild(card);
 
         const svgUrl = `${collabState.apiBase}/user_pdf/page/${i}.svg?user=${encodeURIComponent(uName)}&v=${encodeURIComponent(info.pdf_mtime || Date.now())}`;
-        collabProxyRequest(svgUrl, { method: 'GET', timeout: 30 })
-          .then(async (sc) => {
-            let svgText = sc && sc.svg ? sc.svg : '';
-            if (!svgText && sc && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
-              svgText = await decodeGzipBase64ToText(sc.svg_gz_b64);
-            }
-            if (svgText) {
-              const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
-              const u = URL.createObjectURL(blob);
-              if (typeof activeBlobUrls !== 'undefined') activeBlobUrls.add(u);
-              img.src = u;
-            }
-          })
-          .catch(() => {});
+        loadCollabPreviewPageImage(svgUrl, img);
       });
       requestAnimationFrame(() => jumpToPage(keepPg));
     }
@@ -18576,9 +18823,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       liveDot.classList.add('updating');
       showToast('正在隔离沙箱中编译个人草稿预览 PDF（不影响公共版本）...');
       try {
-        const chosenEngine = (texEngineSelect && texEngineSelect.value && texEngineSelect.value !== 'auto')
+        const chosenEngine = (texEngineSelect && texEngineSelect.value)
           ? texEngineSelect.value
-          : 'pdflatex';
+          : (texEngine || 'auto');
         const res = await collabDraftApi({
           action: 'compile_preview',
           content: texTextarea.value,
@@ -18604,12 +18851,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function enterDraftPreviewPdfMode(info) {
       if (!info || !Array.isArray(info.pages) || !info.pages.length) return;
-      const prevPg = currentPage;
+      const prevPg = (diffPdfState && diffPdfState.prevPage) ? diffPdfState.prevPage : currentPage;
       diffPdfState = { ...info, active: true, isDraftPreview: true, prevPage: prevPg };
       if (diffPdfBanner && diffPdfBannerText) {
         diffPdfBannerText.textContent = `📝 个人草稿预览 PDF (${info.page_count || info.pages.length} 页 · ${info.sandbox_mode || 'local'} 沙箱 · 不影响公共稿)`;
         diffPdfBanner.classList.add('open');
       }
+      if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+      if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+      if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '📄 切回公共 PDF';
       const w = computePageWidth();
       if (IS_MCP_APP) revokeAllBlobUrls();
       viewerInner.textContent = '';
@@ -18634,22 +18884,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.appendChild(badge);
         viewerInner.appendChild(card);
 
-        // Fetch SVG with X-Collab-Token header (HTTPS-safe via relay when needed)
+        // Fetch SVG / chunked SVG / PNG fallback with X-Collab-Token header (HTTPS-safe via relay when needed)
         const svgUrl = `${collabState.apiBase}/draft_preview/page/${i}.svg?user=${encodeURIComponent(collabState.user)}&v=${encodeURIComponent(info.preview_mtime || Date.now())}`;
-        collabProxyRequest(svgUrl, { method: 'GET', timeout: 30 })
-          .then(async (sc) => {
-            let svgText = sc && sc.svg ? sc.svg : '';
-            if (!svgText && sc && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
-              svgText = await decodeGzipBase64ToText(sc.svg_gz_b64);
-            }
-            if (svgText) {
-              const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
-              const u = URL.createObjectURL(blob);
-              if (typeof activeBlobUrls !== 'undefined') activeBlobUrls.add(u);
-              img.src = u;
-            }
-          })
-          .catch(() => {});
+        loadCollabPreviewPageImage(svgUrl, img);
       });
       viewer.scrollTo({ top: 0, behavior: 'auto' });
     }
@@ -18662,12 +18899,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           await collabDraftApi({ action: 'save', content: texTextarea.value });
         }
         const payload = collabState.draftHasConflict
-          ? { action: 'commit', merged_content: texTextarea.value }
+          ? {
+              action: 'commit',
+              merged_content: texTextarea.value,
+              ...(Number.isInteger(collabState.draftConflictRev) ? { expected_rev: collabState.draftConflictRev } : {}),
+            }
           : { action: 'commit' };
         const res = await collabDraftApi(payload);
         if (res && res.hasConflicts) {
           collabState.draftHasConflict = true;
           if (typeof res.merged === 'string') {
+            if (res.sharedRev !== undefined && Number.isInteger(Number(res.sharedRev))) {
+              collabState.draftConflictRev = Number(res.sharedRev);
+            }
             texTextarea.value = res.merged;
             scheduleRenderTexGutter(60);
             scheduleRenderTexHighlight(20);
@@ -18681,6 +18925,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
         collabState.draftHasConflict = false;
+        collabState.draftConflictRev = null;
         collabState.draftBehindBy = 0;
         collabState.rev = res.rev;
         collabState.syncedText = res.content || texTextarea.value;
@@ -18700,9 +18945,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       try {
         await collabDraftApi({ action: 'discard' });
         collabState.draftHasConflict = false;
+        collabState.draftConflictRev = null;
         collabState.draftBehindBy = 0;
+        texDirty = false;
         if (diffPdfState && diffPdfState.isDraftPreview) exitDiffPdfMode();
-        await collabSetMode('live');
+        await collabSetMode('live', { skipDirtyPrompt: true });
         showToast('已放弃当前文件的个人草稿');
       } catch (e) {
         showToast('放弃草稿失败: ' + (e?.message || e));
@@ -19142,9 +19389,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (collabDisconnectBtn) {
       collabDisconnectBtn.onclick = async () => {
         const wasRemote = Boolean(collabState.remoteRpcUrl);
+        const prevPdf = (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.pdfPath) || currentPdfPath || '';
+        if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
+          exitDiffPdfMode();
+        }
         disconnectCollabRoom(true);
         uninstallRemoteRoomRpcProxy();
-        clearCollabSessionMeta();
+        clearCollabSessionMeta({ isHost: !wasRemote, pdfPath: prevPdf });
         if (wasRemote && IS_MCP_APP && MCP_BRIDGE) {
           if (collabPopover) collabPopover.classList.remove('open');
           try {
@@ -19200,14 +19451,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (_LOCAL_ONLY_TOOLS.has(tname)) {
           return await _origLocalCallTool(tname, args, priorityOrOpts);
         }
-        const isLong = (tname === 'app_compile_tex' || tname === 'app_build_diff_pdf' || tname === 'app_git_sync');
+        const isLong = (
+          tname === 'app_compile_tex'
+          || tname === 'app_build_diff_pdf'
+          || tname === 'app_git_sync'
+          || tname === 'app_search_venue_refs'
+          || tname === 'app_download_venue_ref'
+        );
         const proxyRes = await _origLocalCallTool(
           'app_collab_proxy',
           {
             url: rpcUrl,
             method: 'POST',
             token,
-            payload: { name: tname, arguments: args && typeof args === 'object' ? args : {} },
+            payload: {
+              name: tname,
+              user: collabState.user || undefined,
+              arguments: args && typeof args === 'object' ? args : {},
+            },
             timeout: isLong ? 115 : 30,
           },
           priorityOrOpts,
@@ -20600,7 +20861,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room", "/api/venue_refs", "/api/venue_refs/search", "/api/venue_refs/download"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room", "/api/venue_refs", "/api/venue_refs/search", "/api/venue_refs/download", "/api/update", "/api/restart"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 

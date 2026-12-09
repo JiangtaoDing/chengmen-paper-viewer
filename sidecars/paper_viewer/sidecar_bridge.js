@@ -299,11 +299,14 @@
     }
     // Watch state.json so calling open_paper from chat updates ONLY the matching project's
     // sidecar window — never hijacking another open project window (e.g., KV2R vs 农业).
+    let statePollInFlight = false;
     setInterval(async () => {
+      if (statePollInFlight) return;
       if (document.hidden) return;
       const pickerEl = document.getElementById('emptyGuide');
       if (pickerEl && pickerEl.classList.contains('open') && lastSyncedPdf) return;
       if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
+      statePollInFlight = true;
       try {
         const st = await callTool('app_get_state', {}, 0);
         const cand = pickWorkspaceStateCandidate(st, myWorkspaceUris, lastSyncedPdf);
@@ -330,12 +333,17 @@
         if (firstWsLoad || wsPdfChanged || externalReopen || zhTargetChanged) {
           lastSyncedPdf = newestPdf;
           if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
-          const sc = await callTool('open_paper', { pdf_path: newestPdf }, 8);
+          const openArgs = { pdf_path: newestPdf };
+          if (zhTargetChanged && newestZh) openArgs.zh_path = newestZh;
+          const sc = await callTool('open_paper', openArgs, 8);
           if (sc) emitToolResult(sc, { fromBackgroundSync: true });
         } else if (newestOpenedAt && !lastSyncedOpenedAt && normNewest === normLast) {
           lastSyncedOpenedAt = newestOpenedAt;
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        statePollInFlight = false;
+      }
     }, 3500);
     return bridge;
   });

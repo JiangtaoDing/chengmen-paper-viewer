@@ -767,9 +767,11 @@ def _split_latex_body_blocks(body: str) -> list[tuple[str, str]]:
 
     for ln in lines:
         s = ln.strip()
-        # Track protected environments
-        b_matches = begin_re.findall(ln)
-        e_matches = end_re.findall(ln)
+        # Strip unescaped LaTeX comments before scanning \begin/\end so commented-out
+        # `% \begin{table}` lines never corrupt env_stack and hide subsequent diffs.
+        clean_ln = paper_lock._strip_tex_comment_line(ln)
+        b_matches = begin_re.findall(clean_ln)
+        e_matches = end_re.findall(clean_ln)
         entering_prot = any(en in _PROTECTED_ENV_NAMES for en in b_matches) and not env_stack
         if entering_prot:
             _flush()
@@ -1901,6 +1903,63 @@ class LanRoomManager:
             "shared_rooms": self._list_shared_rooms_locked(),
         }
 
+    def _sync_rooms_from_manifest_and_server_locked(
+        self,
+        data_dir: Path | str | None = None,
+        *,
+        query_server: bool = False,
+    ) -> list[str] | None:
+        """Keep in-memory room map synced with other processes sharing the same collab_server."""
+        store_dir = self._resolve_store_dir(data_dir)
+        cur_pid = self._proc.pid if self._proc is not None else self._detached_pid
+        mf_path = store_dir / "lan_server.json"
+        if mf_path.is_file():
+            try:
+                raw = json.loads(mf_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw, dict)
+                    and int(raw.get("port") or 0) == self._port
+                    and (cur_pid <= 0 or int(raw.get("pid") or 0) == cur_pid)
+                ):
+                    disk_rooms = raw.get("rooms")
+                    if isinstance(disk_rooms, dict):
+                        self._rooms = dict(disk_rooms)
+                    if raw.get("active_pdf") and not self._active_pdf:
+                        self._active_pdf = str(raw["active_pdf"])
+            except Exception:
+                pass
+        if not query_server or self._port <= 0 or not self._admin_token:
+            return None
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=2.0)
+        try:
+            conn.request("GET", "/api/rooms", headers={"X-Admin-Token": self._admin_token})
+            resp = conn.getresponse()
+            raw_txt = resp.read().decode("utf-8", errors="replace")
+            if resp.status != 200:
+                return None
+            data = json.loads(raw_txt)
+            if not isinstance(data, dict) or not data.get("ok") or not isinstance(data.get("rooms"), list):
+                return None
+            live_ids = [
+                str(r.get("roomId") or "").strip()
+                for r in data["rooms"]
+                if isinstance(r, dict) and str(r.get("roomId") or "").strip()
+            ]
+            live_set = set(live_ids)
+            # Prune stale entries from self._rooms that no longer exist on the live server
+            for k in list(self._rooms.keys()):
+                rid = str((self._rooms.get(k) or {}).get("roomId") or "").strip()
+                if rid and rid not in live_set:
+                    self._rooms.pop(k, None)
+            return live_ids
+        except Exception:
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def status(
         self,
         pdf_path: Path | str | None = None,
@@ -1921,6 +1980,8 @@ class LanRoomManager:
                         "lan_ips": [],
                         "shared_rooms": [],
                     }
+            else:
+                self._sync_rooms_from_manifest_and_server_locked(data_dir, query_server=False)
             if pdf_path:
                 matched_key, room = self._find_room_key_locked(pdf_path)
                 if not room:
@@ -2001,6 +2062,7 @@ class LanRoomManager:
                 self._try_reattach_locked(store_dir)
 
             if self._is_alive_locked():
+                self._sync_rooms_from_manifest_and_server_locked(store_dir, query_server=False)
                 matched_key, existing_room = self._find_room_key_locked(abs_pdf)
                 if existing_room is not None:
                     self._active_pdf = matched_key
@@ -2178,6 +2240,7 @@ class LanRoomManager:
                     self._reset_locked()
                     self._try_reattach_locked(store_dir)
                 if self._is_alive_locked():
+                    live_room_ids = self._sync_rooms_from_manifest_and_server_locked(store_dir, query_server=True)
                     matched_key, room = self._find_room_key_locked(pdf_path)
                     if not room:
                         return {
@@ -2187,8 +2250,13 @@ class LanRoomManager:
                             "current_pdf_shared": False,
                             "shared_rooms": self._list_shared_rooms_locked(),
                         }
-                    if len(self._rooms) > 1:
-                        rid = str(room.get("roomId") or "")
+                    rid = str(room.get("roomId") or "")
+                    has_other_live_rooms = (
+                        any(x != rid for x in live_room_ids)
+                        if isinstance(live_room_ids, list)
+                        else len(self._rooms) > 1
+                    )
+                    if has_other_live_rooms:
                         self._delete_room_on_running_locked(rid)
                         self._rooms.pop(matched_key, None)
                         if self._active_pdf == matched_key:
@@ -2289,21 +2357,33 @@ def manage_lan_room(
 
 
 _COLLAB_PROXY_PATH_RE = re.compile(
-    r"^/r/[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|edits|compile|user_synctex|(?:draft_preview|user_pdf)/page/\d+\.svg))$"
+    r"^/r/(?!\.{1,2}/)[A-Za-z0-9._%-]+/(?:rpc|api/(?:relay|draft|room|edits|compile|user_synctex|(?:draft_preview|user_pdf)/page/\d+\.svg))$"
+)
+
+import ipaddress as _ipaddress  # noqa: E402
+
+_LAN_ALLOWED_NETS = (
+    _ipaddress.ip_network("127.0.0.0/8"),
+    _ipaddress.ip_network("10.0.0.0/8"),
+    _ipaddress.ip_network("172.16.0.0/12"),
+    _ipaddress.ip_network("192.168.0.0/16"),
+    _ipaddress.ip_network("100.64.0.0/10"),  # Tailscale / ZeroTier / CGNAT mesh VPN
+    _ipaddress.ip_network("::1/128"),
+    _ipaddress.ip_network("fc00::/7"),
 )
 
 
 def _is_lan_or_loopback_host(host: str) -> bool:
     h = (host or "").strip().lower().strip("[]")
-    if h in ("localhost", "::1") or h.startswith("127.") or h.startswith("10.") or h.startswith("192.168."):
+    if not h:
+        return False
+    if h == "localhost":
         return True
-    m172 = re.match(r"^172\.(\d+)\.", h)
-    if m172 and 16 <= int(m172.group(1)) <= 31:
-        return True
-    m100 = re.match(r"^100\.(\d+)\.", h)
-    if m100 and 64 <= int(m100.group(1)) <= 127:
-        return True
-    return False
+    try:
+        ip = _ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return any(ip in net for net in _LAN_ALLOWED_NETS)
 
 
 _PROXY_POOL_LOCK = threading.Lock()
@@ -2381,7 +2461,14 @@ def collab_http_proxy(
     parsed = urllib.parse.urlparse(raw_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Invalid collab room URL")
-    if not _COLLAB_PROXY_PATH_RE.match(parsed.path or ""):
+    raw_path = parsed.path or ""
+    unquoted_path = urllib.parse.unquote(raw_path)
+    if (
+        "\\" in unquoted_path
+        or "//" in unquoted_path
+        or any(seg in (".", "..") for seg in unquoted_path.split("/"))
+        or not _COLLAB_PROXY_PATH_RE.match(raw_path)
+    ):
         raise ValueError(f"Blocked collab proxy path: {parsed.path!r}")
 
     meth = str(method or "POST").strip().upper()
@@ -2410,10 +2497,12 @@ def collab_http_proxy(
         for attempt in range(2):
             conn: http.client.HTTPConnection | None = None
             reused = False
+            sent_request = False
             try:
                 conn, reused = _borrow_keepalive_conn(parsed.scheme, host, port, connect_timeout)
                 if conn.sock is not None:
                     conn.sock.settimeout(read_timeout)
+                sent_request = True
                 conn.request(meth, path_qs, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -2458,14 +2547,20 @@ def collab_http_proxy(
                         conn.close()
                     except Exception:
                         pass
-                if reused and attempt == 0:
+                # Only retry a stale reused socket when timeout happened before sending the request
+                # (never retry non-idempotent POST after the request was already dispatched).
+                if reused and attempt == 0 and (not sent_request or meth == "GET"):
                     last_exc = exc
                     continue
+                if sent_request:
+                    err_msg = f"请求读取超时 ({read_timeout:g}s)：{host}:{port} 响应过慢（如远程编译耗时较长）"
+                else:
+                    err_msg = f"连接超时 ({connect_timeout:g}s)：无法连通 {host}:{port}（请检查房主是否开房、防火墙是否放行端口 {port} 或网络/Tailscale 是否畅通）"
                 return {
                     "ok": False,
                     "status": 0,
                     "data": {},
-                    "error": f"连接超时 ({connect_timeout:g}s)：无法连通 {host}:{port}（请检查房主是否开房、防火墙是否放行端口 {port} 或网络/Tailscale 是否畅通）",
+                    "error": err_msg,
                 }
             except Exception as exc:
                 if conn is not None:

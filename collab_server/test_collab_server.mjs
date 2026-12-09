@@ -21,7 +21,7 @@ import {
   updateLineAttributionForOp,
 } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
-import { buildSandboxCommand, CompileScheduler, safeUserSlug } from './sandbox_compiler.mjs';
+import { buildSandboxCommand, CompileScheduler, safeUserSlug, userBuildDirFor } from './sandbox_compiler.mjs';
 import { startCollabServer } from './server.mjs';
 import { attachWebSocketServer, connectWebSocket } from './ws_lite.mjs';
 
@@ -868,6 +868,149 @@ test('server e2e: reconnecting with same tabId evicts stale relay session while 
     const welcome3 = c3.messages.find((m) => m.type === 'welcome');
     assert.equal(welcome3.members.length, 2);
     assert.ok(welcome3.members.every((m) => m.deviceId === 'dev_1'));
+  } finally {
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.3 security & isolation: CJK draft isolation, dot-slug traversal, case-insensitive .GIT block, XSS escape & stale conflict rev', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v103-sec-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath, texPath } = makeMinimalTexAndPdf(paperDir);
+
+  const engine = new RoomCollabEngine({ roomId: 'sec', paperDir, pdfPath });
+
+  // 1. Two Chinese collaborators must NEVER collide into 'anon' draft directory
+  engine.saveDraft('张三', 'paper.tex', '张三的私有草稿内容\n');
+  engine.saveDraft('李四', 'paper.tex', '李四的私有草稿内容\n');
+  const dZhang = engine.getDraft('张三', 'paper.tex');
+  const dLi = engine.getDraft('李四', 'paper.tex');
+  assert.equal(dZhang.hasDraft, true);
+  assert.equal(dLi.hasDraft, true);
+  assert.equal(dZhang.content, '张三的私有草稿内容\n');
+  assert.equal(dLi.content, '李四的私有草稿内容\n');
+  // Discarding 李四's draft must NOT affect 张三
+  engine.discardDraft('李四', 'paper.tex');
+  assert.equal(engine.getDraft('张三', 'paper.tex').hasDraft, true);
+  assert.equal(engine.getDraft('张三', 'paper.tex').content, '张三的私有草稿内容\n');
+
+  // 2. Dot-segment user slugs ('.', '..') must NEVER escape collab_drafts/ or collab_builds/
+  const dotDraftDir = engine._draftRootFor('..');
+  assert.ok(
+    dotDraftDir.includes('collab_drafts') && !dotDraftDir.endsWith('.paper_viewer'),
+    `Dot user slug escaped collab_drafts: ${dotDraftDir}`,
+  );
+  const dotBuildDir = userBuildDirFor(paperDir, '..');
+  assert.ok(
+    dotBuildDir.includes('collab_builds') && !dotBuildDir.endsWith('.paper_viewer'),
+    `Dot user slug escaped collab_builds: ${dotBuildDir}`,
+  );
+
+  // 3. Case-insensitive .GIT / .PAPER_VIEWER blocking on Windows/macOS
+  for (const badRel of ['.GIT/config', '.Paper_Viewer/paper.locks.json', 'sub/.GIT/hooks/pre-commit']) {
+    assert.throws(() => engine.resolveSafeRelPath(badRel), /forbidden/i, `Expected block for ${badRel}`);
+  }
+
+  // 4. Stale conflict resolution (expectedRev < doc.rev) must use exact conflictBaseContent (rev N),
+  //    never resurrect rev N+1 reverts, and fail closed if draft metadata is missing!
+  const orig = readFileSync(texPath, 'utf-8').replace(/\r\n/g, '\n');
+  assert.ok(orig.includes('Hello collaborative world.'), 'Fixture must contain baseline line');
+  const doc = engine.openDoc('paper.tex');
+  engine.saveDraft('Alice', 'paper.tex', orig.replace('Hello collaborative world.', 'Alice draft edit.'));
+  // Teammate edits line -> rev 1
+  const op1 = computeMinimalOp(doc.content, orig.replace('Hello collaborative world.', 'Bob live edit 1.'));
+  const r1 = engine.applyClientOp('paper.tex', doc.rev, op1, { clientId: 'bob', user: 'Bob' });
+  assert.equal(r1.ok, true);
+  const conflictRes = engine.commitDraft('Alice', 'paper.tex', { user: 'Alice' });
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.hasConflicts, true);
+  const conflictRev = conflictRes.sharedRev;
+  // While Alice resolves conflict, Bob pushes rev 2 on the same line!
+  const op2 = computeMinimalOp(doc.content, orig.replace('Hello collaborative world.', 'Bob live edit 2 (CRITICAL).'));
+  const r2 = engine.applyClientOp('paper.tex', doc.rev, op2, { clientId: 'bob', user: 'Bob' });
+  assert.equal(r2.ok, true);
+  const staleCommit = engine.commitDraft('Alice', 'paper.tex', {
+    mergedContent: orig.replace('Hello collaborative world.', 'Alice resolved against rev 1.'),
+    expectedRev: conflictRev,
+    user: 'Alice',
+  });
+  assert.equal(staleCommit.ok, false, 'Stale conflict commit must reject rather than silently clobber rev 2');
+  assert.equal(staleCommit.hasConflicts, true);
+  assert.equal(staleCommit.staleConflictBase, true);
+
+  // 4b. Revert-resurrection test: Bob reverts rev 2 back to rev 0 while Alice resolved against rev 2
+  //     keeping Bob's rev 2 line untouched -> rev 3 revert MUST be preserved, not resurrected!
+  const rev2Snapshot = staleCommit.sharedRev; // rev 2
+  const opRevert = computeMinimalOp(doc.content, orig); // rev 3 reverts back to rev 0
+  const r3 = engine.applyClientOp('paper.tex', doc.rev, opRevert, { clientId: 'bob', user: 'Bob' });
+  assert.equal(r3.ok, true);
+  // Alice submits resolved text equal to rev 2 on that line (she accepted Bob's rev 2) + real unrelated title edit
+  assert.ok(orig.includes('\\title{Collab Test Paper}'), 'Fixture must contain baseline title');
+  const aliceResolvedRev2 = orig
+    .replace('Hello collaborative world.', 'Bob live edit 2 (CRITICAL).')
+    .replace('\\title{Collab Test Paper}', '\\title{Alice Revised Title}');
+  const revertMergeRes = engine.commitDraft('Alice', 'paper.tex', {
+    mergedContent: aliceResolvedRev2,
+    expectedRev: rev2Snapshot,
+    user: 'Alice',
+  });
+  assert.equal(revertMergeRes.ok, true, `Expected clean 3-way merge preserving Bob's revert: ${revertMergeRes.error}`);
+  assert.ok(
+    revertMergeRes.content.includes('Hello collaborative world.') && !revertMergeRes.content.includes('Bob live edit 2'),
+    'Bob rev 3 revert MUST be preserved (no resurrection of rev 2)!',
+  );
+  assert.ok(
+    revertMergeRes.content.includes('\\title{Alice Revised Title}'),
+    'Alice unrelated title edit must be preserved alongside Bob revert',
+  );
+
+  // 4c. Fail-closed when draft meta is missing on stale expectedRev: must return conflict-marked `merged`
+  //     so a 2nd commit click without resolving markers CANNOT silently bypass & clobber doc.content!
+  const failClosedRes = engine.commitDraft('Alice', 'paper.tex', {
+    mergedContent: orig.replace('Hello collaborative world.', 'Stale overwrite attempt'),
+    expectedRev: 0,
+    user: 'Alice',
+  });
+  assert.equal(failClosedRes.ok, false, 'Missing conflictBase metadata must fail closed, never clobber doc.content');
+  assert.equal(failClosedRes.staleConflictBase, true);
+  assert.equal(typeof failClosedRes.merged, 'string', 'Fallback stale rejection must provide conflict-marked merged text');
+  assert.ok(failClosedRes.merged.includes('<<<<<<< ') && failClosedRes.merged.includes('>>>>>>> '));
+  assert.equal(failClosedRes.sharedRev, doc.rev);
+  const secondClickRes = engine.commitDraft('Alice', 'paper.tex', {
+    mergedContent: failClosedRes.merged,
+    expectedRev: failClosedRes.sharedRev,
+    user: 'Alice',
+  });
+  assert.equal(secondClickRes.ok, false, '2nd click with unresolved fallback conflict markers must be rejected');
+  assert.equal(secondClickRes.hasConflicts, true);
+  assert.equal(secondClickRes.sharedRev, undefined, 'Leftover conflict-marker rejection must omit sharedRev');
+  assert.ok(
+    doc.content.includes('\\title{Alice Revised Title}') && !doc.content.includes('Stale overwrite attempt'),
+    'Shared doc.content must remain untouched after rejected stale/marker commits',
+  );
+
+  // 5. Reflected XSS escaped on GET /r/<malicious> error page + collab_bridge.js CJK header guard
+  const bridgeSrc = readFileSync(new URL('./collab_bridge.js', import.meta.url), 'utf-8');
+  assert.ok(bridgeSrc.includes('/^[\\x20-\\x7e]+$/'), 'collab_bridge.js must guard X-Collab-User header to ISO-8859-1/ASCII');
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'xss-check',
+    dataDir,
+    heartbeatMs: 0,
+    quiet: true,
+  });
+  try {
+    const resp = await fetch(`${srv.baseUrl}/r/%3Cimg%20src=x%20onerror=alert(1)%3E`);
+    assert.equal(resp.status, 404);
+    const html = await resp.text();
+    assert.ok(!html.includes('<img src=x'), 'Unescaped HTML tag reflected in 404 error page!');
+    assert.ok(html.includes('&lt;img'), 'Expected HTML-escaped error text');
   } finally {
     await srv.close();
     rmSync(tmp, { recursive: true, force: true });

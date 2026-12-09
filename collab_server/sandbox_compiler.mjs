@@ -31,7 +31,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 const ALLOWED_ENGINES = new Set(['pdflatex', 'xelatex', 'lualatex']);
 const SKIP_COPY_DIRS = new Set(['.git', '.paper_viewer', 'node_modules', '__pycache__']);
 const SKIP_COPY_EXTS = new Set(['.aux', '.log', '.out', '.toc', '.fls', '.fdb_latexmk', '.synctex', '.gz', '.blg']);
-const PERSISTENT_CACHE_EXTS = new Set(['.aux', '.bbl', '.blg', '.toc', '.out', '.fls', '.fdb_latexmk', '.log', '.lof', '.lot', '.nav', '.snm', '.synctex']);
+const PERSISTENT_CACHE_EXTS = new Set(['.aux', '.bbl', '.blg', '.toc', '.out', '.fls', '.fdb_latexmk', '.log', '.lof', '.lot', '.nav', '.snm', '.synctex', '.cm_bib_sig']);
 
 export function detectAutoEngine(workDir, rootTexName) {
   try {
@@ -182,7 +182,7 @@ async function runMultiPassBuild({
   workDir,
   rootTexName,
   engine = 'pdflatex',
-  runBibtex = false,
+  runBibtex = 'auto',
   sandboxMode = 'local',
   dockerImage = 'chengmen-texlive:latest',
   timeoutMs = 60000,
@@ -193,41 +193,111 @@ async function runMultiPassBuild({
   const outPdf = join(workDir, `${stem}.pdf`);
   const auxFile = join(workDir, `${stem}.aux`);
   const bblFile = join(workDir, `${stem}.bbl`);
+  const bibSigFile = join(workDir, `${stem}.cm_bib_sig`);
   const synctexGz = join(workDir, `${stem}.synctex.gz`);
   const hadWarmAux = existsSync(auxFile);
+
+  const computeBibSig = () => {
+    try {
+      const auxTxt = existsSync(auxFile) ? readFileSync(auxFile, 'utf-8') : '';
+      const bibLines = auxTxt
+        .split(/\r?\n/)
+        .filter((ln) => /^\\(?:citation|bibdata|bibstyle)\{/.test(ln))
+        .join('\n');
+      const hasBibData = auxTxt.includes('\\bibdata{');
+      if (!hasBibData) return { hasBibData: false, sig: '' };
+      const bibMeta = [];
+      const scanBibDir = (dir, relPrefix = '') => {
+        try {
+          for (const ent of readdirSync(dir, { withFileTypes: true })) {
+            if (SKIP_COPY_DIRS.has(ent.name)) continue;
+            const full = join(dir, ent.name);
+            const relName = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+            if (ent.isDirectory()) {
+              scanBibDir(full, relName);
+            } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.bib')) {
+              const st = statSync(full);
+              bibMeta.push(`${relName}:${st.size}:${Math.floor(st.mtimeMs)}`);
+            }
+          }
+        } catch {}
+      };
+      scanBibDir(workDir);
+      bibMeta.sort();
+      const sig = createHash('sha256')
+        .update(bibLines + '\n---\n' + bibMeta.join('|'), 'utf-8')
+        .digest('hex')
+        .slice(0, 24);
+      return { hasBibData: true, sig };
+    } catch {
+      return { hasBibData: false, sig: '' };
+    }
+  };
 
   const pass1 = await runCommandSafe(
     buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
     timeoutMs,
   );
   let combinedLog = pass1.stdout + (pass1.stderr ? `\n${pass1.stderr}` : '');
+  let lastPass = pass1;
+  let anyTimedOut = Boolean(pass1.timedOut);
 
-  let needBib = Boolean(runBibtex);
-  if (!needBib && !pass1.timedOut && !existsSync(bblFile) && existsSync(auxFile)) {
-    try {
-      const auxTxt = readFileSync(auxFile, 'utf-8');
-      if (auxTxt.includes('\\bibdata{')) needBib = true;
-    } catch {}
+  const bibMode = runBibtex === 'auto' ? 'auto' : Boolean(runBibtex);
+  let needBib = bibMode === true;
+  let curBibInfo = { hasBibData: false, sig: '' };
+  if (!anyTimedOut && existsSync(auxFile)) {
+    curBibInfo = computeBibSig();
+    if (!needBib && curBibInfo.hasBibData) {
+      if (!existsSync(bblFile)) {
+        needBib = true;
+      } else if (bibMode === 'auto') {
+        let prevSig = '';
+        try {
+          if (existsSync(bibSigFile)) prevSig = readFileSync(bibSigFile, 'utf-8').trim();
+        } catch {}
+        if (prevSig !== curBibInfo.sig) {
+          needBib = true;
+        }
+      }
+    }
   }
 
-  if (needBib && !pass1.timedOut) {
+  if (needBib && !anyTimedOut) {
     const bibRes = await runCommandSafe(
       buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'bibtex' }),
       Math.min(timeoutMs, 30000),
     );
     combinedLog += `\n--- bibtex ---\n${bibRes.stdout}\n${bibRes.stderr}`;
-    const pass2 = await runCommandSafe(
-      buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
-      timeoutMs,
-    );
-    combinedLog += `\n--- pass 2 ---\n${pass2.stdout}`;
+    anyTimedOut = anyTimedOut || Boolean(bibRes.timedOut);
+    if (bibRes.ok && !bibRes.timedOut && curBibInfo.sig) {
+      try { writeFileSync(bibSigFile, curBibInfo.sig, 'utf-8'); } catch {}
+    }
+    if (!anyTimedOut) {
+      const pass2 = await runCommandSafe(
+        buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
+        timeoutMs,
+      );
+      combinedLog += `\n--- pass 2 ---\n${pass2.stdout}`;
+      lastPass = pass2;
+      anyTimedOut = anyTimedOut || Boolean(pass2.timedOut);
+
+      if (!anyTimedOut) {
+        const pass3 = await runCommandSafe(
+          buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
+          timeoutMs,
+        );
+        combinedLog += `\n--- pass 3 ---\n${pass3.stdout}`;
+        lastPass = pass3;
+        anyTimedOut = anyTimedOut || Boolean(pass3.timedOut);
+      }
+    }
   }
 
   const logFile = join(workDir, `${stem}.log`);
   const fullLog = existsSync(logFile) ? readFileSync(logFile, 'utf-8') : combinedLog;
   const errors = parseLatexLogErrors(fullLog, basename(rootTexName));
   const pdfExists = existsSync(outPdf);
-  const ok = pdfExists && !pass1.timedOut && (pass1.ok || errors.length === 0);
+  const ok = pdfExists && !anyTimedOut && (lastPass.ok || errors.length === 0);
   const elapsedMs = Date.now() - t0;
 
   return {
@@ -241,7 +311,7 @@ async function runMultiPassBuild({
     pdf_path: pdfExists ? outPdf : '',
     pdf_mtime: pdfExists ? statSync(outPdf).mtimeMs / 1000 : null,
     errors,
-    error: ok ? '' : (pass1.timedOut ? '编译超时（已强制中止）' : (errors[0]?.message || pass1.errorMessage || 'LaTeX 编译失败')),
+    error: ok ? '' : (anyTimedOut ? '编译超时（已强制中止）' : (errors[0]?.message || lastPass.errorMessage || 'LaTeX 编译失败')),
     log_tail: fullLog.split(/\r?\n/).slice(-60).join('\n'),
   };
 }
@@ -288,12 +358,14 @@ export function safeUserSlug(userKey) {
   const ascii = raw
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
+    .replace(/^[._]+|[._]+$/g, '')
     .slice(0, 36);
   const hasNonAscii = /[^\x20-\x7e]/.test(raw);
-  if (!ascii || hasNonAscii) {
+  const unsafeDots = !ascii || ascii === '.' || ascii === '..' || ascii.includes('..');
+  if (unsafeDots || hasNonAscii) {
     const hash = createHash('sha256').update(raw, 'utf-8').digest('hex').slice(0, 10);
-    return ascii ? `${ascii}_${hash}` : `u_${hash}`;
+    const cleanPrefix = ascii.replace(/\.+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+    return cleanPrefix ? `${cleanPrefix}_${hash}` : `u_${hash}`;
   }
   return ascii;
 }

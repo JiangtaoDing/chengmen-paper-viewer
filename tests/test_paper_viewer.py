@@ -3811,6 +3811,48 @@ async function callLanRoomApi() {{
             self.assertEqual(res.returncode, 0, f"v1.0.2 collab harness failed:\n{res.stderr}\n{res.stdout}")
             self.assertIn("V102_COLLAB_OK", res.stdout)
 
+    def test_v103_bugfixes_collab_draft_light_theme_diff_comments_and_proxy_security(self):
+        import paper_collab
+
+        # 1. Frontend regressions: no undefined collabSaveDraftNow, light-theme card overrides, chunked SVG preview helper
+        html = paper_viewer.render_viewer_html(mode="mcp-app")
+        self.assertNotIn("collabSaveDraftNow", html)
+        self.assertIn('[data-theme="light"] .zh-card.is-current-page', html)
+        self.assertIn('[data-theme="light"] .zh-card.is-locked', html)
+        self.assertIn('[data-theme="light"] .search-drawer', html)
+        self.assertIn("function loadCollabPreviewPageImage(", html)
+        # saveAndCompileTex checks draft mode BEFORE collabState.connected
+        idx_sc = html.index("async function saveAndCompileTex()")
+        sc_snip = html[idx_sc:idx_sc + 450]
+        self.assertLess(sc_snip.index("collabIsDraftMode"), sc_snip.index("collabIsolatedCompile"))
+
+        # 2. Diff PDF block splitter must ignore commented `% \begin{table}`
+        old_tex = "\\begin{document}\n% \\begin{table}\nOld prose paragraph.\n\\end{document}\n"
+        new_tex = "\\begin{document}\n% \\begin{table}\nNew prose paragraph.\n\\end{document}\n"
+        diff_tex, stats = paper_collab.build_python_latex_diff(old_tex, new_tex)
+        self.assertGreater(stats["added_words"], 0, "Commented % \\begin{table} must not swallow subsequent diffs")
+        self.assertIn("\\CMadd{New}", diff_tex)
+        self.assertIn("\\CMdel{Old}", diff_tex)
+
+        # 3. _is_lan_or_loopback_host rejects lookalike domains like 127.evil.com and 10.attacker.org
+        self.assertTrue(paper_collab._is_lan_or_loopback_host("localhost"))
+        self.assertTrue(paper_collab._is_lan_or_loopback_host("127.0.0.1"))
+        self.assertTrue(paper_collab._is_lan_or_loopback_host("192.168.1.42"))
+        self.assertTrue(paper_collab._is_lan_or_loopback_host("100.64.12.34"))
+        self.assertFalse(paper_collab._is_lan_or_loopback_host("127.evil.com"))
+        self.assertFalse(paper_collab._is_lan_or_loopback_host("10.attacker.org"))
+        self.assertFalse(paper_collab._is_lan_or_loopback_host("192.168.evil.example"))
+        self.assertFalse(paper_collab._is_lan_or_loopback_host("169.254.169.254"))
+
+        # 4. collab_http_proxy blocks path traversal in roomId segment
+        for bad_url in (
+            "http://127.0.0.1:8790/r/../api/room",
+            "http://127.0.0.1:8790/r/%2e%2e/api/room",
+            "http://127.0.0.1:8790/r/./api/room",
+        ):
+            with self.assertRaises(ValueError):
+                paper_collab.collab_http_proxy(bad_url, method="GET", timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -604,6 +604,116 @@ class TestPreToolUseHooks(unittest.TestCase):
         self.assertEqual(out_bad["decision"], "deny")
         self.assertIn("Corrupted lock file", err_bad)
 
+    def test_antigravity_capital_Edits_multi_edit_and_zero_syntax_warnings(self) -> None:
+        # 1. Antigravity edit_file(Edits=[{Target, Replacement}]) MUST be blocked on locked spans
+        paper_lock.update_locks_for_pdf(self.pdf, action="lock", ids=["1-P1"], items=self.items)
+        _, out_blocked, _ = _run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": str(self.tex),
+                    "Edits": [
+                        {
+                            "Target": "Large language models have revolutionized reasoning in science.",
+                            "Replacement": "BYPASSED VIA CAPITAL EDITS",
+                        },
+                    ],
+                },
+            },
+            "cwd": str(self.root),
+        })
+        self.assertEqual(out_blocked["decision"], "deny", "Capital 'Edits' must NEVER bypass locked spans")
+
+        # 2. Empty Edits: [] alongside top-level Target/Replacement MUST fall through and DENY
+        _, out_empty_fallthrough, _ = _run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": str(self.tex),
+                    "Edits": [],
+                    "Target": "Large language models have revolutionized reasoning in science.",
+                    "Replacement": "BYPASSED VIA EMPTY EDITS",
+                },
+            },
+            "cwd": str(self.root),
+        })
+        self.assertEqual(out_empty_fallthrough["decision"], "deny", "Empty Edits: [] must fall through to Target/Replacement")
+
+        # 3. Empty lowercase edits: [] alongside non-empty Edits: [...] MUST check Edits and DENY
+        _, out_mixed_empty, _ = _run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": str(self.tex),
+                    "edits": [],
+                    "Edits": [
+                        {
+                            "Target": "Large language models have revolutionized reasoning in science.",
+                            "Replacement": "BYPASSED VIA MIXED EMPTY",
+                        },
+                    ],
+                },
+            },
+            "cwd": str(self.root),
+        })
+        self.assertEqual(out_mixed_empty["decision"], "deny")
+
+        # 4. Multi-occurrence Target inside Antigravity Edits must enforce replace_all=True (even if replace_all=False spoofed)
+        dup_tex = self.paper_dir / "dup.tex"
+        dup_pdf = self.paper_dir / "dup.pdf"
+        dup_src = (
+            "\\begin{document}\n"
+            "\\section{Introduction}\n"
+            "Shared token alpha in unlocked first paragraph.\n\n"
+            "Large language models have revolutionized reasoning in science. Shared token alpha here too.\n"
+            "\\end{document}\n"
+        )
+        dup_tex.write_text(dup_src, encoding="utf-8")
+        dup_pdf.write_bytes(b"%PDF-1.4\n")
+        dup_items = [
+            {"id": "1-P2", "anchor": "Large language models have revolutionized reasoning", "lines": "4-4"},
+        ]
+        paper_lock.update_locks_for_pdf(dup_pdf, action="lock", ids=["1-P2"], items=dup_items)
+        _, out_dup, _ = _run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": str(dup_tex),
+                    "Edits": [{"Target": "Shared token alpha", "Replacement": "REPLACED", "replace_all": False}],
+                },
+            },
+            "cwd": str(self.root),
+        })
+        self.assertEqual(out_dup["decision"], "deny", "Antigravity Edits must always check all occurrences")
+
+        # 5. Editing ONLY unlocked paragraph via capital Edits -> ALLOWED
+        _, out_ok, _ = _run_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": str(dup_tex),
+                    "Edits": [{"Target": "unlocked first paragraph", "Replacement": "revised first paragraph"}],
+                },
+            },
+            "cwd": str(self.root),
+        })
+        self.assertEqual(out_ok["decision"], "allow")
+
+        # 6. Zero SyntaxWarning / DeprecationWarning when compiling paper_lock.py
+        import warnings
+        src_code = Path(paper_lock.__file__).read_text(encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", SyntaxWarning)
+            warnings.simplefilter("always", DeprecationWarning)
+            compile(src_code, str(paper_lock.__file__), "exec")
+        esc_warns = [w for w in caught if "invalid escape sequence" in str(w.message)]
+        self.assertEqual(esc_warns, [], f"paper_lock.py must have no invalid escape warnings: {esc_warns}")
+
     def test_run_command_guard_blocks_bypasses_and_allows_readonly(self) -> None:
         # Also create a locked paper in non-`paper/` subdir `manuscript/`
         ms_dir = self.root / "manuscript"

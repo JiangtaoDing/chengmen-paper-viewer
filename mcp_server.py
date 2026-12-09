@@ -2302,7 +2302,11 @@ class ChengmenMcpServer:
                 if isinstance(msg, dict) and msg.get("method") == "tools/call":
                     params = msg.get("params")
                     tname = params.get("name") if isinstance(params, dict) else ""
-                    pool = proxy_pool if tname == "app_collab_proxy" else local_pool
+                    pool = (
+                        proxy_pool
+                        if tname in ("app_collab_proxy", "app_updater", "app_search_venue_refs", "app_download_venue_ref")
+                        else local_pool
+                    )
                     pool.submit(_run_async, msg)
                 else:
                     self._write_jsonrpc(self.handle_message(msg))

@@ -24,6 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { safeUserSlug } from './sandbox_compiler.mjs';
 
 const MAX_OP_HISTORY = 600;
 const FLUSH_DEBOUNCE_MS = 650;
@@ -469,16 +470,6 @@ function atomicWriteUtf8(filePath, content) {
   renameSync(tmp, filePath);
 }
 
-function safeUserSlug(userKey) {
-  const cleaned = String(userKey || 'anon')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48);
-  return cleaned || 'anon';
-}
-
 /**
  * Update 1-based line-level author attribution map when `op` transforms `prevText -> nextText`.
  * Automatically shifts unchanged attributed lines below insertions/deletions by exact newline deltas
@@ -712,7 +703,8 @@ export class RoomCollabEngine {
     if (normRel.startsWith('..') || normRel.split('/').includes('..')) {
       throw new Error('Path traversal outside paper directory is forbidden');
     }
-    if (normRel.startsWith('.git/') || normRel === '.git' || normRel.startsWith('.paper_viewer/')) {
+    const lowerSegs = normRel.toLowerCase().split('/');
+    if (lowerSegs.includes('.git') || lowerSegs.includes('.paper_viewer')) {
       throw new Error('Editing internal metadata directory is forbidden');
     }
     const abs = resolve(this.paperDir, normRel);
@@ -1127,7 +1119,22 @@ export class RoomCollabEngine {
     };
   }
 
-  commitDraft(userKey, relPath, { mergedContent = null, clientId = 'draft-merge', user = '' } = {}) {
+  _saveConflictBaseMeta(metaPath, doc) {
+    if (!existsSync(metaPath)) return;
+    try {
+      const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
+      if (meta && typeof meta === 'object') {
+        meta.conflictBaseRev = doc.rev;
+        meta.conflictBaseContent = doc.content;
+        meta.updatedAt = new Date().toISOString();
+        atomicWriteUtf8(metaPath, JSON.stringify(meta, null, 2));
+      }
+    } catch {
+      // non-fatal; commitDraft will fail closed if conflict base is missing
+    }
+  }
+
+  commitDraft(userKey, relPath, { mergedContent = null, expectedRev = null, clientId = 'draft-merge', user = '' } = {}) {
     const doc = this.openDoc(relPath);
     const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, doc.relPath);
     let finalText = mergedContent;
@@ -1136,6 +1143,7 @@ export class RoomCollabEngine {
       const preview = this.previewMergeDraft(userKey, normRel);
       if (!preview.ok) return preview;
       if (preview.hasConflicts) {
+        this._saveConflictBaseMeta(metaPath, doc);
         return {
           ok: false,
           hasConflicts: true,
@@ -1145,10 +1153,70 @@ export class RoomCollabEngine {
           error: `存在 ${preview.conflictCount} 处重叠行冲突，请先在编辑器中解决冲突标记后再合并提交`,
         };
       }
-      finalText = preview.merged;
+      finalText = preview.merged.replace(/\r\n/g, '\n');
+    } else {
+      finalText = finalText.replace(/\r\n/g, '\n');
+      if (finalText.includes('<<<<<<< ') && finalText.includes('=======') && finalText.includes('>>>>>>> ')) {
+        return {
+          ok: false,
+          hasConflicts: true,
+          error: '提交内容仍包含未解决的冲突标记 (<<<<<<< / ======= / >>>>>>>)，请先清理',
+        };
+      }
+
+      if (Number.isInteger(expectedRev) && expectedRev >= 0 && expectedRev !== doc.rev) {
+        // Shared document advanced while user was manually resolving conflicts — merge strictly
+        // against the exact shared snapshot at expectedRev (never rev 0 and never fail-open to doc.content).
+        let conflictBaseContent = null;
+        if (existsSync(metaPath)) {
+          try {
+            const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
+            if (meta && meta.conflictBaseRev === expectedRev && typeof meta.conflictBaseContent === 'string') {
+              conflictBaseContent = meta.conflictBaseContent;
+            }
+          } catch {}
+        }
+        if (typeof conflictBaseContent !== 'string') {
+          if (finalText !== doc.content) {
+            const oursLabel = `${user || userKey} 的待提交稿`;
+            const theirsLabel = `最新公共稿 (rev ${doc.rev})`;
+            const fb = threeWayMerge('', finalText, doc.content, { oursLabel, theirsLabel });
+            const fallbackMerged = fb.hasConflicts
+              ? fb.merged
+              : `<<<<<<< ${oursLabel}\n${finalText}\n=======\n${doc.content}\n>>>>>>> ${theirsLabel}`;
+            this._saveConflictBaseMeta(metaPath, doc);
+            return {
+              ok: false,
+              hasConflicts: true,
+              staleConflictBase: true,
+              conflictCount: fb.conflictCount || 1,
+              merged: fallbackMerged,
+              sharedRev: doc.rev,
+              error: `解决冲突期间公共稿已推进至 rev ${doc.rev}，且缺少基线快照；已标注差异块，请核对并清理冲突标记后再提交`,
+            };
+          }
+        } else {
+          const reMerged = threeWayMerge(conflictBaseContent, finalText, doc.content, {
+            oursLabel: `${user || userKey} 的已解决稿`,
+            theirsLabel: `最新公共稿 (rev ${doc.rev})`,
+          });
+          if (reMerged.hasConflicts) {
+            this._saveConflictBaseMeta(metaPath, doc);
+            return {
+              ok: false,
+              hasConflicts: true,
+              staleConflictBase: true,
+              conflictCount: reMerged.conflictCount,
+              merged: reMerged.merged,
+              sharedRev: doc.rev,
+              error: `解决冲突期间公共稿已推进至 rev ${doc.rev} 并产生新冲突，请确认最新合并内容后再提交`,
+            };
+          }
+          finalText = reMerged.merged.replace(/\r\n/g, '\n');
+        }
+      }
     }
 
-    finalText = finalText.replace(/\r\n/g, '\n');
     if (finalText.includes('<<<<<<< ') && finalText.includes('=======') && finalText.includes('>>>>>>> ')) {
       return {
         ok: false,
