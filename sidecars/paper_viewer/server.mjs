@@ -122,6 +122,7 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --toolbar: #25282e;
       --panel: #202228;
       --card: #282b33;
+      --popover-bg: #252830;
       --card-hover: #2f333d;
       --card-active: #2a354a;
       --border: #3a3e47;
@@ -154,6 +155,7 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --toolbar: #ffffff;
       --panel: #f8f9fb;
       --card: #ffffff;
+      --popover-bg: #ffffff;
       --card-hover: #eef2f7;
       --card-active: rgba(37, 99, 235, 0.10);
       --border: #d5dbe4;

@@ -3870,8 +3870,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       --bg: var(--color-background-primary, #1a1c20);
       --toolbar: var(--color-background-secondary, #25282e);
       --panel: var(--color-background-secondary, #202228);
-      --card: var(--color-background-tertiary, #282b33);
-      --card-hover: var(--color-background-secondary, #2f333d);
+      --card: #282b33;
+      --popover-bg: #252830;
+      --card-hover: #2f333d;
       --card-active: #2a354a;
       --border: var(--color-border-primary, #3a3e47);
       --border-subtle: var(--color-border-secondary, #333845);
@@ -3883,16 +3884,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       --accent-soft: rgba(106, 161, 255, 0.16);
       --todo: var(--color-text-warning, #f6b73c);
       --todo-soft: rgba(246, 183, 60, 0.16);
-      --btn-bg: var(--color-background-tertiary, #32363f);
-      --btn-hover: var(--color-border-primary, #404550);
+      --btn-bg: #32363f;
+      --btn-hover: #404550;
     }
     [data-theme="light"] {
       color-scheme: light;
       --bg: var(--color-background-primary, #f4f6f9);
       --toolbar: var(--color-background-secondary, #ffffff);
       --panel: var(--color-background-secondary, #f8f9fb);
-      --card: var(--color-background-primary, #ffffff);
-      --card-hover: var(--color-background-tertiary, #eef2f7);
+      --card: #ffffff;
+      --popover-bg: #ffffff;
+      --card-hover: #eef2f7;
       --card-active: rgba(37, 99, 235, 0.10);
       --border: var(--color-border-primary, #d5dbe4);
       --border-subtle: var(--color-border-secondary, #e2e8f0);
@@ -3902,8 +3904,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       --tertiary: var(--color-text-tertiary, #7a8599);
       --accent: var(--color-ring-info, #2563eb);
       --accent-soft: rgba(37, 99, 235, 0.12);
-      --btn-bg: var(--color-background-tertiary, #eef2f7);
-      --btn-hover: var(--color-border-primary, #dde4ee);
+      --btn-bg: #eef2f7;
+      --btn-hover: #dde4ee;
+    }
+    /* Guaranteed opaque surface tokens on <body> so host inline :root theme variables never make popovers translucent */
+    body {
+      --cm-popover-bg: #252830;
+      --card: #282b33;
+      --btn-bg: #32363f;
+    }
+    [data-theme="light"] body {
+      --cm-popover-bg: #ffffff;
+      --card: #ffffff;
+      --btn-bg: #eef2f7;
     }
     * { box-sizing: border-box; }
     html, body {
@@ -4407,8 +4420,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       left: 8px;
       width: min(268px, calc(100vw - 16px));
       max-width: calc(100vw - 16px);
-      background: #22262e;
-      border: 1px solid #424a59;
+      background: var(--cm-popover-bg, #252830);
+      border: 1px solid var(--border);
       border-radius: 8px;
       box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
       padding: 9px;
@@ -4899,7 +4912,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       max-width: 560px;
       max-height: 86vh;
       overflow-y: auto;
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--accent);
       border-radius: 10px;
       box-shadow: 0 16px 42px rgba(0, 0, 0, 0.55);
@@ -5072,7 +5085,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       width: 100%;
       max-width: 780px;
       max-height: min(88vh, 720px);
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 16px 18px;
@@ -6050,7 +6063,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       max-width: 340px;
       max-height: 210px;
       overflow-y: auto;
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--accent);
       border-radius: 6px;
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
@@ -6111,12 +6124,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       max-width: calc(100vw - 16px);
       max-height: 72vh;
       overflow-y: auto;
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
       padding: 10px;
-      z-index: 95;
+      z-index: 105;
       flex-direction: column;
       gap: 8px;
       font-size: 11.5px;
@@ -6133,12 +6146,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       max-width: calc(100vw - 16px);
       max-height: 76vh;
       overflow-y: auto;
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
       padding: 10px;
-      z-index: 95;
+      z-index: 105;
       flex-direction: column;
       gap: 8px;
       font-size: 11.5px;
@@ -6186,12 +6199,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       max-width: calc(100vw - 16px);
       max-height: 76vh;
       overflow-y: auto;
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
       padding: 10px;
-      z-index: 96;
+      z-index: 106;
       flex-direction: column;
       gap: 8px;
       font-size: 11.5px;
@@ -6855,7 +6868,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: flex;
       flex-direction: column;
       gap: 10px;
-      background: var(--card);
+      background: var(--cm-popover-bg, #252830);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 10px;
@@ -7113,6 +7126,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <span id="collabLanStatus" style="font-weight:600;font-size:11px;flex:1;">🏠 局域网一键开房</span>
                 <input id="collabLanPortInput" class="collab-lan-port" type="number" min="1024" max="65535" value="8790" title="局域网协同监听端口（默认 8790）" />
                 <button id="collabLanStartBtn" class="tex-compile-btn" style="height:25px;font-size:11px;padding:0 10px;white-space:nowrap;">🏠 一键开房</button>
+                <button id="collabLanAttachBtn" class="tex-compile-btn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;" title="以房主身份接入当前运行中的局域网房间">🔗 接入房间</button>
                 <button id="collabLanStopBtn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;border-color:rgba(239,68,68,0.5);color:#fca5a5;">⏹ 关房</button>
               </div>
               <div id="collabLanActivePanel" style="display:none;flex-direction:column;gap:5px;">
@@ -17297,9 +17311,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }, intervalMs);
     }
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && (!IS_MCP_APP || currentPdfPath || currentFile)) {
-        loadMeta(true, true);
-        loadZh(true);
+      if (!document.hidden) {
+        if (!IS_MCP_APP || currentPdfPath || currentFile) {
+          loadMeta(true, true);
+          loadZh(true);
+        }
+        if (typeof collabState !== 'undefined' && collabState && collabState.transport === 'relay') {
+          if (collabState.connected && typeof collabState.relayWakePoll === 'function') {
+            collabState.relayWakePoll();
+          } else if (!collabState.connected && collabState.connecting && collabState.reconnectTimer && !collabState.manualDisconnect) {
+            clearTimeout(collabState.reconnectTimer);
+            collabState.reconnectTimer = null;
+            collabState.connectEpoch = (collabState.connectEpoch || 0) + 1;
+            connectCollabViaRelay(collabState.connectEpoch);
+          }
+        }
       }
     });
 
@@ -17460,6 +17486,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       draftHasConflict: false,
       draftBehindBy: 0,
       relayReconnectAttempt: 0,
+      relaySilentReconnect: false,
+      relayReconnectToastShown: false,
+      relayWakePoll: null,
       sessionHeartbeatTimer: null,
       connectEpoch: 0,
     };
@@ -17477,7 +17506,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       } catch (_) {}
       return fresh;
     }
-    const COLLAB_TAB_ID = getOrCreateCollabId('session', 'chengmen_collab_tab_id', 'tab');
+    // Per-instance unique tab ID (never shared via sessionStorage across Sidecar/Sidebar
+    // webviews or duplicated browser tabs, preventing mutual eviction reconnect loops).
+    const COLLAB_TAB_ID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     const COLLAB_DEVICE_ID = getOrCreateCollabId('local', 'chengmen_collab_device_id', 'dev');
 
     function isGenericCollabNick(name) {
@@ -17709,9 +17740,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }, 120000);
     }
 
-    function scheduleRelayReconnect(reason = '', customDelayMs = 0) {
+    function scheduleRelayReconnect(reason = '', customDelayMs = 0, { silent = false } = {}) {
       if (collabState.manualDisconnect) return;
       if (!collabState.apiBase || !collabState.token) return;
+      collabState.relayWakePoll = null;
       if (collabState.relayPollTimer) {
         clearTimeout(collabState.relayPollTimer);
         collabState.relayPollTimer = null;
@@ -17727,9 +17759,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabState.relaySending = false;
       const attempt = (collabState.relayReconnectAttempt || 0) + 1;
       collabState.relayReconnectAttempt = attempt;
+      const isSilent = Boolean(silent && attempt === 1);
+      collabState.relaySilentReconnect = isSilent;
       const MAX_RETRIES = 24;
       if (attempt > MAX_RETRIES) {
         collabState.connecting = false;
+        collabState.relaySilentReconnect = false;
+        collabState.relayReconnectToastShown = false;
         collabUpdateUi();
         showToast('⚠ 协同房间长时间无响应，已暂停自动重连（点击 🌐 协同 可随时重新接入）');
         return;
@@ -17739,7 +17775,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         ? customDelayMs
         : backoffSteps[Math.min(attempt - 1, backoffSteps.length - 1)];
       collabUpdateUi();
-      if (attempt === 1 && reason) {
+      if (!isSilent && reason && !collabState.relayReconnectToastShown) {
+        collabState.relayReconnectToastShown = true;
         showToast(`🔄 ${reason}`);
       }
       collabState.reconnectTimer = setTimeout(() => {
@@ -17960,7 +17997,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       })
         .then((res) => {
           if (res && res.expired) {
-            scheduleRelayReconnect('协同房间已重启，正在自动重连…', 1000);
+            scheduleRelayReconnect('协同会话已过期，正在自动重连…', 250, { silent: true });
             return;
           }
           if (res && res.status === 403) {
@@ -18012,10 +18049,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const memberCount = uniqueMembers.length;
 
       if (collabMenuBtn) {
-        if (online) {
+        if (online || collabState.relaySilentReconnect) {
           collabMenuBtn.textContent = isDraft
-            ? `📝 草稿 · ${memberCount}人`
-            : `🟢 协同 · ${memberCount}人`;
+            ? `📝 草稿 · ${Math.max(1, memberCount)}人`
+            : `🟢 协同 · ${Math.max(1, memberCount)}人`;
           collabMenuBtn.classList.add('active');
         } else if (collabState.connecting && collabState.token) {
           collabMenuBtn.textContent = '🔄 协同重连中';
@@ -18039,12 +18076,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabRoleBadge.textContent = collabState.role || 'viewer';
       }
       if (collabRoomMeta) {
+        const lanAlive = Boolean(typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running);
         collabRoomMeta.textContent = online
           ? `论文：${collabState.roomTitle || collabState.roomId} · 编译沙箱：${collabState.sandboxMode || 'local'} · 当前文件版本 rev ${collabState.rev}`
-          : '启动 collab_server/server.mjs 后，可将邀请链接粘贴到下方接入多人实时协同或异步草稿模式。';
+          : (lanAlive
+            ? `本机局域网房间运行中（端口 ${lanRoomState.port}），点击下方「🔗 接入房间」即可实时同步在线成员与光标。`
+            : '同实验室局域网可直接点下方「🏠 一键开房」，或粘贴他人分享的邀请链接加入。');
       }
       if (collabOnlineSection) collabOnlineSection.style.display = online ? 'flex' : 'none';
       if (collabConnectForm) collabConnectForm.style.display = online ? 'none' : 'flex';
+      if (typeof collabLanAttachBtn !== 'undefined' && collabLanAttachBtn && typeof lanRoomState !== 'undefined' && lanRoomState) {
+        const showAttach = Boolean(lanRoomState.running && !online && !collabState.connecting && !collabState.remoteRpcUrl);
+        collabLanAttachBtn.style.display = showAttach ? 'inline-flex' : 'none';
+      }
 
       if (collabModeLiveBtn) {
         collabModeLiveBtn.classList.toggle('active', !isDraft);
@@ -18668,8 +18712,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function disconnectCollabRoom(manual = true) {
       collabState.connectEpoch = (collabState.connectEpoch || 0) + 1;
       collabState.manualDisconnect = manual;
+      collabState.relayWakePoll = null;
       if (manual) {
         collabState.relayReconnectAttempt = 0;
+        collabState.relaySilentReconnect = false;
+        collabState.relayReconnectToastShown = false;
         if (collabState.sessionHeartbeatTimer) {
           clearInterval(collabState.sessionHeartbeatTimer);
           collabState.sessionHeartbeatTimer = null;
@@ -18865,9 +18912,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           showToast('安全中继接入失败: ' + (res?.error || '房间未响应'));
           return;
         }
+        const shouldAnnounceReconnect = Boolean(collabState.relayReconnectToastShown);
         collabState.connecting = false;
         collabState.connected = true;
         collabState.relayReconnectAttempt = 0;
+        collabState.relaySilentReconnect = false;
+        collabState.relayReconnectToastShown = false;
         collabState.clientId = res.clientId;
         if (Array.isArray(res.messages)) {
           for (const m of res.messages) collabHandleServerMsg(m);
@@ -18875,7 +18925,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabUpdateUi();
         if (currentTex && currentTex.available) collabJoinActiveFile();
         if (wasReconnecting) {
-          showToast('✅ 已自动重连至协同房间');
+          if (shouldAnnounceReconnect) {
+            showToast('✅ 已自动重连至协同房间');
+          }
           if (IS_MCP_APP && MCP_BRIDGE && collabState.remoteRpcUrl && !currentPdfPath) {
             MCP_BRIDGE.callTool('open_paper', {}, 10).then((sc) => {
               if (sc) applyOpenPaperPayload(sc);
@@ -18884,16 +18936,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
 
         let consecutiveFails = 0;
+        let lastRelayPollAt = Date.now();
+        const HIDDEN_KEEPALIVE_MS = 20000;
         const scheduleRelayPoll = (delayMs) => {
           if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
+          if (collabState.relayPollTimer) {
+            clearTimeout(collabState.relayPollTimer);
+            collabState.relayPollTimer = null;
+          }
           collabState.relayPollTimer = setTimeout(async () => {
             collabState.relayPollTimer = null;
             if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
-            if (document.hidden) {
-              scheduleRelayPoll(1200);
+            const nowMs = Date.now();
+            if (document.hidden && (nowMs - lastRelayPollAt) < HIDDEN_KEEPALIVE_MS) {
+              scheduleRelayPoll(Math.min(5000, Math.max(1200, HIDDEN_KEEPALIVE_MS - (nowMs - lastRelayPollAt))));
               return;
             }
             const t0 = Date.now();
+            lastRelayPollAt = t0;
             try {
               const p = await collabProxyRequest(collabState.apiBase + '/relay', {
                 method: 'POST',
@@ -18902,7 +18962,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               });
               if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
               if (p && p.expired) {
-                scheduleRelayReconnect('协同房间已重启，正在自动重连…', 1000);
+                scheduleRelayReconnect('协同会话已过期，正在自动重连…', 250, { silent: true });
                 return;
               }
               if (p && p.status === 403) {
@@ -18929,11 +18989,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               return;
             }
             const rtt = Date.now() - t0;
-            const nextDelay = consecutiveFails > 0
-              ? 1800
-              : (rtt > 350 ? Math.min(2200, Math.max(1200, Math.round(rtt * 1.5))) : 500);
+            const nextDelay = document.hidden
+              ? 5000
+              : (consecutiveFails > 0
+                ? 1800
+                : (rtt > 350 ? Math.min(2200, Math.max(1200, Math.round(rtt * 1.5))) : 500));
             scheduleRelayPoll(nextDelay);
           }, delayMs);
+        };
+        collabState.relayWakePoll = () => {
+          if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
+          if (collabState.relayPollTimer) {
+            scheduleRelayPoll(50);
+          }
         };
         scheduleRelayPoll(500);
       } catch (err) {
@@ -19247,6 +19315,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const collabLanStatus = document.getElementById('collabLanStatus');
     const collabLanPortInput = document.getElementById('collabLanPortInput');
     const collabLanStartBtn = document.getElementById('collabLanStartBtn');
+    const collabLanAttachBtn = document.getElementById('collabLanAttachBtn');
     const collabLanStopBtn = document.getElementById('collabLanStopBtn');
     const collabLanActivePanel = document.getElementById('collabLanActivePanel');
     const collabLanIpSelect = document.getElementById('collabLanIpSelect');
@@ -19268,6 +19337,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       roomId: '',
       pdfPath: '',
       sharedRooms: [],
+      lastStatusPayload: null,
     };
 
     // Hide local LAN host panel when already browsing a remote collaborator room URL
@@ -19335,6 +19405,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabLanStartBtn.style.display = lanRoomState.running ? 'none' : 'inline-flex';
         collabLanStartBtn.disabled = lanRoomState.busy;
       }
+      if (collabLanAttachBtn) {
+        const showAttach = Boolean(
+          lanRoomState.running
+          && !collabState.connected
+          && !collabState.connecting
+          && !collabState.remoteRpcUrl
+        );
+        collabLanAttachBtn.style.display = showAttach ? 'inline-flex' : 'none';
+        collabLanAttachBtn.disabled = lanRoomState.busy;
+      }
       if (collabLanStopBtn) {
         collabLanStopBtn.style.display = lanRoomState.running ? 'inline-flex' : 'none';
         collabLanStopBtn.disabled = lanRoomState.busy;
@@ -19399,6 +19479,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       lanRoomState.firewallCmd = res.firewall_cmd || '';
       lanRoomState.roomId = res.room_id || '';
       lanRoomState.pdfPath = res.pdf_path || currentPdfPath || '';
+      lanRoomState.lastStatusPayload = res;
       if (!lanRoomState.selectedIp || !(lanRoomState.links_by_ip && lanRoomState.links_by_ip[lanRoomState.selectedIp])) {
         lanRoomState.selectedIp = lanRoomState.primaryIp;
       }
@@ -19406,11 +19487,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       applyLanSelectedIpLinks();
     }
 
-    async function refreshLanRoomStatus() {
+    async function refreshLanRoomStatus({ autoAttach = true } = {}) {
       if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
       try {
         const res = await callLanRoomApi('status');
         applyLanStatusPayload(res);
+        if (
+          autoAttach
+          && res && res.running && res.current_pdf_shared && res.local_ws_url && res.owner_token
+          && !collabState.connected && !collabState.connecting
+          && !collabState.remoteRpcUrl && !collabState.manualDisconnect
+        ) {
+          attachHostToLanRoom(res);
+        }
       } catch (_) {}
     }
 
@@ -19478,6 +19567,31 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         } finally {
           lanRoomState.busy = false;
           renderLanRoomPanel();
+        }
+      };
+    }
+
+    if (collabLanAttachBtn) {
+      collabLanAttachBtn.onclick = async () => {
+        if (lanRoomState.busy) return;
+        collabState.manualDisconnect = false;
+        const cached = lanRoomState.lastStatusPayload;
+        if (cached && cached.running && cached.current_pdf_shared && cached.local_ws_url && cached.owner_token) {
+          attachHostToLanRoom(cached);
+          showToast(`🔗 已接入当前论文协同房间 (端口 ${cached.port || lanRoomState.port})`);
+          return;
+        }
+        try {
+          const res = await callLanRoomApi('status');
+          if (res && res.running && res.current_pdf_shared && res.local_ws_url && res.owner_token) {
+            attachHostToLanRoom(res);
+            showToast(`🔗 已接入当前论文协同房间 (端口 ${res.port || lanRoomState.port})`);
+          } else {
+            applyLanStatusPayload(res || { running: false, shared_rooms: [] });
+            showToast('当前论文的局域网房间未在运行');
+          }
+        } catch (e) {
+          showToast('接入房间失败: ' + (e?.message || e));
         }
       };
     }
@@ -19561,17 +19675,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     async function syncCollabForCurrentPaper() {
       if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
       if (collabState.remoteRpcUrl) return;
-      if (IS_MCP_APP && !isPersistentSidecarEnv()) return;
       const curKey = normCollabPdfKey(currentPdfPath);
       // If currently connected as local host to a DIFFERENT paper, detach local UI WS
       // WITHOUT stopping the previous paper's shared room in the background!
       if (collabState.connected && !collabState.remoteRpcUrl && lanRoomState.pdfPath) {
         if (curKey && normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
-          disconnectCollabRoom(true);
+          disconnectCollabRoom(false);
+          if (collabState.sessionHeartbeatTimer) {
+            clearInterval(collabState.sessionHeartbeatTimer);
+            collabState.sessionHeartbeatTimer = null;
+          }
           lanRoomState.running = false;
           lanRoomState.links_by_ip = null;
           lanRoomState.roomId = '';
           lanRoomState.pdfPath = '';
+          lanRoomState.lastStatusPayload = null;
           collabState.inviteLinks = {};
           collabUpdateUi();
           renderLanRoomPanel();
@@ -19581,8 +19699,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       try {
         const st = await callLanRoomApi('status', { pdf_path: currentPdfPath });
         if (st && st.running && st.current_pdf_shared && st.local_ws_url && st.owner_token) {
-          if ((!collabState.connected && !collabState.connecting) || normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
+          if (
+            (!collabState.connected && !collabState.connecting && !collabState.manualDisconnect)
+            || normCollabPdfKey(lanRoomState.pdfPath) !== curKey
+          ) {
             attachHostToLanRoom(st);
+          } else {
+            applyLanStatusPayload(st);
           }
         } else {
           applyLanStatusPayload(st || { running: false, shared_rooms: [] });
@@ -19710,10 +19833,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     window.addEventListener('beforeunload', collabNotifyUnloadDisconnect);
 
     // Auto-connect immediately when served directly by collab_server/server.mjs,
-    // otherwise seamlessly restore persisted host/guest collaboration sessions in Sidecar / HTTP mode.
+    // otherwise seamlessly restore persisted host/guest collaboration sessions in Sidecar / MCP App / HTTP mode.
     if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl && window.__CHENGMEN_COLLAB__.token) {
       connectCollabRoom(window.__CHENGMEN_COLLAB__);
-    } else if (!IS_MCP_APP || window.__CHENGMEN_RPC_TOKEN__ || window.sidecar || loadCollabSessionMetaLocal()) {
+    } else {
       setTimeout(() => { autoRestoreCollabSession(); }, 600);
     }
 

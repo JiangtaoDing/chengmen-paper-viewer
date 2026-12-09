@@ -363,8 +363,9 @@ export async function startCollabServer({
   const compileScheduler = new CompileScheduler({ maxConcurrent: maxConcurrentCompiles });
   const worker = new PythonMcpWorker({ pythonExe, dataDir: join(absDataDir, 'worker_data') });
 
+  const RELAY_SESSION_TTL_MS = 300_000; // 5 min: tolerate Electron/browser background timer throttling
   const relayReaper = setInterval(() => {
-    const cutoff = Date.now() - 45_000;
+    const cutoff = Date.now() - RELAY_SESSION_TTL_MS;
     for (const [cid, entry] of relayClients.entries()) {
       if (entry.lastSeen < cutoff) {
         relayClients.delete(cid);
@@ -372,7 +373,7 @@ export async function startCollabServer({
         entry.engine.broadcast({ type: 'presence', members: entry.engine.listPresence() });
       }
     }
-  }, 15_000);
+  }, 30_000);
   if (typeof relayReaper.unref === 'function') relayReaper.unref();
 
   function dispatchCollabMsg({ room, role, engine, client, ws, msg }) {

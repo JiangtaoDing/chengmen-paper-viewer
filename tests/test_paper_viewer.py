@@ -3728,6 +3728,89 @@ class TestRegionMatchingAndSynctexSync(unittest.TestCase):
                 chk = subprocess.run([node_bin, "--check", str(jf)], capture_output=True, text=True, timeout=10)
                 self.assertEqual(chk.returncode, 0, f"Script {idx} JS syntax error:\n{chk.stderr}")
 
+    def test_v102_opaque_popovers_and_host_lan_auto_attach(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        # 1. Popovers and buttons must NOT depend on translucent host --color-background-tertiary
+        self.assertIn("--cm-popover-bg: #252830;", html)
+        self.assertIn("background: var(--cm-popover-bg, #252830);", html)
+        self.assertNotIn("--card: var(--color-background-tertiary", html)
+        self.assertNotIn("--btn-bg: var(--color-background-tertiary", html)
+        self.assertIn('id="collabLanAttachBtn"', html)
+
+        # 2. Zero .innerHTML after Phase 3 marker
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        # 3. Node harness: refreshLanRoomStatus and syncCollabForCurrentPaper must auto-attach host
+        #    in pure MCP App mode when a local LAN room is already running for the current PDF.
+        node_bin = shutil.which("node")
+        if node_bin:
+            def extract_fn(header: str) -> str:
+                start = html.index(header)
+                brace = html.index(") {", start) + 2
+                depth = 0
+                for idx in range(brace, len(html)):
+                    ch = html[idx]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return html[start:idx + 1]
+                raise AssertionError(f"Unbalanced braces for {header}")
+
+            fn_norm = extract_fn("function normCollabPdfKey(")
+            fn_refresh = extract_fn("async function refreshLanRoomStatus(")
+            fn_sync = extract_fn("async function syncCollabForCurrentPaper(")
+            harness = f"""
+const window = {{}};
+const IS_MCP_APP = true;
+let currentPdfPath = 'G:\\\\proj\\\\paper\\\\main.pdf';
+const lanRoomState = {{ running: false, pdfPath: '', links_by_ip: null, roomId: '', lastStatusPayload: null }};
+const collabState = {{ connected: false, connecting: false, remoteRpcUrl: '', manualDisconnect: false, inviteLinks: {{}}, sessionHeartbeatTimer: null }};
+let attachCalls = 0;
+let applyCalls = 0;
+function applyLanStatusPayload(r) {{ applyCalls += 1; lanRoomState.running = Boolean(r && r.running); }}
+function attachHostToLanRoom(r) {{ attachCalls += 1; collabState.connected = true; lanRoomState.pdfPath = r.pdf_path; }}
+function disconnectCollabRoom() {{ collabState.connected = false; }}
+function collabUpdateUi() {{}}
+function renderLanRoomPanel() {{}}
+async function callLanRoomApi() {{
+  return {{
+    ok: true, running: true, current_pdf_shared: true, port: 8790,
+    pdf_path: currentPdfPath, local_ws_url: 'ws://127.0.0.1:8790/r/main/ws',
+    local_api_base: 'http://127.0.0.1:8790/r/main/api', owner_token: 'own_123',
+  }};
+}}
+{fn_norm}
+{fn_refresh}
+{fn_sync}
+(async () => {{
+  await refreshLanRoomStatus();
+  if (attachCalls !== 1 || !collabState.connected) {{
+    throw new Error('Expected refreshLanRoomStatus to auto-attach host when room is running');
+  }}
+  // Manual disconnect must be respected by automatic refresh/sync
+  collabState.connected = false;
+  collabState.manualDisconnect = true;
+  await refreshLanRoomStatus();
+  if (attachCalls !== 1) {{
+    throw new Error('Must NOT auto-attach after explicit manualDisconnect');
+  }}
+  // Pure MCP App mode (no window.sidecar) must auto-attach in syncCollabForCurrentPaper when not manually disconnected
+  collabState.manualDisconnect = false;
+  lanRoomState.pdfPath = '';
+  await syncCollabForCurrentPaper();
+  if (attachCalls !== 2 || !collabState.connected) {{
+    throw new Error('Expected syncCollabForCurrentPaper to attach host in pure MCP App mode');
+  }}
+  console.log('V102_COLLAB_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"v1.0.2 collab harness failed:\n{res.stderr}\n{res.stdout}")
+            self.assertIn("V102_COLLAB_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
