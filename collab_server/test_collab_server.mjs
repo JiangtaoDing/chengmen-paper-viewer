@@ -1260,3 +1260,62 @@ test('v1.0.4 rooms scope, synctex publish & WS comments_updated / mtime / extern
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('v1.0.5 presence hostKey normalization for WS & HTTP relay clients', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v105-hostkey-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath } = makeMinimalTexAndPdf(paperDir);
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'v105-hk',
+    dataDir,
+    heartbeatMs: 0,
+    quiet: true,
+  });
+
+  let wsOwner = null;
+  try {
+    const room = srv.initialRooms[0];
+    const base = srv.baseUrl;
+    const wsBase = base.replace(/^http:/, 'ws:');
+
+    // 1. Local WS owner gets hostKey === 'host-local' in welcome and presence
+    wsOwner = await connectWebSocket(`${wsBase}/r/v105-hk/ws?token=${room.tokens.owner}&user=Collaborator&deviceId=dev_ws`);
+    const welcomeWs = await waitForWsMessage(wsOwner, (m) => m.type === 'welcome');
+    assert.equal(welcomeWs.hostKey, 'host-local');
+    assert.equal(welcomeWs.members[0].hostKey, 'host-local');
+
+    // 2. Local HTTP relay owner (simulating sandboxed MCP App iframe with distinct random deviceId) also gets 'host-local'
+    const relayConn = await fetch(`${base}/r/v105-hk/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.owner },
+      body: JSON.stringify({ action: 'connect', user: 'Collaborator', tabId: 'tab_iframe1', deviceId: 'dev_random_1' }),
+    }).then((r) => r.json());
+    assert.equal(relayConn.ok, true);
+    const welcomeRly = relayConn.messages.find((m) => m.type === 'welcome');
+    assert.equal(welcomeRly.hostKey, 'host-local');
+    assert.equal(welcomeRly.members.length, 2);
+    assert.ok(welcomeRly.members.every((m) => m.hostKey === 'host-local'));
+
+    // 3. Disconnect relay cleanly drops presence back to 1
+    const discResp = await fetch(`${base}/r/v105-hk/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.owner },
+      body: JSON.stringify({ action: 'disconnect', clientId: relayConn.clientId }),
+    }).then((r) => r.json());
+    assert.equal(discResp.ok, true);
+    const roomInfo = await fetch(`${base}/r/v105-hk/api/room`, {
+      headers: { 'X-Collab-Token': room.tokens.owner },
+    }).then((r) => r.json());
+    assert.equal(roomInfo.members.length, 1);
+  } finally {
+    try { wsOwner?.close(); } catch {}
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

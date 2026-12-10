@@ -6311,6 +6311,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       width: min(376px, calc(100vw - 16px));
       max-width: calc(100vw - 16px);
       max-height: 76vh;
+      overflow-x: hidden;
       overflow-y: auto;
       background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
@@ -6364,6 +6365,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       width: min(356px, calc(100vw - 16px));
       max-width: calc(100vw - 16px);
       max-height: 76vh;
+      overflow-x: hidden;
       overflow-y: auto;
       background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
@@ -7351,9 +7353,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <div class="muted" style="font-size:10.5px;">复制带角色权限的房间邀请链接</div>
                 <div id="collabInviteBtns" class="collab-invite-btns"></div>
               </div>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input id="collabNickInput" type="text" placeholder="我的协作昵称..." style="flex:1;height:24px;font-size:11px;padding:0 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;" />
-                <button id="collabDisconnectBtn" style="height:24px;font-size:11px;padding:0 8px;">断开</button>
+              <div style="display:flex;gap:6px;align-items:center;min-width:0;">
+                <input id="collabNickInput" type="text" placeholder="我的协作昵称..." style="flex:1;min-width:0;height:24px;font-size:11px;padding:0 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;" />
+                <button id="collabDisconnectBtn" style="height:24px;font-size:11px;padding:0 8px;flex-shrink:0;white-space:nowrap;">断开</button>
               </div>
             </div>
             <div id="collabConnectForm" class="collab-connect-form">
@@ -7963,6 +7965,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     let suppressAutoFollowTimer = null;
     let lastRenderedFilterPage = null;
     let fileSwitchEpoch = 0;
+    let viewerScrollLockSeq = 0;
     let openPayloadSeq = 0;
     let metaInFlight = false;
     let zhInFlight = false;
@@ -10988,6 +10991,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       suppressAutoFollowBriefly(750);
+      viewerScrollLockSeq += 1;
       currentPage = primary.page;
       pageInput.value = primary.page;
       ensureMcpPageLoaded(primary.page, 8);
@@ -11080,6 +11084,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       suppressAutoFollowBriefly(750);
+      viewerScrollLockSeq += 1;
       currentPage = primary.page;
       pageInput.value = primary.page;
       ensureMcpPageLoaded(primary.page, 8);
@@ -13094,6 +13099,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       suppressAutoFollowBriefly(750);
+      viewerScrollLockSeq += 1;
       currentPage = pageNum;
       pageInput.value = pageNum;
       ensureMcpPageLoaded(pageNum, 8);
@@ -14100,8 +14106,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function enterDiffPdfMode(info) {
       if (!info || !info.ok || !Array.isArray(info.pages) || !info.pages.length) return;
-      const prevPg = currentPage;
+      const anchor = captureViewerScrollAnchor();
+      const prevPg = Math.max(1, Math.min(info.page_count || info.pages.length, anchor.page || currentPage || 1));
+      const lockSeq = ++viewerScrollLockSeq;
       diffPdfState = { ...info, active: true, prevPage: prevPg };
+      suppressAutoFollowBriefly(900);
       if (diffPdfBanner && diffPdfBannerText) {
         const wordsTag = `+${info.added_words || 0} / -${info.deleted_words || 0} 词`;
         const authorList = (info.multi_author && Array.isArray(info.authors) && info.authors.length)
@@ -14117,10 +14126,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const w = computePageWidth();
       const epoch = fileSwitchEpoch;
       revokeAllBlobUrls();
-      viewerInner.textContent = '';
       pageCountEl.textContent = info.page_count;
       pageInput.max = info.page_count;
       const cards = [];
+      const frag = document.createDocumentFragment();
       for (let i = 0; i < info.page_count; i++) {
         const p = info.pages[i] || { w: 612, h: 792 };
         const card = document.createElement('div');
@@ -14132,7 +14141,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.style.setProperty('--page-scale', (w / p.w).toFixed(5));
         card.style.aspectRatio = `${p.w} / ${p.h}`;
         const img = document.createElement('img');
-        img.loading = IS_MCP_APP ? 'eager' : (i < 3 ? 'eager' : 'lazy');
+        img.loading = IS_MCP_APP ? 'eager' : (Math.abs((i + 1) - prevPg) <= 1 ? 'eager' : 'lazy');
         img.draggable = false;
         img.alt = `Diff Page ${i + 1}`;
         if (!IS_MCP_APP) {
@@ -14143,10 +14152,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         badge.textContent = `DIFF ${i + 1} / ${info.page_count}`;
         card.appendChild(img);
         card.appendChild(badge);
-        viewerInner.appendChild(card);
+        frag.appendChild(card);
         cards.push(card);
       }
+      if (typeof viewerInner.replaceChildren === 'function') {
+        viewerInner.replaceChildren(frag);
+      } else {
+        viewerInner.textContent = '';
+        viewerInner.appendChild(frag);
+      }
+      const restoredPg = restoreViewerScrollAnchor(anchor);
       if (IS_MCP_APP && MCP_BRIDGE) {
+        if (mcpPageObserver) {
+          try { mcpPageObserver.disconnect(); } catch (_) {}
+        }
         if (typeof IntersectionObserver !== 'undefined') {
           mcpPageObserver = new IntersectionObserver((entries) => {
             entries.forEach(entry => {
@@ -14157,16 +14176,22 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           }, { root: viewer, rootMargin: '420px 0px' });
           cards.forEach(c => mcpPageObserver.observe(c));
         }
-        for (let i = 0; i < Math.min(2, cards.length); i++) {
-          loadMcpDiffPageSvg(cards[i], i, info.mtime, epoch);
+        const focusIdx = Math.max(0, Math.min(cards.length - 1, restoredPg - 1));
+        for (const idx of [focusIdx, focusIdx + 1, focusIdx - 1]) {
+          if (idx >= 0 && idx < cards.length) {
+            loadMcpDiffPageSvg(cards[idx], idx, info.mtime, epoch);
+          }
         }
       }
-      viewer.scrollTo({ top: 0, behavior: 'auto' });
+      requestAnimationFrame(() => {
+        if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
+      });
     }
 
     function exitDiffPdfMode() {
       if (!diffPdfState || !diffPdfState.active) return;
-      const restorePg = diffPdfState.prevPage || 1;
+      const anchor = captureViewerScrollAnchor();
+      viewerScrollLockSeq += 1;
       const wasUserBuild = Boolean(diffPdfState.isUserBuild);
       diffPdfState = null;
       if (diffPdfBanner) diffPdfBanner.classList.remove('open');
@@ -14176,8 +14201,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (currentMeta) {
         pageCountEl.textContent = currentMeta.page_count;
         pageInput.max = currentMeta.page_count;
-        buildPages(currentMeta, false, fileSwitchEpoch);
-        requestAnimationFrame(() => jumpToPage(restorePg));
+        buildPages(currentMeta, true, fileSwitchEpoch, anchor);
         if (wasUserBuild) {
           loadMeta(true, true);
           loadZh(true);
@@ -14429,6 +14453,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function setZoomAround(newScale, clientX, clientY) {
+      viewerScrollLockSeq += 1;
       const clamped = Math.max(0.45, Math.min(5.0, newScale));
       const rect = viewer.getBoundingClientRect();
       const relX = (clientX !== undefined ? clientX - rect.left : viewer.clientWidth / 2);
@@ -14899,10 +14924,65 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    function buildPages(meta, preserveScroll = false, epoch = fileSwitchEpoch) {
-      const prevScrollTop = viewer.scrollTop;
-      const prevScrollLeft = viewer.scrollLeft;
-      const prevScrollRatio = viewer.scrollHeight > 0 ? prevScrollTop / viewer.scrollHeight : 0;
+    function captureViewerScrollAnchor() {
+      const prevTop = (viewer && viewer.scrollTop) || 0;
+      const prevLeft = (viewer && viewer.scrollLeft) || 0;
+      const cards = viewer ? viewer.querySelectorAll('.page-card') : [];
+      if (!cards || !cards.length) {
+        return { page: currentPage || 1, relY: 0, scrollTop: prevTop, scrollLeft: prevLeft };
+      }
+      const vRect = typeof viewer.getBoundingClientRect === 'function' ? viewer.getBoundingClientRect() : null;
+      if (!vRect || !vRect.height) {
+        return { page: currentPage || 1, relY: 0, scrollTop: prevTop, scrollLeft: prevLeft };
+      }
+      const probeY = vRect.top + Math.min(80, vRect.height * 0.15);
+      let anchorCard = null;
+      for (const c of cards) {
+        const r = c.getBoundingClientRect();
+        if (r.bottom >= probeY) {
+          anchorCard = c;
+          break;
+        }
+      }
+      if (!anchorCard) anchorCard = cards[cards.length - 1];
+      const pg = Number(anchorCard.dataset.page) || currentPage || 1;
+      const cRect = anchorCard.getBoundingClientRect();
+      const cardTopInViewer = (cRect.top - vRect.top) + prevTop;
+      const cardH = Math.max(1, cRect.height || anchorCard.offsetHeight || 1);
+      const rawRel = (prevTop - cardTopInViewer) / cardH;
+      const relY = Number.isFinite(rawRel) ? Math.max(-0.25, Math.min(1.05, rawRel)) : 0;
+      return { page: pg, relY, scrollTop: prevTop, scrollLeft: prevLeft };
+    }
+
+    function restoreViewerScrollAnchor(anchor) {
+      if (!viewer || !anchor) return currentPage || 1;
+      const cards = viewer.querySelectorAll('.page-card');
+      if (!cards || !cards.length) return currentPage || 1;
+      const clampedPg = Math.max(1, Math.min(cards.length, Number(anchor.page) || 1));
+      const targetCard = viewer.querySelector(`.page-card[data-page="${clampedPg}"]`) || cards[clampedPg - 1];
+      if (!targetCard) return clampedPg;
+      const vRect = typeof viewer.getBoundingClientRect === 'function' ? viewer.getBoundingClientRect() : null;
+      const cRect = typeof targetCard.getBoundingClientRect === 'function' ? targetCard.getBoundingClientRect() : null;
+      if (vRect && cRect && (cRect.height || targetCard.offsetHeight)) {
+        const cardTopInViewer = (cRect.top - vRect.top) + (viewer.scrollTop || 0);
+        const cardH = Math.max(1, cRect.height || targetCard.offsetHeight || 1);
+        const desiredTop = Math.max(0, Math.round(cardTopInViewer + (anchor.relY || 0) * cardH));
+        viewer.scrollTop = desiredTop;
+      } else if (Number.isFinite(anchor.scrollTop)) {
+        viewer.scrollTop = Math.max(0, anchor.scrollTop);
+      }
+      viewer.scrollLeft = Math.max(0, anchor.scrollLeft || 0);
+      currentPage = clampedPg;
+      if (document.activeElement !== pageInput) {
+        pageInput.value = clampedPg;
+      }
+      return clampedPg;
+    }
+
+    function buildPages(meta, preserveScroll = false, epoch = fileSwitchEpoch, explicitAnchor = null) {
+      const anchor = preserveScroll ? (explicitAnchor || captureViewerScrollAnchor()) : null;
+      const lockSeq = ++viewerScrollLockSeq;
+      if (preserveScroll) suppressAutoFollowBriefly(900);
       const w = computePageWidth();
 
       if (IS_MCP_APP) {
@@ -14912,9 +14992,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       const pageSignal = textAbortCtrl ? textAbortCtrl.signal : null;
 
-      viewerInner.textContent = '';
       const pagesArr = meta.pages || meta.sizes || [];
       const cards = [];
+      const frag = document.createDocumentFragment();
+      const hintPg = anchor ? Math.max(1, Math.min(meta.page_count || 1, Number(anchor.page) || 1)) : 1;
       for (let i = 0; i < meta.page_count; i++) {
         const p = pagesArr[i] || { w: 612, h: 792 };
         const card = document.createElement('div');
@@ -14927,7 +15008,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.style.aspectRatio = `${p.w} / ${p.h}`;
 
         const img = document.createElement('img');
-        img.loading = IS_MCP_APP ? 'eager' : (i < 3 ? 'eager' : 'lazy');
+        img.loading = IS_MCP_APP ? 'eager' : (Math.abs((i + 1) - hintPg) <= 1 ? 'eager' : 'lazy');
         img.draggable = false;
         img.alt = `Page ${i + 1}`;
         if (!IS_MCP_APP) {
@@ -14949,13 +15030,38 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.appendChild(textLayer);
         card.appendChild(badge);
         attachPageInteraction(card, i + 1);
-        viewerInner.appendChild(card);
+        frag.appendChild(card);
         cards.push(card);
+      }
+
+      if (typeof viewerInner.replaceChildren === 'function') {
+        viewerInner.replaceChildren(frag);
+      } else {
+        viewerInner.textContent = '';
+        viewerInner.appendChild(frag);
+      }
+
+      let restoredPg = 1;
+      if (preserveScroll && anchor) {
+        restoredPg = restoreViewerScrollAnchor(anchor);
+      } else {
+        // Explicit reset when switching papers (preserveScroll=false) because atomic replaceChildren does not collapse scrollTop
+        if (viewer) {
+          viewer.scrollTop = 0;
+          viewer.scrollLeft = 0;
+        }
+        currentPage = 1;
+        if (pageInput && document.activeElement !== pageInput) {
+          pageInput.value = 1;
+        }
       }
 
       renderPdfOverlays();
       if (IS_MCP_APP) {
         if (MCP_BRIDGE) {
+          if (mcpPageObserver) {
+            try { mcpPageObserver.disconnect(); } catch (_) {}
+          }
           if (typeof IntersectionObserver !== 'undefined') {
             mcpPageObserver = new IntersectionObserver((entries) => {
               entries.forEach(entry => {
@@ -14969,19 +15075,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             }, { root: viewer, rootMargin: '420px 0px' });
             cards.forEach(card => mcpPageObserver.observe(card));
           }
-          // Eagerly kick off the first 2 pages with higher priority
-          for (let i = 0; i < Math.min(2, cards.length); i++) {
-            loadMcpPageAssets(cards[i], i, meta, epoch, 5, pageSignal);
+          // Eagerly kick off pages around the current scroll anchor (not hardcoded page 1!)
+          const focusIdx = Math.max(0, Math.min(cards.length - 1, (preserveScroll ? restoredPg : 1) - 1));
+          const eagerSet = [];
+          for (const idx of [focusIdx, focusIdx + 1, focusIdx - 1]) {
+            if (idx >= 0 && idx < cards.length && !eagerSet.includes(idx)) eagerSet.push(idx);
           }
+          eagerSet.forEach((idx, rank) => {
+            loadMcpPageAssets(cards[idx], idx, meta, epoch, rank === 0 ? 7 : 5, pageSignal);
+          });
         }
       } else {
         loadTextLayer(meta.file, epoch);
       }
 
-      if (preserveScroll) {
+      if (preserveScroll && anchor) {
         requestAnimationFrame(() => {
-          viewer.scrollTop = Math.round(prevScrollRatio * viewer.scrollHeight);
-          viewer.scrollLeft = prevScrollLeft;
+          if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
         });
       }
     }
@@ -16218,6 +16328,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         indexMetaLinks(meta);
         syncFileDropdown(meta);
         if (!(diffPdfState && diffPdfState.active && isAuto)) {
+          const preAnchor = preserveScroll ? captureViewerScrollAnchor() : null;
           if (diffPdfState && diffPdfState.active) {
             diffPdfState = null;
             if (diffPdfBanner) diffPdfBanner.classList.remove('open');
@@ -16228,7 +16339,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           pageCountEl.textContent = meta.page_count;
           pageInput.max = meta.page_count;
           updatedAt.textContent = meta.mtime_str;
-          buildPages(meta, preserveScroll, epoch);
+          buildPages(meta, preserveScroll, epoch, preAnchor);
         }
         if (isAuto) showToast(`已自动刷新 ${meta.file} (${meta.mtime_str})`);
         if (!isAuto) {
@@ -16384,6 +16495,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!maxPages) return;
       const target = Math.max(1, Math.min(maxPages, Number(n) || 1));
       suppressAutoFollowBriefly(750);
+      viewerScrollLockSeq += 1;
       currentPage = target;
       ensureMcpPageLoaded(target, 8);
       const el = viewer.querySelector(`.page-card[data-page="${target}"]`);
@@ -18113,6 +18225,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       reconnectTimer: null,
       manualDisconnect: false,
       clientId: '',
+      hostKey: '',
       roomId: '',
       roomTitle: '',
       role: 'viewer',
@@ -18170,22 +18283,37 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const members = Array.isArray(rawMembers) ? rawMembers : [];
       const groups = new Map();
       const myNormUser = String(collabState.user || '').trim().toLowerCase();
+      const myHostKey = String(collabState.hostKey || '').trim();
+      const myRole = String(collabState.role || '').trim().toLowerCase();
       for (const m of members) {
         if (!m || typeof m !== 'object') continue;
         const userName = String(m.user || 'User').trim() || 'User';
         const normUser = userName.toLowerCase();
         const devId = String(m.deviceId || '').trim();
+        const hostKey = String(m.hostKey || '').trim();
         const role = String(m.role || '').trim().toLowerCase();
         const generic = isGenericCollabNick(userName);
         let key;
-        if (devId) {
-          key = generic ? `dev:${devId}|u:${normUser}` : `u:${normUser}|r:${role}`;
-        } else if (!generic) {
+        if (!generic) {
           key = `u:${normUser}|r:${role}`;
+        } else if (role === 'owner') {
+          // A room has a single host owner; collapse Sidecar + sandboxed MCP App iframes + local browser into 1 owner chip
+          key = `owner|u:${normUser}`;
+        } else if (hostKey) {
+          // Same machine with default nickname collapses into 1 chip; distinct LAN teammates stay separate
+          key = `host:${hostKey}|r:${role}|u:${normUser}`;
+        } else if (devId) {
+          key = `dev:${devId}|r:${role}|u:${normUser}`;
         } else {
           key = `cid:${m.clientId || Math.random()}`;
         }
         const isDirectMe = Boolean(collabState.clientId && m.clientId === collabState.clientId);
+        const isSameOwnerMe = Boolean(
+          generic && role === 'owner' && myRole === 'owner' && (!myNormUser || normUser === myNormUser)
+        );
+        const isSameHostMe = Boolean(
+          hostKey && myHostKey && hostKey === myHostKey && role === myRole && (!myNormUser || normUser === myNormUser)
+        );
         const isSameDeviceMe = Boolean(
           devId && devId === COLLAB_DEVICE_ID && (!myNormUser || normUser === myNormUser)
         );
@@ -18194,14 +18322,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           groups.set(key, {
             ...m,
             user: userName,
-            isMe: isDirectMe || isSameDeviceMe,
+            isMe: isDirectMe || isSameOwnerMe || isSameHostMe || isSameDeviceMe,
             connections: 1,
             files: m.file ? [m.file] : [],
           });
         } else {
           existing.connections += 1;
           if (m.file && !existing.files.includes(m.file)) existing.files.push(m.file);
-          if (isDirectMe || isSameDeviceMe) existing.isMe = true;
+          if (isDirectMe || isSameOwnerMe || isSameHostMe || isSameDeviceMe) existing.isMe = true;
           // Prefer the active window's own metadata, or an entry viewing the same file
           if (
             isDirectMe ||
@@ -19281,7 +19409,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       } catch (_) {}
     }
 
-    function observeCollabPreviewCards(cards, epoch) {
+    function observeCollabPreviewCards(cards, epoch, focusPage = 1) {
       if (!Array.isArray(cards) || !cards.length) return;
       const loadCard = (card) => {
         if (!card || card.dataset.previewLoaded === '1' || card.dataset.previewLoading === '1') return;
@@ -19308,16 +19436,22 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         cards.forEach((c) => loadCard(c));
         return;
       }
-      for (let i = 0; i < Math.min(2, cards.length); i += 1) {
-        loadCard(cards[i]);
+      const focusIdx = Math.max(0, Math.min(cards.length - 1, (Number(focusPage) || 1) - 1));
+      const eagerIndices = [];
+      for (const idx of [focusIdx, focusIdx + 1, focusIdx - 1]) {
+        if (idx >= 0 && idx < cards.length && !eagerIndices.includes(idx)) eagerIndices.push(idx);
       }
+      eagerIndices.forEach((idx) => loadCard(cards[idx]));
     }
 
     function enterUserBuildPdfMode(info) {
       if (!info || !Array.isArray(info.pages) || !info.pages.length) return;
-      const keepPg = Math.max(1, Math.min(info.pages.length, currentPage || 1));
+      const anchor = captureViewerScrollAnchor();
+      const keepPg = Math.max(1, Math.min(info.pages.length, anchor.page || currentPage || 1));
       const prevPg = (diffPdfState && diffPdfState.prevPage) ? diffPdfState.prevPage : keepPg;
+      const lockSeq = ++viewerScrollLockSeq;
       diffPdfState = { ...info, active: true, isUserBuild: true, prevPage: prevPg };
+      suppressAutoFollowBriefly(900);
       if (diffPdfBanner && diffPdfBannerText) {
         const modeTag = info.published_shared ? '已同步公共 PDF' : '独立视图（不影响他人）';
         const cacheTag = info.cache_hit ? '增量' : '全量';
@@ -19337,11 +19471,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const w = computePageWidth();
       const epoch = fileSwitchEpoch;
       revokeAllBlobUrls();
-      viewerInner.textContent = '';
       pageCountEl.textContent = info.pages.length;
       pageInput.max = info.pages.length;
       const uName = info.user || collabState.user || 'Collaborator';
       const cards = [];
+      const frag = document.createDocumentFragment();
       info.pages.forEach((p, i) => {
         const card = document.createElement('div');
         card.className = 'page-card';
@@ -19370,11 +19504,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           runSynctexInverse(i + 1, nx * (p.w || 612), ny * (p.h || 792), nx, ny);
         });
         card.dataset.previewUrl = `${collabState.apiBase}/user_pdf/page/${i}.svg?user=${encodeURIComponent(uName)}&v=${encodeURIComponent(info.pdf_mtime || Date.now())}`;
-        viewerInner.appendChild(card);
+        frag.appendChild(card);
         cards.push(card);
       });
-      observeCollabPreviewCards(cards, epoch);
-      requestAnimationFrame(() => jumpToPage(keepPg));
+      if (typeof viewerInner.replaceChildren === 'function') {
+        viewerInner.replaceChildren(frag);
+      } else {
+        viewerInner.textContent = '';
+        viewerInner.appendChild(frag);
+      }
+      const restoredPg = restoreViewerScrollAnchor(anchor);
+      observeCollabPreviewCards(cards, epoch, restoredPg);
+      requestAnimationFrame(() => {
+        if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
+      });
     }
 
     async function collabPublishSharedPdf() {
@@ -19434,8 +19577,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function enterDraftPreviewPdfMode(info) {
       if (!info || !Array.isArray(info.pages) || !info.pages.length) return;
-      const prevPg = (diffPdfState && diffPdfState.prevPage) ? diffPdfState.prevPage : currentPage;
+      const anchor = captureViewerScrollAnchor();
+      const prevPg = (diffPdfState && diffPdfState.prevPage) ? diffPdfState.prevPage : (anchor.page || currentPage || 1);
+      const lockSeq = ++viewerScrollLockSeq;
       diffPdfState = { ...info, active: true, isDraftPreview: true, prevPage: prevPg };
+      suppressAutoFollowBriefly(900);
       if (diffPdfBanner && diffPdfBannerText) {
         diffPdfBannerText.textContent = `📝 个人草稿预览 PDF (${info.page_count || info.pages.length} 页 · ${info.sandbox_mode || 'local'} 沙箱 · 不影响公共稿)`;
         diffPdfBanner.classList.add('open');
@@ -19446,10 +19592,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const w = computePageWidth();
       const epoch = fileSwitchEpoch;
       revokeAllBlobUrls();
-      viewerInner.textContent = '';
       pageCountEl.textContent = info.pages.length;
       pageInput.max = info.pages.length;
       const cards = [];
+      const frag = document.createDocumentFragment();
       info.pages.forEach((p, i) => {
         const card = document.createElement('div');
         card.className = 'page-card';
@@ -19471,11 +19617,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.appendChild(overlay);
         card.appendChild(badge);
         card.dataset.previewUrl = `${collabState.apiBase}/draft_preview/page/${i}.svg?user=${encodeURIComponent(collabState.user)}&v=${encodeURIComponent(info.preview_mtime || Date.now())}`;
-        viewerInner.appendChild(card);
+        frag.appendChild(card);
         cards.push(card);
       });
-      observeCollabPreviewCards(cards, epoch);
-      viewer.scrollTo({ top: 0, behavior: 'auto' });
+      if (typeof viewerInner.replaceChildren === 'function') {
+        viewerInner.replaceChildren(frag);
+      } else {
+        viewerInner.textContent = '';
+        viewerInner.appendChild(frag);
+      }
+      const restoredPg = restoreViewerScrollAnchor(anchor);
+      observeCollabPreviewCards(cards, epoch, restoredPg);
+      requestAnimationFrame(() => {
+        if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
+      });
     }
 
     async function collabMergeCommitDraft() {
@@ -19581,6 +19736,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.ws = null;
       }
       collabState.clientId = '';
+      collabState.hostKey = '';
       collabState.transport = 'ws';
       collabState.relayOutbox = [];
       collabState.relaySending = false;
@@ -19618,6 +19774,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const type = msg && msg.type;
       if (type === 'welcome') {
         collabState.clientId = msg.clientId || '';
+        collabState.hostKey = msg.hostKey ? String(msg.hostKey) : '';
         collabState.roomId = msg.roomId || collabState.roomId;
         collabState.roomTitle = msg.roomTitle || collabState.roomTitle;
         collabState.role = msg.role || collabState.role;

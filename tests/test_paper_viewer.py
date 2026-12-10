@@ -4007,6 +4007,96 @@ async function callLanRoomApi() {{
                         chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
                         self.assertEqual(chk.returncode, 0, f"v1.0.4 JS syntax error ({mode} #{idx}):\n{chk.stderr}")
 
+    def test_v105_owner_hostkey_dedup_and_compile_scroll_lock(self):
+        html = paper_viewer.render_viewer_html(mode="mcp-app")
+        # 1. Scroll anchor lock helpers, preserveScroll=false reset & rAF lockSeq cancellation
+        self.assertIn("function captureViewerScrollAnchor()", html)
+        self.assertIn("function restoreViewerScrollAnchor(anchor)", html)
+        self.assertIn("viewerInner.replaceChildren(frag)", html)
+        self.assertIn("let viewerScrollLockSeq = 0;", html)
+        self.assertIn("lockSeq === viewerScrollLockSeq", html)
+        self.assertIn("window.addEventListener('pagehide', collabNotifyUnloadDisconnect);", html)
+        # Ensure single pagehide listener (no duplicate anonymous pagehide handler)
+        self.assertEqual(html.count("addEventListener('pagehide'"), 1)
+        def extract_fn(header: str) -> str:
+            start = html.index(header)
+            brace = html.index(") {", start) + 2
+            depth = 0
+            for idx in range(brace, len(html)):
+                ch = html[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return html[start:idx + 1]
+            raise AssertionError(f"Unbalanced braces for {header}")
+
+        # buildPages must explicitly reset scrollTop=0 & currentPage=1 when preserveScroll=false
+        bp_body = extract_fn("function buildPages(")
+        self.assertIn("viewer.scrollTop = 0;", bp_body)
+        self.assertIn("currentPage = 1;", bp_body)
+        self.assertIn("lockSeq === viewerScrollLockSeq", bp_body)
+
+        # enterDraftPreviewPdfMode & enterDiffPdfMode & enterUserBuildPdfMode must lock scroll anchor, not jump to top
+        draft_body = extract_fn("function enterDraftPreviewPdfMode(")
+        self.assertIn("captureViewerScrollAnchor()", draft_body)
+        self.assertIn("restoreViewerScrollAnchor(anchor)", draft_body)
+        self.assertNotIn("viewer.scrollTo({ top: 0", draft_body)
+        ub_body = extract_fn("function enterUserBuildPdfMode(")
+        self.assertIn("captureViewerScrollAnchor()", ub_body)
+        self.assertIn("restoreViewerScrollAnchor(anchor)", ub_body)
+        self.assertNotIn("requestAnimationFrame(() => jumpToPage(keepPg))", ub_body)
+        diff_body = extract_fn("function enterDiffPdfMode(")
+        self.assertIn("captureViewerScrollAnchor()", diff_body)
+        self.assertIn("restoreViewerScrollAnchor(anchor)", diff_body)
+        self.assertNotIn("viewer.scrollTo({ top: 0", diff_body)
+        ex_body = extract_fn("function exitDiffPdfMode(")
+        self.assertIn("buildPages(currentMeta, true, fileSwitchEpoch, anchor)", ex_body)
+
+        # 2. Execute extracted dedupeCollabMembers in real Node to prove:
+        #    (a) 4 owner sandboxed iframes with distinct random deviceIds collapse to 1 'Collaborator (我)'
+        #    (b) 2 different LAN teammates both named 'Collaborator' with distinct hostKeys remain 2 separate chips!
+        #    (c) Same LAN teammate opening 2 tabs (same hostKey) collapses to 1 chip!
+        #    (d) Named teammate 'yyl' stays distinct!
+        node_bin = shutil.which("node")
+        if node_bin:
+            fn_gen = extract_fn("function isGenericCollabNick(")
+            fn_dedupe = extract_fn("function dedupeCollabMembers(")
+            harness = f"""
+const COLLAB_DEVICE_ID = 'dev_sidecar_main';
+const collabState = {{ clientId: 'rly_me', user: 'Collaborator', role: 'owner', hostKey: 'host-local', file: 'main.tex' }};
+{fn_gen}
+{fn_dedupe}
+
+// Case 1: Host has Sidecar + 3 sandboxed MCP App iframes (all distinct random devIds!) + 1 named teammate yyl
+const out1 = dedupeCollabMembers([
+  {{ clientId: 'rly_me', deviceId: 'dev_sidecar_main', hostKey: 'host-local', user: 'Collaborator', role: 'owner' }},
+  {{ clientId: 'rly_if1', deviceId: 'dev_rand_1', hostKey: 'host-local', user: 'Collaborator', role: 'owner' }},
+  {{ clientId: 'rly_if2', deviceId: 'dev_rand_2', hostKey: '', user: 'Collaborator', role: 'owner' }},
+  {{ clientId: 'rly_if3', deviceId: 'dev_rand_3', hostKey: 'host-local', user: 'Collaborator', role: 'owner' }},
+  {{ clientId: 'rly_yyl', deviceId: 'dev_yyl', hostKey: 'net_aaa111', user: 'yyl', role: 'editor', file: '1-INTRO.tex', line: 113 }},
+]);
+if (out1.length !== 2) throw new Error('Expected 2 members (owner + yyl), got ' + out1.length + ': ' + JSON.stringify(out1));
+if (!out1[0].isMe || out1[0].user !== 'Collaborator' || out1[0].connections !== 4) {{
+  throw new Error('Expected merged self owner with 4 connections, got ' + JSON.stringify(out1[0]));
+}}
+
+// Case 2: Two distinct remote LAN machines both using default 'Collaborator' stay 2 separate people,
+// while 2 tabs from the SAME remote machine (same hostKey) collapse to 1!
+const out2 = dedupeCollabMembers([
+  {{ clientId: 'rly_me', deviceId: 'dev_sidecar_main', hostKey: 'host-local', user: 'Collaborator', role: 'owner' }},
+  {{ clientId: 'rly_b1', deviceId: 'dev_b1', hostKey: 'net_bob_pc', user: 'Collaborator', role: 'editor' }},
+  {{ clientId: 'rly_b2', deviceId: 'dev_b2', hostKey: 'net_bob_pc', user: 'Collaborator', role: 'editor' }},
+  {{ clientId: 'rly_c1', deviceId: 'dev_c1', hostKey: 'net_carol_pc', user: 'Collaborator', role: 'editor' }},
+]);
+if (out2.length !== 3) throw new Error('Expected 3 members (owner + bob_pc + carol_pc), got ' + out2.length);
+console.log('V105_DEDUPE_OK');
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"v1.0.5 dedupe harness failed:\n{res.stderr}\n{res.stdout}")
+            self.assertIn("V105_DEDUPE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

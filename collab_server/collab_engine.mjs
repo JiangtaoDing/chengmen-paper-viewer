@@ -1090,15 +1090,17 @@ export class RoomCollabEngine {
 
   // ---- Presence ----
 
-  addClient({ clientId, user, role, ws, tabId = '', deviceId = '' }) {
+  addClient({ clientId, user, role, ws, tabId = '', deviceId = '', hostKey = '' }) {
     const cleanUser = String(user || 'Collaborator').trim().slice(0, 40) || 'Collaborator';
     const cleanTabId = String(tabId || '').trim().slice(0, 64);
     const cleanDeviceId = String(deviceId || '').trim().slice(0, 64);
+    const cleanHostKey = String(hostKey || '').trim().slice(0, 64);
     const color = this.getColorForUser(cleanUser);
     const info = {
       clientId,
       tabId: cleanTabId,
       deviceId: cleanDeviceId,
+      hostKey: cleanHostKey,
       user: cleanUser,
       userKey: safeUserSlug(cleanUser),
       role,
@@ -1164,6 +1166,7 @@ export class RoomCollabEngine {
       clientId: c.clientId,
       tabId: c.tabId || '',
       deviceId: c.deviceId || '',
+      hostKey: c.hostKey || '',
       user: c.user,
       role: c.role,
       color: c.color,
