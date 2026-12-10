@@ -773,6 +773,7 @@ def build_regions(
                     if db.get("type") != 0:
                         continue
                     w_sum, c_sum = 0.0, 0
+                    txt_parts: list[str] = []
                     for ln in db.get("lines", []):
                         for sp in ln.get("spans", []):
                             st_txt = sp.get("text", "").strip()
@@ -780,6 +781,7 @@ def build_regions(
                                 n_ch = len(st_txt)
                                 w_sum += float(sp.get("size", 0.0)) * n_ch
                                 c_sum += n_ch
+                                txt_parts.append(st_txt)
                     if c_sum > 0:
                         fs_val = w_sum / c_sum
                         bx0, by0, bx1, by1 = db["bbox"]
@@ -790,7 +792,21 @@ def build_regions(
                             and by1 <= ph * 0.90
                             and not _is_margin_line_number(bx0, bx1, "0", pw, body_left_x)
                         ):
-                            body_fs_samples.append(fs_val)
+                            blk_joined = " ".join(txt_parts)
+                            n_digits = sum(1 for ch in blk_joined if ch.isdigit())
+                            n_cjk = sum(1 for ch in blk_joined if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf")
+                            n_alpha = sum(1 for ch in blk_joined if ch.isalpha())
+                            alpha_words = [w for w in blk_joined.split() if sum(1 for ch in w if ch.isalpha()) >= 2]
+                            # Exclude numeric/tabular blocks (e.g. wide Table 1 rows) while supporting both English and CJK prose
+                            if (
+                                (n_alpha > 0 or n_cjk > 0)
+                                and (n_digits / max(1, n_digits + n_alpha)) <= 0.22
+                                and (
+                                    (len(alpha_words) >= 16 and any(p in blk_joined for p in (".", ",", ";", ":")))
+                                    or (n_cjk >= 40 and any(p in blk_joined for p in ("。", "，", "；", "：", ".", ",", ";", ":")))
+                                )
+                            ):
+                                body_fs_samples.append(fs_val)
 
                 blks = []
                 for b in page.get_text("blocks"):
@@ -919,10 +935,33 @@ def build_regions(
                             bfs = b[7]
                             bw = b[2] - b[0]
                             btxt_s = b[4].strip()
-                            if (not still_in_caption or b[1] > cap_end_y + 12) and bfs >= body_fs - 0.35 and (bw >= col_w * 0.55 or len(btxt_s) >= 45):
+                            n_dig = sum(1 for ch in btxt_s if ch.isdigit())
+                            n_cjk = sum(1 for ch in btxt_s if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf")
+                            n_alp = sum(1 for ch in btxt_s if ch.isalpha())
+                            alp_words = [w for w in btxt_s.split() if sum(1 for ch in w if ch.isalpha()) >= 2]
+                            heading_num_re = re.match(
+                                r"^(?:\d+(?:\.\d+)*\.?\s+[A-Za-z\u4e00-\u9fff]|[A-Z]\.\d+\.?\s+[A-Za-z\u4e00-\u9fff]|第[一二三四五六七八九十\d]+[章节部分])",
+                                btxt_s,
+                            )
+                            looks_heading = (
+                                (n_alp > 0 or n_cjk > 0)
+                                and (n_dig / max(1, n_dig + n_alp)) <= 0.35
+                                and (bfs >= body_fs + 0.5 or (bool(heading_num_re) and bfs >= body_fs - 0.35))
+                            )
+                            looks_prose = (
+                                (n_alp > 0 or n_cjk > 0)
+                                and (n_dig / max(1, n_dig + n_alp)) <= 0.25
+                                and (
+                                    (len(alp_words) >= 4 and (btxt_s.endswith((".", ":", "?", "!", ")", "]")) or ", " in btxt_s or ". " in btxt_s))
+                                    or (n_cjk >= 12 and any(p in btxt_s for p in ("。", "，", "；", "：", "！", "？", ".", ",")))
+                                )
+                            )
+                            if seen_table_body and looks_heading and not btxt_s.startswith(("*", "∗", "†", "‡", "§", "◊")):
                                 break
-                            if seen_table_body and b[1] > end_y + 16 and not btxt_s.startswith(("*", "∗", "†", "‡", "§", "◊", "Note", "note")):
-                                if bfs >= body_fs - 0.45:
+                            if (not still_in_caption or b[1] > cap_end_y + 12) and bfs >= body_fs - 0.35 and (bw >= col_w * 0.55 or len(btxt_s) >= 45) and looks_prose:
+                                break
+                            if seen_table_body and b[1] > end_y + 16 and not btxt_s.startswith(("*", "∗", "†", "‡", "§", "◊", "Note", "note", "注")):
+                                if bfs >= body_fs - 0.45 and (looks_prose or looks_heading):
                                     break
                             if still_in_caption and b[1] <= cap_end_y + 8 and (b[2] - b[0]) >= (cx1 - cx0) * 0.55:
                                 cap_b_list.append((p_idx, b[6]))
@@ -1550,7 +1589,7 @@ def get_meta_for(
         with _mupdf_lock:
             doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
             try:
-                pages = [{"w": round(float(p.rect.width) or 1.0, 1), "h": round(float(p.rect.height) or 1.0, 1)} for p in doc]
+                pages = [{"w": round(float(p.rect.width) or 1.0, 2), "h": round(float(p.rect.height) or 1.0, 2)} for p in doc]
                 toc = [{"level": lvl, "title": title, "page": page} for lvl, title, page in doc.get_toc()]
                 try:
                     named_dests = doc.resolve_names() or {}
@@ -1688,7 +1727,8 @@ def _get_text_layer_full(pdf_path: Path) -> dict:
                     for lno, ln in enumerate(db.get("lines", [])):
                         ldir = ln.get("dir", (1.0, 0.0))
                         dx = float(ldir[0]) if len(ldir) >= 1 else 1.0
-                        if abs(dx) < 0.7:
+                        dy = float(ldir[1]) if len(ldir) >= 2 else 0.0
+                        if abs(dx) < 0.95 or abs(dy) > 0.30:
                             continue
                         span_items: list[tuple[float, float, float, float, str]] = []
                         for sp in ln.get("spans", []):
@@ -3909,11 +3949,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     /* Guaranteed opaque surface tokens on <body> so host inline :root theme variables never make popovers translucent */
     body {
+      --bg: #1a1c20;
+      --toolbar: #25282e;
+      --panel: #202228;
       --cm-popover-bg: #252830;
       --card: #282b33;
       --btn-bg: #32363f;
     }
     [data-theme="light"] body {
+      --bg: #f4f6f9;
+      --toolbar: #ffffff;
+      --panel: #f8f9fb;
       --cm-popover-bg: #ffffff;
       --card: #ffffff;
       --btn-bg: #eef2f7;
@@ -3938,6 +3984,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       flex-direction: column;
       width: 100%;
       height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif);
       overflow: hidden;
       overflow: clip;
     }
@@ -3950,11 +3999,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       background: var(--toolbar);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
+      position: relative;
       z-index: 95;
     }
     .group {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
+      max-width: 100%;
       gap: 4px;
     }
     .sep {
@@ -4002,6 +4054,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border-color: var(--accent);
       color: #a9caff;
       background: var(--accent-soft);
+    }
+    [data-theme="light"] button.active {
+      color: var(--accent);
     }
     #fileSelect { max-width: 155px; }
     #pageInput { width: 40px; text-align: center; }
@@ -4068,6 +4123,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       flex: 1 1 58%;
       min-width: 240px;
       min-height: 180px;
+      background: var(--bg);
       overflow: auto;
       scroll-behavior: auto;
       cursor: grab;
@@ -4105,7 +4161,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .page-card img {
       display: block;
       width: 100%;
-      height: auto;
+      height: 100%;
       user-select: none;
       pointer-events: none;
     }
@@ -4113,13 +4169,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       position: absolute;
       inset: 0;
       pointer-events: none;
-      z-index: 4;
+      z-index: 5;
     }
     .page-text-layer {
       position: absolute;
       inset: 0;
       overflow: hidden;
-      z-index: 5;
+      z-index: 4;
       line-height: 1.0;
       font-size: 0;
       user-select: text;
@@ -4269,6 +4325,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .split-container.tri-col > #zhPane { order: 3; min-width: 200px; }
     .split-container.tri-col > #splitter { order: 4; width: 5px; height: auto; cursor: col-resize; }
     .split-container.tri-col > #viewer { order: 5; min-width: 210px; }
+    @media (max-width: 720px) {
+      .viewer { min-width: 150px; }
+      .zh-pane { min-width: 160px; }
+      .tex-pane-host { min-width: 150px; }
+      .split-container.tri-col > #zhPane { min-width: 150px; }
+      .split-container.tri-col > #viewer { min-width: 150px; }
+    }
     .tex-solo-header {
       padding: 7px 10px;
       border-bottom: 1px solid var(--border);
@@ -4304,6 +4367,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      row-gap: 4px;
       gap: 6px;
     }
     .zh-title {
@@ -4396,7 +4461,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       background: transparent;
       border: 1px solid #444956;
       color: #a9b3c4;
-      margin-left: 4px;
     }
     .lock-card-btn:hover {
       border-color: #38bdf8;
@@ -4420,13 +4484,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       left: 8px;
       width: min(268px, calc(100vw - 16px));
       max-width: calc(100vw - 16px);
+      max-height: 72vh;
+      overflow-y: auto;
       background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--border);
       border-radius: 8px;
       box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
       padding: 9px;
-      z-index: 95;
+      z-index: 120;
     }
+    .lock-mode-status { color: #7dd3fc; }
+    [data-theme="light"] .lock-mode-status { color: #0369a1; }
     .lock-popover.open { display: block; }
     .lock-pop-title {
       font-size: 11px;
@@ -4718,7 +4786,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 11px;
       color: #8f98a8;
       line-height: 15.5px;
-      height: 31px;
+      max-height: 32px;
       margin-bottom: 6px;
       padding: 0 7px;
       border-left: 2px solid #3f4554;
@@ -4798,7 +4866,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       background: transparent;
       border: 1px solid var(--border);
       color: var(--muted);
-      margin-left: 3px;
     }
     .mcp-action-btn:hover {
       border-color: var(--accent);
@@ -4811,11 +4878,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       align-items: center;
       gap: 4px;
       padding: 4px 6px;
-      background: var(--toolbar);
+      background: var(--cm-popover-bg, #252830);
       border: 1px solid var(--accent);
       border-radius: 7px;
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
-      z-index: 85;
+      z-index: 45;
     }
     .sel-action-bar.open { display: flex; }
     .sel-action-bar button {
@@ -5372,6 +5439,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .pane-tabs {
       display: inline-flex;
       align-items: center;
+      flex-wrap: wrap;
+      max-width: 100%;
       gap: 3px;
       background: var(--bg);
       padding: 2px;
@@ -5476,6 +5545,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
       color: #0369a1;
       background: rgba(2, 132, 199, 0.12);
     }
+    [data-theme="light"] .zh-title .pill {
+      color: #1d4ed8;
+    }
+    [data-theme="light"] .zh-card {
+      border-color: var(--border);
+    }
+    [data-theme="light"] .lock-mode-row button.active {
+      border-color: #0284c7;
+      color: #0369a1;
+      background: rgba(2, 132, 199, 0.12);
+    }
+    [data-theme="light"] .zh-card-heading {
+      color: #1e293b;
+    }
+    [data-theme="light"] .zh-en-preview {
+      color: #64748b;
+      border-left-color: #cbd5e1;
+    }
+    [data-theme="light"] .zh-en-preview.is-sent-preview {
+      color: #1e293b;
+      border-left-color: #d97706;
+      background: rgba(245, 158, 11, 0.12);
+    }
+    [data-theme="light"] .zh-sent:hover,
+    [data-theme="light"] .zh-sent.is-hover {
+      background: rgba(250, 204, 21, 0.28);
+      color: #111827;
+    }
+    [data-theme="light"] .zh-sent.is-active {
+      background: rgba(250, 204, 21, 0.46);
+      color: #111827;
+      box-shadow: inset 0 -1.5px 0 rgba(217, 119, 6, 0.92);
+    }
     .edit-tex-card-btn {
       height: 20px;
       font-size: 10.5px;
@@ -5483,7 +5585,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       background: transparent;
       border: 1px solid var(--border);
       color: var(--muted);
-      margin-left: 3px;
     }
     .edit-tex-card-btn:hover,
     .edit-tex-card-btn.active {
@@ -5972,7 +6073,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       background: var(--bg);
     }
     .tex-gutter {
-      width: 48px;
+      width: 56px;
       flex-shrink: 0;
       overflow: hidden;
       padding: 10px 6px 28px 4px;
@@ -6035,6 +6136,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
       font-size: 12.5px;
       line-height: 20px;
+      font-variant-ligatures: none;
+      font-kerning: none;
       tab-size: 2;
       white-space: pre-wrap;
       word-break: break-word;
@@ -6043,6 +6146,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .tex-highlight.nowrap {
       white-space: pre;
       word-break: normal;
+    }
+    .tex-highlight.nowrap .tex-hl-line {
+      width: max-content;
+      min-width: 100%;
     }
     .tex-hl-line {
       min-height: 20px;
@@ -6056,9 +6163,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .tex-hl-line.has-author {
       background: var(--author-bg, transparent);
     }
-    .hl-comment { color: #6e7b8b; font-style: italic; }
-    .hl-sec { color: #f59e0b; font-weight: 600; }
-    .hl-env { color: #c084fc; font-weight: 600; }
+    /* Color-only tokens (no bold/italic width drift against transparent <textarea>) */
+    .hl-comment { color: #6e7b8b; }
+    .hl-sec { color: #f59e0b; }
+    .hl-env { color: #c084fc; }
     .hl-ref { color: #38bdf8; }
     .hl-cmd { color: #7cb3ff; }
     .hl-math { color: #4ade80; }
@@ -6089,6 +6197,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
       font-size: 12.5px;
       line-height: 20px;
+      font-variant-ligatures: none;
+      font-kerning: none;
       tab-size: 2;
       overflow-y: auto;
       white-space: pre-wrap;
@@ -6185,7 +6295,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
       padding: 10px;
-      z-index: 105;
+      z-index: 120;
       flex-direction: column;
       gap: 8px;
       font-size: 11.5px;
@@ -6207,7 +6317,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
       padding: 10px;
-      z-index: 105;
+      z-index: 120;
       flex-direction: column;
       gap: 8px;
       font-size: 11.5px;
@@ -6260,7 +6370,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
       padding: 10px;
-      z-index: 106;
+      z-index: 120;
       flex-direction: column;
       gap: 8px;
       font-size: 11.5px;
@@ -6345,6 +6455,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .upd-setting-row select, .upd-setting-row input {
       flex: 1;
+      min-width: 0;
+      max-width: 100%;
       height: 24px;
       font-size: 11px;
       padding: 0 6px;
@@ -6518,7 +6630,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .collab-lan-row {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 5px;
+      min-width: 0;
+    }
+    .collab-lan-stop-btn {
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+    }
+    [data-theme="light"] .collab-lan-stop-btn {
+      border-color: rgba(220, 38, 38, 0.45);
+      color: #b91c1c;
+      background: rgba(239, 68, 68, 0.08);
     }
     .collab-lan-port {
       width: 64px;
@@ -6682,17 +6805,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
       visibility: hidden;
       pointer-events: none;
       top: 0;
-      left: 48px;
-      right: 0;
+      left: 56px;
       padding: 10px 12px 28px 10px;
       box-sizing: border-box;
       font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
       font-size: 12.5px;
       line-height: 20px;
+      font-variant-ligatures: none;
+      font-kerning: none;
       tab-size: 2;
       white-space: pre-wrap;
       word-break: break-word;
-      overflow-y: scroll;
+      overflow: hidden;
       z-index: -1;
     }
     .tex-mirror-ln {
@@ -6703,6 +6827,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: none;
       position: sticky;
       top: 0;
+      left: 0;
       z-index: 35;
       align-items: center;
       justify-content: space-between;
@@ -6973,7 +7098,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .vr-form-grid {
       display: grid;
       grid-template-columns: 1.5fr 1.1fr 0.65fr;
+      align-items: end;
       gap: 8px;
+    }
+    @media (max-width: 620px) {
+      .vr-form-grid {
+        grid-template-columns: 1fr;
+      }
     }
     .vr-field {
       display: flex;
@@ -7179,16 +7310,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div id="collabRoomMeta" class="muted" style="font-size:10.5px;">同实验室局域网可直接点下方「🏠 一键局域网开房」，或粘贴他人分享的邀请链接加入。</div>
             <div id="collabLanBox" class="collab-lan-box">
               <div class="collab-lan-row">
-                <span id="collabLanStatus" style="font-weight:600;font-size:11px;flex:1;">🏠 局域网一键开房</span>
+                <span id="collabLanStatus" style="font-weight:600;font-size:11px;flex:1;min-width:0;">🏠 局域网一键开房</span>
                 <input id="collabLanPortInput" class="collab-lan-port" type="number" min="1024" max="65535" value="8790" title="局域网协同监听端口（默认 8790）" />
                 <button id="collabLanStartBtn" class="tex-compile-btn" style="height:25px;font-size:11px;padding:0 10px;white-space:nowrap;">🏠 一键开房</button>
                 <button id="collabLanAttachBtn" class="tex-compile-btn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;" title="以房主身份接入当前运行中的局域网房间">🔗 接入房间</button>
-                <button id="collabLanStopBtn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;border-color:rgba(239,68,68,0.5);color:#fca5a5;">⏹ 关房</button>
+                <button id="collabLanStopBtn" class="collab-lan-stop-btn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;">⏹ 关房</button>
               </div>
               <div id="collabLanActivePanel" style="display:none;flex-direction:column;gap:5px;">
                 <div class="collab-lan-row">
                   <span class="muted" style="font-size:10.5px;white-space:nowrap;">局域网地址:</span>
-                  <select id="collabLanIpSelect" style="flex:1;height:23px;font-size:11px;"></select>
+                  <select id="collabLanIpSelect" style="flex:1;min-width:0;max-width:100%;height:23px;font-size:11px;"></select>
                 </div>
                 <input id="collabLanEditorPreview" class="collab-lan-url-preview" type="text" readonly title="发给同实验室合作者的编辑链接（点击自动全选）" />
                 <div class="collab-lan-row" style="justify-content:space-between;flex-wrap:wrap;">
@@ -7440,7 +7571,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                   <div id="lockPopover" class="lock-popover">
                     <div class="lock-pop-title">
                       <span>Agent 拦截模式</span>
-                      <span id="lockModeStatus" style="color:#7dd3fc;">硬锁禁改</span>
+                      <span id="lockModeStatus" class="lock-mode-status">硬锁禁改</span>
                     </div>
                     <div class="lock-mode-row">
                       <button id="lockModeDenyBtn" class="active" title="严格禁止 Agent 改动任何已锁定段落，必须先在此解锁">🔒 硬锁禁改</button>
@@ -8206,12 +8337,26 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (selAttachBtn) selAttachBtn.classList.toggle('mcp-cap-hidden', !canCtx);
       if (selReviewBtn) selReviewBtn.classList.toggle('mcp-cap-hidden', !canMsg);
       lastSelectionPayload = payload;
+      selActionBar.style.visibility = 'hidden';
+      selActionBar.classList.add('open');
+      const barW = Math.max(140, selActionBar.offsetWidth || 320);
+      const barH = Math.max(30, selActionBar.offsetHeight || 34);
       const rect = range.getBoundingClientRect();
-      const left = Math.max(10, Math.min(window.innerWidth - 280, rect.left + rect.width / 2 - 125));
-      const top = rect.top > 48 ? (rect.top - 36) : Math.min(window.innerHeight - 40, rect.bottom + 8);
+      const vw = window.innerWidth || document.documentElement.clientWidth || 800;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+      const tb = document.querySelector('.toolbar');
+      const tbBottom = tb ? tb.getBoundingClientRect().bottom : 44;
+      const lgBottom = (authorLegendBar && authorLegendBar.classList.contains('open'))
+        ? authorLegendBar.getBoundingClientRect().bottom
+        : tbBottom;
+      const minTop = Math.max(48, Math.ceil(Math.max(tbBottom, lgBottom)) + 4);
+      const left = Math.max(8, Math.min(vw - barW - 8, rect.left + rect.width / 2 - barW / 2));
+      const top = (rect.top - barH - 6) >= minTop
+        ? (rect.top - barH - 6)
+        : Math.max(minTop, Math.min(vh - barH - 8, rect.bottom + 8));
       selActionBar.style.left = `${Math.round(left)}px`;
       selActionBar.style.top = `${Math.round(top)}px`;
-      selActionBar.classList.add('open');
+      selActionBar.style.visibility = '';
     }
 
     async function jumpToTexSelection(payload) {
@@ -9594,6 +9739,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         btn.appendChild(nm);
         btn.appendChild(pth);
         btn.onclick = () => {
+          if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
+            if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+            if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
+            if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+          }
           selectPaperViaMcp({
             pdf_path: rp.pdf_path || undefined,
             paper_dir: rp.paper_dir || undefined,
@@ -9715,7 +9865,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (diffPdfState && diffPdfState.active) {
           diffPdfState = null;
           if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+          if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+          if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+          if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
         }
+        if (typeof resetAuthorEditsForPaperSwitch === 'function') resetAuthorEditsForPaperSwitch();
         texDirty = false;
         texConflictPending = false;
         activeTexItemId = null;
@@ -9741,8 +9895,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         await loadMeta(!switchedPdf, false);
       }
       if (epoch !== fileSwitchEpoch || payloadSeq !== openPayloadSeq) return;
-      if (switchedPdf && typeof syncCollabForCurrentPaper === 'function') {
-        syncCollabForCurrentPaper();
+      if (switchedPdf) {
+        // Defer via macrotask so synchronous onToolResult replay during Sidecar boot
+        // waits until Phase 3 collabState / lanRoomState initialization completes.
+        setTimeout(() => {
+          if (epoch !== fileSwitchEpoch) return;
+          if (typeof _collabAutoRestoreDone !== 'undefined' && !_collabAutoRestoreDone && typeof autoRestoreCollabSession === 'function') {
+            autoRestoreCollabSession();
+          } else if (typeof syncCollabForCurrentPaper === 'function') {
+            syncCollabForCurrentPaper();
+          }
+        }, 0);
       }
 
       if (sc.zh && !sc.zh_deferred) {
@@ -10146,11 +10309,28 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       refreshAuthorAttributionViews();
     }
 
+    function resetAuthorEditsForPaperSwitch() {
+      authorEditsState.authors = [];
+      authorEditsState.files = {};
+      authorEditsState.jumpCursors = {};
+      authorEditsState.source = 'collab';
+      authorEditsState.updatedAt = '';
+      refreshAuthorAttributionViews();
+    }
+
     function refreshAuthorAttributionViews() {
       if (authorColorBtn) authorColorBtn.classList.toggle('active', Boolean(authorEditsState.enabled));
       renderAuthorLegendBar();
       renderPdfAuthorOverlays();
-      renderZhPane(true);
+      const typingInCard = Boolean(
+        inlineCardEdit
+        && document.activeElement
+        && document.activeElement.closest
+        && document.activeElement.closest('.inline-tex-editor')
+      );
+      if (!typingInCard) {
+        renderZhPane(true);
+      }
       scheduleRenderTexGutter(30);
       scheduleRenderTexHighlight(25);
     }
@@ -10398,7 +10578,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
           const bar = document.createElement('div');
           bar.className = 'pdf-author-bar';
-          bar.style.left = Math.max(0.15, (r.rect[0] * 100 - 1.15)) + '%';
+          bar.style.left = `max(2px, calc(${(r.rect[0] * 100).toFixed(3)}% - 8px))`;
           bar.style.top = (r.rect[1] * 100) + '%';
           bar.style.height = ((r.rect[3] - r.rect[1]) * 100) + '%';
           if (attrs.length === 1) {
@@ -10435,7 +10615,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (!lockedSet.has(r.id)) return;
           const rail = document.createElement('div');
           rail.className = 'pdf-lock-rail';
-          rail.style.left = Math.max(0, (r.rect[0] * 100 - 0.6)) + '%';
+          rail.style.left = `max(0px, calc(${(r.rect[0] * 100).toFixed(3)}% - 3px))`;
           rail.style.top = (r.rect[1] * 100) + '%';
           rail.style.height = ((r.rect[3] - r.rect[1]) * 100) + '%';
           lockLayer.appendChild(rail);
@@ -10608,7 +10788,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             pin.type = 'button';
             pin.className = 'pdf-comment-pin';
             pin.textContent = list.length > 1 ? `💬${list.length}` : '💬';
-            pin.style.left = Math.min(97.2, (r.rect[2] * 100 + 1.1)) + '%';
+            // Route left-column pins to the outer left margin so they never occlude right-column text or rails
+            const isLeftCol = (r.rect[2] < 0.54 && r.rect[0] < 0.35);
+            const pinLeftPct = isLeftCol
+              ? Math.max(2.0, r.rect[0] * 100 - 2.6)
+              : Math.min(97.8, r.rect[2] * 100 + 2.0);
+            pin.style.left = pinLeftPct.toFixed(2) + '%';
             pin.style.top = (r.rect[1] * 100) + '%';
             const firstMsg = (list[0].messages && list[0].messages[0]) ? list[0].messages[0] : null;
             const preview = firstMsg ? `${firstMsg.author || 'Author'}: ${String(firstMsg.text || '').slice(0, 72)}` : '';
@@ -10802,6 +10987,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         renderPdfOverlays();
         return;
       }
+      suppressAutoFollowBriefly(750);
       currentPage = primary.page;
       pageInput.value = primary.page;
       ensureMcpPageLoaded(primary.page, 8);
@@ -10893,6 +11079,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         renderPdfOverlays();
         return;
       }
+      suppressAutoFollowBriefly(750);
       currentPage = primary.page;
       pageInput.value = primary.page;
       ensureMcpPageLoaded(primary.page, 8);
@@ -10914,13 +11101,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (texTriDirtyPill) {
         texTriDirtyPill.style.display = texDirty ? 'inline-block' : 'none';
       }
+      const collabReadOnly = Boolean(typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit());
       if (texSaveBtn) {
         texSaveBtn.classList.toggle('is-dirty', texDirty);
         texSaveBtn.textContent = texSaving ? '保存中...' : (texConflictPending ? '⚠ 确认覆盖' : (texDirty ? '💾 保存*' : '💾 保存'));
+        texSaveBtn.disabled = collabReadOnly || texSaving;
       }
       if (texCompileBtn) {
         texCompileBtn.textContent = texCompiling ? '⏳ 编译中...' : '⚡ 保存并编译';
-        texCompileBtn.disabled = texCompiling;
+        texCompileBtn.disabled = collabReadOnly || texCompiling;
       }
       const texStatusText = !currentTex
         ? (texInFlight ? '读取源码中...' : '源码未加载')
@@ -11426,13 +11615,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       const cw = Math.max(40, texTextarea.clientWidth || 0);
-      if (texWrap) {
-        texHighlight.style.width = `${cw}px`;
-        texHighlight.style.minWidth = '';
-      } else {
-        texHighlight.style.width = '100%';
-        texHighlight.style.minWidth = `${cw}px`;
-      }
+      const ch = Math.max(40, texTextarea.clientHeight || 0);
+      const sbH = Math.max(0, (texTextarea.offsetHeight || 0) - ch);
+      texHighlight.style.width = `${cw}px`;
+      texHighlight.style.height = `${ch}px`;
+      texHighlight.style.minWidth = '';
+      texHighlight.style.paddingBottom = `${28 + sbH}px`;
+      if (texGutter) texGutter.style.paddingBottom = `${28 + sbH}px`;
       const relLower = String(currentTex.tex_rel || currentTex.tex || '').toLowerCase();
       const isBib = relLower.endsWith('.bib');
       const authorLineMap = authorEditsState.enabled ? getAuthorLineMapForFile(currentTex.tex_rel || currentTex.tex || '').map : null;
@@ -11533,6 +11722,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         div.textContent = String(i);
         gFrag.appendChild(div);
       }
+      const sbH = Math.max(0, (texTextarea.offsetHeight || 0) - (texTextarea.clientHeight || 0));
+      texGutter.style.paddingBottom = `${28 + sbH}px`;
       texGutter.textContent = '';
       texGutter.appendChild(gFrag);
       texGutter.scrollTop = texTextarea.scrollTop;
@@ -11571,8 +11762,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const gRow = texGutter.children[sLn - 1];
       const topPx = gRow ? (gRow.offsetTop - 10) : ((sLn - 1) * 20);
       const targetScroll = Math.max(0, topPx - Math.round(texTextarea.clientHeight * 0.22));
-      texTextarea.scrollTo({ top: targetScroll, behavior: 'smooth' });
-      texGutter.scrollTop = targetScroll;
+      texTextarea.scrollTop = targetScroll;
+      texGutter.scrollTop = texTextarea.scrollTop;
       syncTexHighlightScroll();
 
       if (focusEditor) {
@@ -11868,14 +12059,22 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (texTextarea) {
           if (data.available) {
             texTextarea.disabled = false;
+            texTextarea.readOnly = Boolean(
+              typeof collabState !== 'undefined'
+              && collabState.connected
+              && typeof collabCanEdit === 'function'
+              && !collabCanEdit()
+            );
             texTextarea.value = draftOverlay ? draftOverlay.content : (data.content || '');
           } else {
             texTextarea.disabled = true;
+            texTextarea.readOnly = false;
             texTextarea.value = data.error || '未找到对应的 .tex 源码文件。';
           }
         }
-        if (draftOverlay && typeof collabState !== 'undefined') {
-          collabState.draftBehindBy = draftOverlay.behindBy || 0;
+        if (typeof collabState !== 'undefined') {
+          collabState.draftBehindBy = draftOverlay ? (draftOverlay.behindBy || 0) : 0;
+          collabState.draftConflictRev = null;
         }
         texDirty = false;
         texConflictPending = false;
@@ -11917,24 +12116,79 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function saveTexContent(forceOverride = false) {
       if (!currentTex || !currentTex.available || !texTextarea || texSaving) return false;
+      if (typeof collabState !== 'undefined' && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit()) {
+        showToast(`当前角色 (${collabState.role}) 无编辑权限`);
+        return false;
+      }
       if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
         return await collabSaveDraft();
       }
-      if (typeof collabFlushNow === 'function') collabFlushNow();
+      const inLiveCollab = Boolean(
+        typeof collabState !== 'undefined'
+        && collabState
+        && collabState.connected
+        && collabState.mode === 'live'
+      );
+      const useHostRoomRpc = Boolean(
+        inLiveCollab
+        && collabState.apiBase
+        && !collabState.remoteRpcUrl
+        && !(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl)
+        && typeof collabProxyRequest === 'function'
+      );
+      const viaRoomRpc = Boolean(useHostRoomRpc || (inLiveCollab && (collabState.remoteRpcUrl || (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl))));
+      // When routing through room /rpc, server synchronously calls engine.flushAll() and preserves
+      // mtime / external-AI 3-way merge protection; only issue WS flush in standalone non-room fallback.
+      if (!viaRoomRpc && typeof collabFlushNow === 'function') collabFlushNow();
+      const content = texTextarea.value;
+      // NEVER auto-set force=true on OT-synced docs: preserve mtime conflict checks so external/AI disk edits are never silently overwritten!
       const force = Boolean(forceOverride || texConflictPending);
       const activeRel = currentTex.tex_rel || undefined;
       texSaving = true;
       updateTexStatusHeader();
       try {
-        const content = texTextarea.value;
         let res;
-        if (IS_MCP_APP) {
+        if (useHostRoomRpc) {
+          const roomRpcUrl = String(collabState.apiBase).replace(/\/api\/?$/, '/rpc');
+          const rpcWrap = await collabProxyRequest(roomRpcUrl, {
+            method: 'POST',
+            payload: {
+              name: 'app_save_tex',
+              user: collabState.user || undefined,
+              client_id: collabState.clientId || undefined,
+              arguments: {
+                content,
+                tex_rel: activeRel,
+                expected_mtime: force ? undefined : (currentTex.mtime || undefined),
+                force,
+              },
+            },
+            timeout: 25,
+          });
+          if (!rpcWrap || typeof rpcWrap !== 'object') {
+            res = { ok: false, error: '协同房间无响应' };
+          } else if (rpcWrap.error) {
+            const emsg = typeof rpcWrap.error === 'string' ? rpcWrap.error : (rpcWrap.error.message || JSON.stringify(rpcWrap.error));
+            res = { ok: false, error: emsg };
+          } else if (rpcWrap.ok === false && !rpcWrap.result && rpcWrap.structuredContent === undefined) {
+            const rawErr = rpcWrap.error || (rpcWrap.data && rpcWrap.data.error) || '协同保存失败';
+            res = { ok: false, error: typeof rawErr === 'string' ? rawErr : (rawErr.message || JSON.stringify(rawErr)) };
+          } else {
+            const inner = (rpcWrap.result && typeof rpcWrap.result === 'object') ? rpcWrap.result : rpcWrap;
+            if (inner && inner.isError) {
+              const txt = Array.isArray(inner.content) ? inner.content.map((b) => (b && b.text) || '').join('\n').trim() : '协同保存返回错误';
+              res = { ok: false, error: txt || '协同保存返回错误' };
+            } else {
+              res = (inner && inner.structuredContent !== undefined) ? inner.structuredContent : inner;
+            }
+          }
+        } else if (IS_MCP_APP) {
           res = await MCP_BRIDGE.callTool(
             'app_save_tex',
             {
               content,
               tex_rel: activeRel,
-              expected_mtime: currentTex.mtime || undefined,
+              expected_mtime: force ? undefined : (currentTex.mtime || undefined),
               force,
               pdf_path: currentPdfPath || undefined,
               file: currentFile || undefined,
@@ -11953,7 +12207,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               file: currentFile,
               tex_rel: activeRel || null,
               content,
-              expected_mtime: currentTex.mtime || null,
+              expected_mtime: force ? null : (currentTex.mtime || null),
               force,
             }),
           });
@@ -11976,6 +12230,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (res.item_files) currentTex.item_files = res.item_files;
         if (res.tex_files) currentTex.tex_files = res.tex_files;
         if (currentMeta) currentMeta.tex_mtime = res.mtime;
+        if (
+          inLiveCollab
+          && collabState.file === (currentTex.tex_rel || currentTex.tex || '')
+          && res.collab_rev !== undefined
+          && Number.isInteger(Number(res.collab_rev))
+        ) {
+          collabState.rev = Number(res.collab_rev);
+          collabState.syncedText = content.replace(/\r\n/g, '\n');
+          collabState.inFlight = null;
+        }
         texDirty = false;
         texConflictPending = false;
         rebuildTexFileDropdown();
@@ -11998,6 +12262,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function saveAndCompileTex() {
       if (!currentTex || !currentTex.available || !texTextarea || texCompiling) return;
+      if (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit()) {
+        showToast(`当前角色 (${collabState.role || 'viewer'}) 无编译与编辑权限`);
+        return;
+      }
       if (typeof collabIsDraftMode === 'function' && collabIsDraftMode()) {
         await collabCompileDraftPreview();
         return;
@@ -12195,13 +12463,33 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const before = texTextarea.value.slice(0, pos);
       const lines = before.split('\n');
       const curLine = lines.length;
-      const col = lines[lines.length - 1].length;
+      const curLinePrefix = lines[lines.length - 1] || '';
+      const gutterW = texGutter ? (texGutter.offsetWidth || 56) : 56;
       const gRow = texGutter && texGutter.children[curLine - 1];
-      const topInEditor = (gRow ? (gRow.offsetTop + gRow.offsetHeight) : (curLine * 20 + 10)) - texTextarea.scrollTop;
-      const boxH = texEditorStage ? texEditorStage.clientHeight : 320;
-      const boxW = texEditorStage ? texEditorStage.clientWidth : 400;
-      const popTop = topInEditor + 200 > boxH ? Math.max(8, topInEditor - 220) : Math.max(24, topInEditor + 2);
-      const popLeft = Math.min(Math.max(54, 54 + col * 7.5 - texTextarea.scrollLeft), Math.max(54, boxW - 230));
+      let caretTop = (gRow ? (gRow.offsetTop + 20) : (curLine * 20 + 10)) - texTextarea.scrollTop;
+      let caretLeft = gutterW + 10 + curLinePrefix.length * 7.5 - texTextarea.scrollLeft;
+      if (texWrap && texMirror && texTextarea.clientWidth > 40) {
+        try {
+          texMirror.style.width = `${texTextarea.clientWidth}px`;
+          const mRow = document.createElement('div');
+          mRow.className = 'tex-mirror-ln';
+          mRow.appendChild(document.createTextNode(curLinePrefix));
+          const marker = document.createElement('span');
+          marker.textContent = '\u200b';
+          mRow.appendChild(marker);
+          texMirror.textContent = '';
+          texMirror.appendChild(mRow);
+          const baseTop = gRow ? gRow.offsetTop : ((curLine - 1) * 20 + 10);
+          caretTop = baseTop + Math.max(0, marker.offsetTop - mRow.offsetTop) + 20 - texTextarea.scrollTop;
+          caretLeft = gutterW + marker.offsetLeft - texTextarea.scrollLeft;
+        } catch (_) {}
+      }
+      const editorBox = texEditorStage ? texEditorStage.parentElement : null;
+      const boxH = editorBox ? editorBox.clientHeight : (texEditorStage ? texEditorStage.clientHeight : 320);
+      const boxW = editorBox ? editorBox.clientWidth : (texEditorStage ? texEditorStage.clientWidth + gutterW : 420);
+      const popW = Math.min(260, Math.max(160, boxW - 16));
+      const popTop = caretTop + 200 > boxH ? Math.max(8, caretTop - 224) : Math.max(24, caretTop + 2);
+      const popLeft = Math.max(8, Math.min(Math.max(8, boxW - popW - 8), caretLeft));
       texAcPopup.style.top = `${Math.round(popTop)}px`;
       texAcPopup.style.left = `${Math.round(popLeft)}px`;
 
@@ -12235,6 +12523,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function acceptTexAutocomplete() {
       if (!texAcState || !texTextarea) return false;
+      if (texTextarea.readOnly || (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit())) {
+        closeTexAutocomplete();
+        return false;
+      }
       const item = texAcState.items[texAcState.activeIdx];
       if (!item) {
         closeTexAutocomplete();
@@ -12257,6 +12549,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       scheduleRenderTexGutter(100);
       scheduleRenderTexHighlight(15);
       syncCursorToTexSpan();
+      if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
       return true;
     }
 
@@ -12468,6 +12761,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function replaceTexCurrent() {
       if (!texTextarea || !texFindInput || !texReplaceInput || !texFindMatches.length) return;
+      if (texTextarea.readOnly || (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit())) {
+        showToast('当前为只读权限，无法替换源码');
+        return;
+      }
       const needle = texFindInput.value || '';
       const repl = texReplaceInput.value || '';
       if (!needle) return;
@@ -12487,11 +12784,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       updateTexStatusHeader();
       scheduleRenderTexGutter(100);
       scheduleRenderTexHighlight(15);
+      if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
       recomputeTexFindMatches(true);
     }
 
     function replaceTexAll() {
       if (!texTextarea || !texFindInput || !texReplaceInput) return;
+      if (texTextarea.readOnly || (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit())) {
+        showToast('当前为只读权限，无法替换源码');
+        return;
+      }
       const needle = texFindInput.value || '';
       if (!needle) return;
       const repl = texReplaceInput.value || '';
@@ -12510,6 +12812,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       updateTexStatusHeader();
       scheduleRenderTexGutter(100);
       scheduleRenderTexHighlight(15);
+      if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
       recomputeTexFindMatches(false);
       showToast(`已替换全部 ${count} 处匹配`);
     }
@@ -12790,6 +13093,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         jumpToPage(pageNum);
         return;
       }
+      suppressAutoFollowBriefly(750);
       currentPage = pageNum;
       pageInput.value = pageNum;
       ensureMcpPageLoaded(pageNum, 8);
@@ -13807,9 +14111,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         diffPdfBannerText.textContent = `${iconLabel} (${info.rev_a} → ${info.rev_b}${authorList} · ${wordsTag} · ${info.page_count} 页 · ${info.diff_engine || 'diff'})`;
         diffPdfBanner.classList.add('open');
       }
+      if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+      if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+      if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
       const w = computePageWidth();
       const epoch = fileSwitchEpoch;
-      if (IS_MCP_APP) revokeAllBlobUrls();
+      revokeAllBlobUrls();
       viewerInner.textContent = '';
       pageCountEl.textContent = info.page_count;
       pageInput.max = info.page_count;
@@ -14320,10 +14627,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!txt) return;
         // Defensive skip for degenerate vertical/rotated bounding boxes
         if (rh > rw * 1.8 && rh > 20) return;
-        const fsPt = Math.max(4.5, Math.min(36, rh * 0.86));
-        _measureCtx.font = `${fsPt.toFixed(2)}px "Times New Roman", Times, Georgia, serif`;
+        // Render at a fixed 16px font size and scale via transform so Chromium's 12px zh-CN
+        // minimum font-size floor can NEVER inflate or misalign selection boxes!
+        const baseFs = 16;
+        const safeRh = Math.max(4.5, Math.min(48, rh || 10));
+        _measureCtx.font = `${baseFs}px "Times New Roman", Times, Georgia, serif`;
         const natW = Math.max(1.0, _measureCtx.measureText(txt).width);
-        const sx = Math.max(0.55, Math.min(1.65, rw / natW));
+        const syUnit = safeRh / baseFs;
+        const aspectFactor = Math.max(0.55, Math.min(1.65, (rw / safeRh) / (natW / baseFs)));
+        const sxUnit = syUnit * aspectFactor;
 
         const sp = document.createElement('span');
         sp.className = 'pdf-tl-span';
@@ -14333,8 +14645,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         sp.dataset.ny = ((y0 + rh * 0.5) / ph).toFixed(4);
         sp.style.left = ((x0 / pw) * 100).toFixed(3) + '%';
         sp.style.top = ((y0 / ph) * 100).toFixed(3) + '%';
-        sp.style.fontSize = `calc(var(--page-scale) * ${fsPt.toFixed(2)}px)`;
-        sp.style.transform = `scaleX(${sx.toFixed(4)})`;
+        sp.style.fontSize = `${baseFs}px`;
+        sp.style.transform = `scale(calc(var(--page-scale) * ${sxUnit.toFixed(5)}), calc(var(--page-scale) * ${syUnit.toFixed(5)}))`;
         sp.textContent = txt;
         frag.appendChild(sp);
         if (sep) frag.appendChild(document.createTextNode(sep));
@@ -14366,7 +14678,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       } else if (block === 'end') {
         nextTop = relTop - (container.clientHeight - tRect.height);
       } else {
-        nextTop = relTop - 8;
+        const bannerPad = (container === viewer && diffPdfBanner && diffPdfBanner.classList.contains('open'))
+          ? ((diffPdfBanner.offsetHeight || 36) + 8)
+          : 8;
+        nextTop = relTop - bannerPad;
       }
       container.scrollTo({ top: Math.max(0, Math.round(nextTop)), behavior });
     }
@@ -14432,6 +14747,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function loadMcpPageAssets(card, pageIdx, meta, epoch, priority = 2, signal = null) {
       if (!IS_MCP_APP || !MCP_BRIDGE) return;
+      if (diffPdfState && diffPdfState.active) return;
       if (epoch !== fileSwitchEpoch) return;
       if (card.dataset.mcpLoaded === '1' || card.dataset.mcpLoading === '1') return;
       card.dataset.mcpLoading = '1';
@@ -14442,7 +14758,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           { page_idx: pageIdx, pdf_path: currentPdfPath || undefined, file: meta.file },
           { priority, signal },
         );
-        if (epoch !== fileSwitchEpoch) return;
+        if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
         let resolvedSrc = '';
         if (svgRes && typeof svgRes.svg === 'string' && svgRes.svg) {
           const blobUrl = URL.createObjectURL(new Blob([svgRes.svg], { type: 'image/svg+xml;charset=utf-8' }));
@@ -14492,11 +14808,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!resolvedSrc || !img) {
           throw new Error('Empty or truncated page payload from app_get_page_svg');
         }
+        if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
         await setImageSrcAndWait(img, resolvedSrc);
-        if (epoch !== fileSwitchEpoch) return;
+        if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
         card.dataset.mcpLoaded = '1';
       } catch (err) {
-        if (err?.name === 'AbortError' || epoch !== fileSwitchEpoch) return;
+        if (err?.name === 'AbortError' || epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
         // Graceful fallback to PNG data URI if SVG fails or exceeds host payload budget
         for (const fallbackZoom of [2.0, 1.5]) {
           try {
@@ -14505,16 +14822,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               { page_idx: pageIdx, zoom: fallbackZoom, pdf_path: currentPdfPath || undefined, file: meta.file },
               { priority, signal },
             );
-            if (epoch !== fileSwitchEpoch) return;
+            if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
             if (pngRes && typeof pngRes.png_b64 === 'string' && pngRes.png_b64 && img) {
               const dataUrl = `data:${pngRes.mime_type || 'image/png'};base64,${pngRes.png_b64}`;
               await setImageSrcAndWait(img, dataUrl);
-              if (epoch !== fileSwitchEpoch) return;
+              if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
               card.dataset.mcpLoaded = '1';
               break;
             }
           } catch (err2) {
-            if (err2?.name === 'AbortError' || epoch !== fileSwitchEpoch) return;
+            if (err2?.name === 'AbortError' || epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
             console.error('[chengmen] PNG fallback error:', err2);
           }
         }
@@ -14522,14 +14839,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         delete card.dataset.mcpLoading;
       }
 
-      if (epoch !== fileSwitchEpoch || card.dataset.tlLoaded === '1') return;
+      if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active) || card.dataset.tlLoaded === '1') return;
       try {
         const tlRes = await MCP_BRIDGE.callTool(
           'app_get_text_layer',
           { page_idx: pageIdx, pdf_path: currentPdfPath || undefined, file: meta.file },
           { priority: Math.max(0, priority - 1), signal },
         );
-        if (epoch !== fileSwitchEpoch) return;
+        if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
         if (tlRes && Array.isArray(tlRes.runs)) {
           const pInfo = {
             w: tlRes.w || Number(card.dataset.pw) || 612,
@@ -14546,7 +14863,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function ensureMcpPageLoaded(pageNum, priority = 8) {
-      if (!IS_MCP_APP || !MCP_BRIDGE || !currentMeta) return;
+      if (!IS_MCP_APP || !MCP_BRIDGE || !currentMeta || (diffPdfState && diffPdfState.active)) return;
       const total = currentMeta.page_count || 1;
       const center = Math.max(1, Math.min(total, Number(pageNum) || 1));
       const signal = textAbortCtrl && !textAbortCtrl.signal.aborted ? textAbortCtrl.signal : null;
@@ -14862,6 +15179,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function toggleInlineCardEditor(itemId) {
       if (!itemId) return;
+      if (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit()) {
+        showToast(`当前协同角色（${collabState.role || 'viewer'}）为只读权限，无法编辑源码`);
+        return;
+      }
       if (inlineCardEdit && inlineCardEdit.itemId === itemId) {
         closeInlineCardEditor(false);
         return;
@@ -15102,7 +15423,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           };
           const rpcWrap = await collabProxyRequest(roomRpcUrl, {
             method: 'POST',
-            payload: { name: toolName, user: collabState.user || undefined, arguments: toolArgs },
+            payload: {
+              name: toolName,
+              user: collabState.user || undefined,
+              client_id: collabState.clientId || undefined,
+              arguments: toolArgs,
+            },
             timeout: compileAfter ? 115 : 25,
           });
           if (!rpcWrap || typeof rpcWrap !== 'object') {
@@ -15243,7 +15569,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           renderTexDiagnostics([], res.warnings || [], res.diagnostics || [], res.log_tail || '', false);
           if (res.isolated && Array.isArray(res.pages) && res.pages.length && typeof enterUserBuildPdfMode === 'function') {
             enterUserBuildPdfMode(res);
-            showToast(`👤 已独立编译 (${res.elapsed_sec || 0}s，不影响其他协作者)`);
+            showToast(
+              res.published_shared
+                ? `👤 已独立编译并同步公共 PDF (${res.elapsed_sec || 0}s)`
+                : `👤 已独立编译 (${res.elapsed_sec || 0}s，不影响其他协作者)`
+            );
           } else {
             await Promise.all([loadMeta(true, false), loadZh(false)]);
             showToast(`✅ 已保存并编译 (${res.elapsed_sec}s)，左侧 PDF 已实时刷新`);
@@ -15768,7 +16098,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       zhList.appendChild(frag);
       updateZhSentenceClasses();
       updateBatchReviewUi();
-      if (preserveScroll) zhList.scrollTop = prevScroll;
+      zhList.scrollTop = preserveScroll ? prevScroll : 0;
     }
 
     function applyZhTextSelection(commitDomAndScroll = false) {
@@ -15838,11 +16168,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     });
 
-    function highlightZhCards(scrollToActive = false) {
+    function highlightZhCards(scrollToActive = false, ignoreSuppress = false) {
       filterPageBtn.textContent = `仅当前页 (P${currentPage})`;
-      if (zhFilterMode === 'page' && lastRenderedFilterPage !== currentPage) {
+      const rerenderedPageFilter = (zhFilterMode === 'page' && lastRenderedFilterPage !== currentPage);
+      if (rerenderedPageFilter) {
         renderZhPane(false);
-        return;
       }
       let firstForPage = null;
       zhList.querySelectorAll('.zh-card').forEach(card => {
@@ -15852,11 +16182,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.classList.toggle('is-selected', card.dataset.id === selectedZhId);
         if (isPg && !firstForPage) firstForPage = card;
       });
-      if (scrollToActive && autoFollow && !suppressNextAutoFollow && firstForPage) {
-        if (isZhPaneVisible()) {
+      if (scrollToActive && autoFollow && (ignoreSuppress || !suppressNextAutoFollow) && firstForPage) {
+        if (isZhPaneVisible() && !rerenderedPageFilter) {
           const listRect = zhList.getBoundingClientRect();
           const cardRect = firstForPage.getBoundingClientRect();
-          if (cardRect.top < listRect.top || cardRect.top > listRect.bottom - 80) {
+          if (cardRect.top < listRect.top || cardRect.top > listRect.top + listRect.height * 0.45) {
             scrollChildIntoContainer(zhList, firstForPage, 'start', 'smooth');
           }
         }
@@ -15891,6 +16221,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (diffPdfState && diffPdfState.active) {
             diffPdfState = null;
             if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+            if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+            if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+            if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
           }
           pageCountEl.textContent = meta.page_count;
           pageInput.max = meta.page_count;
@@ -15912,7 +16245,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           syncFileDropdown(meta);
         }
       }
-      if (isAuto && meta.tex_mtime && prevTexMtime && meta.tex_mtime !== prevTexMtime && currentTex && !texDirty && !texSaving && !texCompiling) {
+      if (
+        isAuto
+        && meta.tex_mtime
+        && prevTexMtime
+        && meta.tex_mtime !== prevTexMtime
+        && currentTex
+        && !texDirty
+        && !texSaving
+        && !texCompiling
+        && !(typeof collabState !== 'undefined' && collabState.connected)
+      ) {
         loadTex(false, true);
       }
     }
@@ -16035,8 +16378,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function jumpToPage(n) {
-      if (!currentMeta) return;
-      const target = Math.max(1, Math.min(currentMeta.page_count, Number(n) || 1));
+      const maxPages = (diffPdfState && diffPdfState.active && Array.isArray(diffPdfState.pages) && diffPdfState.pages.length)
+        ? diffPdfState.pages.length
+        : (currentMeta ? currentMeta.page_count : 0);
+      if (!maxPages) return;
+      const target = Math.max(1, Math.min(maxPages, Number(n) || 1));
+      suppressAutoFollowBriefly(750);
       currentPage = target;
       ensureMcpPageLoaded(target, 8);
       const el = viewer.querySelector(`.page-card[data-page="${target}"]`);
@@ -16044,16 +16391,28 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         scrollChildIntoContainer(viewer, el, 'start', 'smooth');
         pageInput.value = target;
       }
-      highlightZhCards(false);
+      highlightZhCards(true, true);
     }
 
     function updateCurrentPageOnScroll() {
       const cards = viewer.querySelectorAll('.page-card');
-      const vTop = viewer.getBoundingClientRect().top + 90;
-      let best = 1;
-      for (const c of cards) {
-        if (c.getBoundingClientRect().top <= vTop) best = Number(c.dataset.page);
-        else break;
+      if (!cards.length) return;
+      const vRect = viewer.getBoundingClientRect();
+      const vTop = vRect.top;
+      const vBot = vRect.bottom;
+      let best = Number(cards[0].dataset.page) || 1;
+      if (viewer.scrollHeight > viewer.clientHeight + 8 && viewer.scrollTop + viewer.clientHeight >= viewer.scrollHeight - 4) {
+        best = Number(cards[cards.length - 1].dataset.page) || best;
+      } else {
+        let bestVisible = -1;
+        for (const c of cards) {
+          const cr = c.getBoundingClientRect();
+          const vis = Math.max(0, Math.min(vBot, cr.bottom) - Math.max(vTop, cr.top));
+          if (vis > bestVisible) {
+            bestVisible = vis;
+            best = Number(c.dataset.page) || best;
+          }
+        }
       }
       if (document.activeElement !== pageInput) {
         pageInput.value = best;
@@ -16061,7 +16420,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (best !== currentPage) {
         currentPage = best;
         ensureMcpPageLoaded(best, 5);
-        highlightZhCards(true);
+        if (!suppressNextAutoFollow) {
+          highlightZhCards(true);
+        }
       }
     }
 
@@ -16168,19 +16529,25 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!isDragging) return;
       const rect = splitContainer.getBoundingClientRect();
       if (rightPaneMode === 'both' && zhVisible) {
-        const w = Math.max(1, rect.width);
+        const w = Math.max(1, rect.width - 10); // subtract 2 x 5px splitters
+        const minPct = Math.min(28, Math.max(18, (160 / w) * 100));
         if (dragSplitterKind === 'tex') {
-          const texPct = Math.max(18, Math.min(100 - triWidths[2] - 18, ((e.clientX - rect.left) / w) * 100));
-          const zhPct = Math.max(18, 100 - triWidths[2] - texPct);
+          const texPct = Math.max(minPct, Math.min(100 - triWidths[2] - minPct, ((e.clientX - rect.left) / w) * 100));
+          const zhPct = Math.max(minPct, 100 - triWidths[2] - texPct);
           triWidths = [texPct, zhPct, triWidths[2]];
         } else {
-          const pdfPct = Math.max(18, Math.min(100 - triWidths[0] - 18, ((rect.right - e.clientX) / w) * 100));
-          const zhPct = Math.max(18, 100 - triWidths[0] - pdfPct);
+          const pdfPct = Math.max(minPct, Math.min(100 - triWidths[0] - minPct, ((rect.right - e.clientX) / w) * 100));
+          const zhPct = Math.max(minPct, 100 - triWidths[0] - pdfPct);
           triWidths = [triWidths[0], zhPct, pdfPct];
         }
         if (texPaneHost) texPaneHost.style.flex = `0 0 ${triWidths[0].toFixed(1)}%`;
         zhPane.style.flex = `0 0 ${triWidths[1].toFixed(1)}%`;
         viewer.style.flex = `1 1 ${triWidths[2].toFixed(1)}%`;
+        if (texPaneHost && texTreeVisible && texPaneHost.clientWidth > 0 && texPaneHost.clientWidth < 340) {
+          texTreeVisible = false;
+          if (texFileTree) texFileTree.classList.add('collapsed');
+          if (texTreeToggleBtn) texTreeToggleBtn.classList.remove('active');
+        }
       } else if (splitDir === 'row') {
         const rightPx = Math.max(250, Math.min(rect.width - 260, rect.right - e.clientX));
         const pct = (rightPx / rect.width) * 100;
@@ -16246,7 +16613,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       jumpHistory = [];
       updateBackJumpBtn();
       hoverPill.style.display = 'none';
-      loadMeta(false, false);
+      if (typeof resetAuthorEditsForPaperSwitch === 'function') resetAuthorEditsForPaperSwitch();
+      loadMeta(false, false).then(() => {
+        if (typeof syncCollabForCurrentPaper === 'function') syncCollabForCurrentPaper();
+      });
       loadZh(false);
       if (isTexPaneVisible()) {
         loadTex(false, false);
@@ -16316,6 +16686,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           args.paper_dir = raw;
         }
         if (zhRaw) args.zh_path = zhRaw;
+        if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
+          if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+          if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
+          if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+        }
         selectPaperViaMcp(args);
       };
     }
@@ -16681,10 +17056,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
         if (e.key === 'Escape') {
+          const cp = document.getElementById('collabPopover');
+          const up = document.getElementById('updPopover');
           if (selActionBar && selActionBar.classList.contains('open')) {
             hideSelectionActionBar();
           } else if (lockPopover && lockPopover.classList.contains('open')) {
             lockPopover.classList.remove('open');
+          } else if (cp && cp.classList.contains('open')) {
+            cp.classList.remove('open');
+          } else if (gitPopover && gitPopover.classList.contains('open')) {
+            gitPopover.classList.remove('open');
+          } else if (up && up.classList.contains('open')) {
+            up.classList.remove('open');
           } else if (pickedIds.size > 0) {
             clearPickedItems(false);
           }
@@ -17137,6 +17520,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (texAssetInsertBtn) {
       texAssetInsertBtn.onclick = () => {
         if (!currentAssetSnippet || !texTextarea || !currentTex || !currentTex.available) return;
+        if (texTextarea.readOnly || (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit())) {
+          showToast('当前为只读权限，无法插入代码');
+          return;
+        }
         const start = texTextarea.selectionStart || 0;
         const end = texTextarea.selectionEnd || 0;
         texTextarea.focus({ preventScroll: true });
@@ -17146,6 +17533,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         updateTexStatusHeader();
         scheduleRenderTexGutter(100);
         scheduleRenderTexHighlight(20);
+        if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
         showToast('已在光标处插入图片代码');
       };
     }
@@ -17241,6 +17629,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         updateTexStatusHeader();
         scheduleRenderTexGutter(120);
         scheduleRenderTexHighlight(25);
+        syncCursorToTexSpan();
         updateTexAutocomplete(false);
         if (texFindBar && texFindBar.classList.contains('open')) recomputeTexFindMatches(false);
         if (typeof collabOnLocalTexInput === 'function') collabOnLocalTexInput();
@@ -17319,6 +17708,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
+          if (texTextarea.readOnly || (typeof collabState !== 'undefined' && collabState && collabState.connected && typeof collabCanEdit === 'function' && !collabCanEdit())) {
+            return;
+          }
           const start = texTextarea.selectionStart || 0;
           const end = texTextarea.selectionEnd || 0;
           texTextarea.setRangeText('  ', start, end, 'end');
@@ -17340,9 +17732,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       let left = rect.left;
       if (left + popW > vw - 8) left = rect.right - popW;
       left = Math.max(8, Math.min(vw - popW - 8, left));
-      const top = Math.max(8, Math.min(vh - 90, rect.bottom + 6));
+      const availBelow = Math.max(0, vh - rect.bottom - 14);
+      const availAbove = Math.max(0, rect.top - 14);
+      let top = rect.bottom + 6;
+      let maxH = availBelow;
+      if (availBelow < 240 && availAbove > availBelow) {
+        maxH = availAbove;
+        const estH = Math.min(pop.scrollHeight || 280, Math.max(140, availAbove));
+        top = Math.max(8, rect.top - estH - 6);
+      } else {
+        top = Math.max(8, Math.min(vh - 90, rect.bottom + 6));
+      }
       pop.style.left = `${Math.round(left)}px`;
       pop.style.top = `${Math.round(top)}px`;
+      pop.style.maxHeight = `${Math.max(140, Math.floor(maxH))}px`;
+      pop.style.overflowY = 'auto';
       pop.style.right = 'auto';
     }
     if (gitMenuBtn && gitPopover) {
@@ -17500,8 +17904,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     window.addEventListener('resize', () => {
       if (zoomMode === 'fit') applyZoom();
       if (isTexPaneVisible()) {
-        if (texWrap) scheduleRenderTexGutter(100);
-        scheduleRenderTexHighlight(80);
+        scheduleRenderTexGutter(80);
+        scheduleRenderTexHighlight(60);
       }
       if (gitPopover && gitPopover.classList.contains('open')) positionPopoverBelow(gitMenuBtn, gitPopover);
       if (lockPopover && lockPopover.classList.contains('open')) positionPopoverBelow(lockMenuBtn, lockPopover);
@@ -17512,6 +17916,33 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const ub = document.getElementById('updMenuBtn');
       if (up && ub && up.classList.contains('open')) positionPopoverBelow(ub, up);
     });
+    if (typeof ResizeObserver !== 'undefined') {
+      let _roTexLastW = 0;
+      let _roTexLastH = 0;
+      if (texTextarea) {
+        const texRo = new ResizeObserver(() => {
+          if (!isTexPaneVisible()) return;
+          const cw = texTextarea.clientWidth || 0;
+          const ch = texTextarea.clientHeight || 0;
+          if (cw === _roTexLastW && ch === _roTexLastH) return;
+          _roTexLastW = cw;
+          _roTexLastH = ch;
+          scheduleRenderTexGutter(50);
+          scheduleRenderTexHighlight(40);
+        });
+        texRo.observe(texTextarea);
+      }
+      let _roViewerLastW = 0;
+      if (viewer) {
+        const viewerRo = new ResizeObserver(() => {
+          const vw = viewer.clientWidth || 0;
+          if (vw === _roViewerLastW) return;
+          _roViewerLastW = vw;
+          if (zoomMode === 'fit') applyZoom();
+        });
+        viewerRo.observe(viewer);
+      }
+    }
 
     function scheduleNextPoll() {
       if (pollTimer) clearTimeout(pollTimer);
@@ -17533,9 +17964,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (typeof collabState !== 'undefined' && collabState && collabState.transport === 'relay') {
           if (collabState.connected && typeof collabState.relayWakePoll === 'function') {
             collabState.relayWakePoll();
-          } else if (!collabState.connected && collabState.connecting && collabState.reconnectTimer && !collabState.manualDisconnect) {
-            clearTimeout(collabState.reconnectTimer);
-            collabState.reconnectTimer = null;
+          } else if (!collabState.connected && collabState.token && collabState.apiBase && !collabState.manualDisconnect) {
+            if (collabState.reconnectTimer) {
+              clearTimeout(collabState.reconnectTimer);
+              collabState.reconnectTimer = null;
+            }
+            collabState.relayReconnectAttempt = 0;
+            collabState.connecting = true;
             collabState.connectEpoch = (collabState.connectEpoch || 0) + 1;
             connectCollabViaRelay(collabState.connectEpoch);
           }
@@ -17671,7 +18106,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const texDraftQuickPreviewBtn = document.getElementById('texDraftQuickPreviewBtn');
     const texDraftQuickMergeBtn = document.getElementById('texDraftQuickMergeBtn');
 
-    const collabState = {
+    var collabState = {
       connected: false,
       connecting: false,
       ws: null,
@@ -18161,11 +18596,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function collabProxyRequest(url, { method = 'POST', payload = null, timeout = 25 } = {}) {
       const target = String(url || '');
+      const isDirectGuestPage = Boolean(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl);
       const proto = (typeof window !== 'undefined' && window.location && window.location.protocol) || '';
+      let isCrossOrigin = false;
+      try {
+        const curOrigin = (typeof window !== 'undefined' && window.location && window.location.origin) || '';
+        if (curOrigin && /^https?:\/\//i.test(target)) {
+          isCrossOrigin = new URL(target).origin !== curOrigin;
+        }
+      } catch (_) {}
       const useProxy = Boolean(
-        IS_MCP_APP && MCP_BRIDGE && (
-          collabState.transport === 'relay' ||
-          (Boolean(proto && proto !== 'http:') && target.startsWith('http://'))
+        !isDirectGuestPage
+        && IS_MCP_APP
+        && MCP_BRIDGE
+        && (
+          collabState.transport === 'relay'
+          || Boolean(collabState.remoteRpcUrl)
+          || isCrossOrigin
+          || (Boolean(proto && proto !== 'http:') && target.startsWith('http://'))
         )
       );
       if (useProxy) {
@@ -18197,13 +18645,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         opts.body = JSON.stringify(payload || {});
       }
       const resp = await fetch(target, opts);
-      return await resp.json().catch(() => ({ ok: false, error: 'Invalid response' }));
+      const parsed = await resp.json().catch(() => ({ ok: false, error: 'Invalid response' }));
+      if (!resp.ok && parsed && typeof parsed === 'object' && parsed.status === undefined) {
+        parsed.status = resp.status;
+      }
+      return parsed;
     }
 
     function collabRelayFlushOutbox() {
       if (collabState.transport !== 'relay' || !collabState.connected || !collabState.clientId || !collabState.apiBase) return;
       if (collabState.relaySending || !collabState.relayOutbox || !collabState.relayOutbox.length) return;
+      const epoch = collabState.connectEpoch;
       const batch = collabState.relayOutbox.splice(0, collabState.relayOutbox.length);
+      const hadOp = batch.some((m) => m && m.type === 'op');
       collabState.relaySending = true;
       collabProxyRequest(collabState.apiBase + '/relay', {
         method: 'POST',
@@ -18211,7 +18665,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         timeout: 15,
       })
         .then((res) => {
+          if (epoch !== collabState.connectEpoch) return;
           if (res && res.expired) {
+            collabState.inFlight = null;
             scheduleRelayReconnect('协同会话已过期，正在自动重连…', 250, { silent: true });
             return;
           }
@@ -18221,17 +18677,39 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             showToast('协同房间令牌已失效，请向房主获取新链接');
             return;
           }
+          if (!res || (res.ok === false && !Array.isArray(res.messages))) {
+            if (hadOp) collabState.inFlight = null;
+            if (res && res.status === 404) {
+              disconnectCollabRoom(true);
+              showToast('协同房间已关闭');
+            } else if (collabState.connected) {
+              scheduleRelayReconnect('协同中继发送失败，正在自动重连…');
+            }
+            return;
+          }
           if (res && Array.isArray(res.messages)) {
             for (const m of res.messages) collabHandleServerMsg(m);
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          if (epoch !== collabState.connectEpoch) return;
+          if (hadOp) collabState.inFlight = null;
+          if (collabState.connected && !collabState.manualDisconnect) {
+            scheduleRelayReconnect('协同中继网络异常，正在自动重连…');
+          }
+        })
         .finally(() => {
+          if (epoch !== collabState.connectEpoch) return;
           collabState.relaySending = false;
-          if (collabState.relayOutbox && collabState.relayOutbox.length) {
+          if (collabState.connected && collabState.relayOutbox && collabState.relayOutbox.length) {
             collabRelayFlushOutbox();
           }
         });
+    }
+
+    function broadcastCollabEvent(eventType, extra = {}) {
+      if (!eventType || typeof collabState === 'undefined' || !collabState.connected) return false;
+      return collabSendWs({ type: String(eventType), ...extra });
     }
 
     function collabSendWs(obj) {
@@ -18381,6 +18859,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             chip.title = `点击跳转到 ${m.user} 正在编辑的 ${m.file} 第 ${m.line || 1} 行` + (m.connections > 1 ? `（共 ${m.connections} 个窗口在线）` : '');
             chip.onclick = async () => {
               if (currentTex && currentTex.tex_rel !== m.file) {
+                if (typeof collabIsDraftMode === 'function' && collabIsDraftMode() && texDirty) {
+                  const okSave = await collabSaveDraft();
+                  if (!okSave) return;
+                } else {
+                  collabFlushNow();
+                }
                 await loadTex(false, false, m.file);
               }
               if (typeof jumpToTexLine === 'function') {
@@ -18430,6 +18914,27 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           collabInviteBox.style.display = 'none';
         }
       }
+
+      // Enforce UI read-only/role gates cleanly so viewer/commenter guests never diverge locally
+      const canEditNow = !online || collabCanEdit();
+      const canCommentNow = !online || collabState.role !== 'viewer';
+      const isOwnerNow = !online || collabState.role === 'owner';
+      if (texTextarea && currentTex && currentTex.available) {
+        texTextarea.readOnly = !canEditNow;
+      }
+      if (texSaveBtn) texSaveBtn.disabled = !canEditNow || texSaving;
+      if (texCompileBtn) texCompileBtn.disabled = !canEditNow || texCompiling;
+      if (texNewFileBtn) texNewFileBtn.disabled = !canEditNow;
+      if (texUploadAssetBtn) texUploadAssetBtn.disabled = !canEditNow;
+      if (texReplaceOneBtn) texReplaceOneBtn.disabled = !canEditNow;
+      if (texReplaceAllBtn) texReplaceAllBtn.disabled = !canEditNow;
+      if (texAssetInsertBtn) texAssetInsertBtn.disabled = !canEditNow;
+      if (authorClearBtn) authorClearBtn.disabled = !canEditNow;
+      if (lockMenuBtn) lockMenuBtn.disabled = !isOwnerNow;
+      if (gitPullBtn) gitPullBtn.disabled = !isOwnerNow;
+      if (gitPushBtn) gitPushBtn.disabled = !isOwnerNow;
+      if (commentCreateBtn) commentCreateBtn.disabled = !canCommentNow;
+      if (commentNewText) commentNewText.disabled = !canCommentNow;
     }
 
     function collabJoinActiveFile() {
@@ -18437,15 +18942,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const rel = currentTex.tex_rel || currentTex.tex || '';
       if (!rel) return;
       collabState.file = rel;
+      collabState.fileReady = false;
       collabState.inFlight = null;
       collabState.draftHasConflict = false;
+      collabState.draftConflictRev = null;
       collabSendWs({ type: 'join_file', file: rel });
       collabScheduleCursorBroadcast();
     }
 
     function collabPumpLocalOps() {
       if (!collabState.connected || collabState.mode !== 'live' || !collabCanEdit()) return;
-      if (!texTextarea || !collabState.file || collabState.inFlight || collabState.applyingRemote) return;
+      if (!texTextarea || !collabState.file || !collabState.fileReady || collabState.inFlight || collabState.applyingRemote) return;
       const cur = texTextarea.value.replace(/\r\n/g, '\n');
       if (cur === collabState.syncedText) return;
       const op = collabComputeMinimalOp(collabState.syncedText, cur);
@@ -18512,6 +19019,22 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (collabState.mode !== 'live') return;
 
       const curVal = texTextarea.value.replace(/\r\n/g, '\n');
+      if (!collabCanEdit()) {
+        const oldScroll = texTextarea.scrollTop;
+        collabState.applyingRemote = true;
+        try {
+          texTextarea.value = collabState.syncedText;
+          texTextarea.scrollTop = oldScroll;
+          if (texGutter) texGutter.scrollTop = oldScroll;
+          syncTexHighlightScroll();
+          texDirty = false;
+          scheduleRenderTexGutter(100);
+          scheduleRenderTexHighlight(20);
+        } finally {
+          collabState.applyingRemote = false;
+        }
+        return;
+      }
       let applyToTextarea = remoteOp;
 
       if (collabState.inFlight) {
@@ -18653,14 +19176,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       updateTexStatusHeader();
       showToast(`👤 正在个人隔离沙箱中${cleanCache ? '清缓存重编' : '增量独立编译'}（不影响其他协作者）...`);
       try {
+        const curNorm = texTextarea.value.replace(/\r\n/g, '\n');
+        const otSyncedNow = Boolean(
+          !isDraft
+          && collabState.file === (activeRel || '')
+          && !collabState.inFlight
+          && curNorm === collabState.syncedText
+        );
+        const sendInlineContent = Boolean(!isDraft && texDirty && !otSyncedNow);
         const res = await collabProxyRequest(collabState.apiBase + '/compile', {
           method: 'POST',
           payload: {
             action: 'compile',
             user: collabState.user,
+            client_id: collabState.clientId || undefined,
             tex_rel: activeRel,
-            content: !isDraft && texDirty ? texTextarea.value : undefined,
-            expected_mtime: currentTex ? (currentTex.mtime || undefined) : undefined,
+            content: sendInlineContent ? texTextarea.value : undefined,
+            expected_mtime: (sendInlineContent && currentTex && !texConflictPending) ? (currentTex.mtime || undefined) : undefined,
             force: Boolean(texConflictPending),
             engine: chosenEngine,
             run_bibtex: 'auto',
@@ -18684,6 +19216,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           showToast('个人独立编译失败: ' + (res?.error || '请查看日志（不影响其他协作者）'));
           return;
         }
+        if (res.tex_mtime) {
+          if (currentTex) currentTex.mtime = res.tex_mtime;
+          if (currentMeta) currentMeta.tex_mtime = res.tex_mtime;
+        }
+        if (res.collab_rev !== undefined && Number.isInteger(Number(res.collab_rev)) && collabState.file === (activeRel || '')) {
+          collabState.rev = Number(res.collab_rev);
+          collabState.syncedText = curNorm;
+        }
         texDirty = false;
         texConflictPending = false;
         renderTexDiagnostics([], [], [], res.log_tail || '', false);
@@ -18702,26 +19242,32 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    async function loadCollabPreviewPageImage(baseUrl, imgEl) {
+    async function loadCollabPreviewPageImage(baseUrl, imgEl, expectedEpoch = null) {
+      if (expectedEpoch !== null && expectedEpoch !== fileSwitchEpoch) return;
       try {
         const sc = await collabProxyRequest(baseUrl, { method: 'GET', timeout: 30 });
+        if (expectedEpoch !== null && expectedEpoch !== fileSwitchEpoch) return;
         if (!sc || typeof sc !== 'object') return;
         let svgText = sc.svg || '';
+        const firstChunk = sc.svg_gz_chunk || sc.chunk_b64 || '';
         if (!svgText && sc.encoding === 'svg+gzip' && sc.svg_gz_b64) {
           svgText = await decodeGzipBase64ToText(sc.svg_gz_b64);
-        } else if (!svgText && sc.encoding === 'svg+gzip+chunked' && sc.chunk_b64 && Number(sc.total_chunks) > 0) {
+        } else if (!svgText && sc.encoding === 'svg+gzip+chunked' && firstChunk && Number(sc.total_chunks) > 0) {
           const total = Number(sc.total_chunks) || 1;
           const cid = String(sc.chunk_id || '');
-          const parts = [String(sc.chunk_b64)];
+          const parts = [String(firstChunk)];
           const sep = baseUrl.includes('?') ? '&' : '?';
           for (let ci = 1; ci < total; ci += 1) {
+            if (expectedEpoch !== null && expectedEpoch !== fileSwitchEpoch) return;
             const cUrl = `${baseUrl}${sep}chunk_idx=${ci}${cid ? '&chunk_id=' + encodeURIComponent(cid) : ''}`;
             const nxt = await collabProxyRequest(cUrl, { method: 'GET', timeout: 30 });
-            if (!nxt || !nxt.chunk_b64) return;
-            parts.push(String(nxt.chunk_b64));
+            const nxtChunk = nxt && (nxt.svg_gz_chunk || nxt.chunk_b64);
+            if (!nxtChunk) return;
+            parts.push(String(nxtChunk));
           }
           svgText = await decodeGzipBase64ToText(parts.join(''));
         }
+        if (expectedEpoch !== null && expectedEpoch !== fileSwitchEpoch) return;
         if (svgText) {
           const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
           const u = URL.createObjectURL(blob);
@@ -18733,6 +19279,38 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           imgEl.src = `data:${sc.mime_type || 'image/png'};base64,${sc.png_b64}`;
         }
       } catch (_) {}
+    }
+
+    function observeCollabPreviewCards(cards, epoch) {
+      if (!Array.isArray(cards) || !cards.length) return;
+      const loadCard = (card) => {
+        if (!card || card.dataset.previewLoaded === '1' || card.dataset.previewLoading === '1') return;
+        const url = card.dataset.previewUrl || '';
+        const img = card.querySelector('img');
+        if (!url || !img) return;
+        card.dataset.previewLoading = '1';
+        loadCollabPreviewPageImage(url, img, epoch).finally(() => {
+          delete card.dataset.previewLoading;
+          if (img.src) card.dataset.previewLoaded = '1';
+        });
+      };
+      if (typeof IntersectionObserver !== 'undefined') {
+        if (mcpPageObserver) {
+          try { mcpPageObserver.disconnect(); } catch (_) {}
+        }
+        mcpPageObserver = new IntersectionObserver((entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) loadCard(entry.target);
+          });
+        }, { root: viewer, rootMargin: '420px 0px' });
+        cards.forEach((c) => mcpPageObserver.observe(c));
+      } else {
+        cards.forEach((c) => loadCard(c));
+        return;
+      }
+      for (let i = 0; i < Math.min(2, cards.length); i += 1) {
+        loadCard(cards[i]);
+      }
     }
 
     function enterUserBuildPdfMode(info) {
@@ -18757,11 +19335,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
 
       const w = computePageWidth();
-      if (IS_MCP_APP) revokeAllBlobUrls();
+      const epoch = fileSwitchEpoch;
+      revokeAllBlobUrls();
       viewerInner.textContent = '';
       pageCountEl.textContent = info.pages.length;
       pageInput.max = info.pages.length;
       const uName = info.user || collabState.user || 'Collaborator';
+      const cards = [];
       info.pages.forEach((p, i) => {
         const card = document.createElement('div');
         card.className = 'page-card';
@@ -18774,10 +19354,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const img = document.createElement('img');
         img.draggable = false;
         img.alt = `User Build Page ${i + 1}`;
+        const overlay = document.createElement('div');
+        overlay.className = 'page-overlay';
         const badge = document.createElement('div');
         badge.className = 'page-badge';
         badge.textContent = `MY BUILD ${i + 1} / ${info.pages.length}`;
         card.appendChild(img);
+        card.appendChild(overlay);
         card.appendChild(badge);
         card.addEventListener('dblclick', (ev) => {
           const rect = card.getBoundingClientRect();
@@ -18786,11 +19369,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
           runSynctexInverse(i + 1, nx * (p.w || 612), ny * (p.h || 792), nx, ny);
         });
+        card.dataset.previewUrl = `${collabState.apiBase}/user_pdf/page/${i}.svg?user=${encodeURIComponent(uName)}&v=${encodeURIComponent(info.pdf_mtime || Date.now())}`;
         viewerInner.appendChild(card);
-
-        const svgUrl = `${collabState.apiBase}/user_pdf/page/${i}.svg?user=${encodeURIComponent(uName)}&v=${encodeURIComponent(info.pdf_mtime || Date.now())}`;
-        loadCollabPreviewPageImage(svgUrl, img);
+        cards.push(card);
       });
+      observeCollabPreviewCards(cards, epoch);
       requestAnimationFrame(() => jumpToPage(keepPg));
     }
 
@@ -18799,7 +19382,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       try {
         const res = await collabProxyRequest(collabState.apiBase + '/compile', {
           method: 'POST',
-          payload: { action: 'publish_shared', user: collabState.user },
+          payload: { action: 'publish_shared', user: collabState.user, client_id: collabState.clientId || undefined },
           timeout: 15,
         });
         if (res && res.ok) {
@@ -18861,10 +19444,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
       if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '📄 切回公共 PDF';
       const w = computePageWidth();
-      if (IS_MCP_APP) revokeAllBlobUrls();
+      const epoch = fileSwitchEpoch;
+      revokeAllBlobUrls();
       viewerInner.textContent = '';
       pageCountEl.textContent = info.pages.length;
       pageInput.max = info.pages.length;
+      const cards = [];
       info.pages.forEach((p, i) => {
         const card = document.createElement('div');
         card.className = 'page-card';
@@ -18877,17 +19462,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const img = document.createElement('img');
         img.draggable = false;
         img.alt = `Draft Preview Page ${i + 1}`;
+        const overlay = document.createElement('div');
+        overlay.className = 'page-overlay';
         const badge = document.createElement('div');
         badge.className = 'page-badge';
         badge.textContent = `DRAFT ${i + 1} / ${info.pages.length}`;
         card.appendChild(img);
+        card.appendChild(overlay);
         card.appendChild(badge);
+        card.dataset.previewUrl = `${collabState.apiBase}/draft_preview/page/${i}.svg?user=${encodeURIComponent(collabState.user)}&v=${encodeURIComponent(info.preview_mtime || Date.now())}`;
         viewerInner.appendChild(card);
-
-        // Fetch SVG / chunked SVG / PNG fallback with X-Collab-Token header (HTTPS-safe via relay when needed)
-        const svgUrl = `${collabState.apiBase}/draft_preview/page/${i}.svg?user=${encodeURIComponent(collabState.user)}&v=${encodeURIComponent(info.preview_mtime || Date.now())}`;
-        loadCollabPreviewPageImage(svgUrl, img);
+        cards.push(card);
       });
+      observeCollabPreviewCards(cards, epoch);
       viewer.scrollTo({ top: 0, behavior: 'auto' });
     }
 
@@ -18956,7 +19543,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    function disconnectCollabRoom(manual = true) {
+    function disconnectCollabRoom(manual = true, opts = {}) {
+      const wasDraft = collabState.mode === 'draft';
+      const wasRemote = Boolean(collabState.remoteRpcUrl);
+      const reloadIfDraft = !opts || opts.reloadIfDraft !== false;
       collabState.connectEpoch = (collabState.connectEpoch || 0) + 1;
       collabState.manualDisconnect = manual;
       collabState.relayWakePoll = null;
@@ -18998,8 +19588,30 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabState.connecting = false;
       collabState.members = [];
       collabState.inFlight = null;
-      collabState.mode = 'live';
+      collabState.fileReady = false;
+      collabState.file = '';
+      collabState.rev = 0;
+      collabState.syncedText = '';
+      if (manual) {
+        collabState.mode = 'live';
+        collabState.draftHasConflict = false;
+        collabState.draftConflictRev = null;
+        collabState.draftBehindBy = 0;
+        collabState.token = '';
+        collabState.wsUrl = '';
+        collabState.apiBase = '';
+        collabState.roomId = '';
+        collabState.roomTitle = '';
+        collabState.inviteLinks = {};
+      }
       collabUpdateUi();
+      // Only reload shared live disk content on EXPLICIT manual local disconnect;
+      // NEVER wipe unsaved Personal Draft edits during transient WS auto-reconnects (manual=false)
+      // or when tearing down a remote guest proxy that is about to switch back to local workspace!
+      if (manual && wasDraft && reloadIfDraft && !wasRemote && currentTex && currentTex.available) {
+        texDirty = false;
+        loadTex(true, false);
+      }
     }
 
     function collabHandleServerMsg(msg) {
@@ -19028,7 +19640,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (msg.file !== collabState.file) return;
         collabState.rev = Number(msg.rev) || 0;
         collabState.syncedText = String(msg.content ?? '');
+        collabState.fileReady = true;
         collabState.inFlight = null;
+        if (msg.mtime && currentTex && (currentTex.tex_rel || currentTex.tex) === msg.file) {
+          currentTex.mtime = Number(msg.mtime);
+        }
         if (collabState.mode === 'live' && texTextarea && texTextarea.value.replace(/\r\n/g, '\n') !== collabState.syncedText) {
           collabState.applyingRemote = true;
           try {
@@ -19040,9 +19656,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             collabState.applyingRemote = false;
           }
         }
-        if (msg.draft && msg.draft.hasDraft) {
-          collabState.draftBehindBy = msg.draft.behindBy || 0;
-        }
+        collabState.draftBehindBy = (msg.draft && msg.draft.hasDraft) ? (msg.draft.behindBy || 0) : 0;
         collabUpdateUi();
       } else if (type === 'ack') {
         if (msg.file !== collabState.file) return;
@@ -19052,7 +19666,22 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           collabState.inFlight = null;
           collabPumpLocalOps();
         }
+        if (
+          collabState.mode === 'live'
+          && !collabState.inFlight
+          && texTextarea
+          && texTextarea.value.replace(/\r\n/g, '\n') === collabState.syncedText
+        ) {
+          texDirty = false;
+          texConflictPending = false;
+          updateTexStatusHeader();
+        }
         collabUpdateUi();
+      } else if (type === 'flushed') {
+        if (msg.mtime && currentTex && (!msg.file || msg.file === '*' || (currentTex.tex_rel || currentTex.tex) === msg.file)) {
+          currentTex.mtime = Number(msg.mtime);
+          if (currentMeta) currentMeta.tex_mtime = Number(msg.mtime);
+        }
       } else if (type === 'op') {
         if (msg.file !== collabState.file) return;
         collabState.rev = Number(msg.rev) || collabState.rev;
@@ -19067,7 +19696,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (msg.file !== collabState.file) return;
         collabState.rev = Number(msg.rev) || collabState.rev;
         collabState.syncedText = String(msg.content ?? '');
+        collabState.fileReady = true;
         collabState.inFlight = null;
+        if (msg.mtime && currentTex && (currentTex.tex_rel || currentTex.tex) === msg.file) {
+          currentTex.mtime = Number(msg.mtime);
+          if (currentMeta) currentMeta.tex_mtime = Number(msg.mtime);
+        }
         if (collabState.mode === 'live' && texTextarea) {
           const oldScroll = texTextarea.scrollTop;
           collabState.applyingRemote = true;
@@ -19075,6 +19709,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             texTextarea.value = collabState.syncedText;
             texTextarea.scrollTop = oldScroll;
             texDirty = false;
+            texConflictPending = false;
+            updateTexStatusHeader();
             scheduleRenderTexGutter(60);
             scheduleRenderTexHighlight(20);
           } finally {
@@ -19092,6 +19728,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           applyAuthorEditsPayload(msg.edits);
         }
       } else if (type === 'pdf_updated') {
+        if (msg.byClientId && collabState.clientId && msg.byClientId === collabState.clientId) {
+          return;
+        }
         if (diffPdfState && diffPdfState.active && diffPdfState.isUserBuild) {
           if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '🔔 切回公共 PDF（已更新）';
           showToast(`🔔 ${msg.by || '协作者'} 已发布最新公共 PDF（你当前在个人独立编译视图，不受打断）`);
@@ -19269,6 +19908,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       disconnectCollabRoom(false);
       const epoch = collabState.connectEpoch;
       collabState.manualDisconnect = false;
+      collabState.relayReconnectAttempt = 0;
+      collabState.relaySilentReconnect = false;
+      collabState.relayReconnectToastShown = false;
       collabState.connecting = true;
       collabState.roomId = cfg.roomId || '';
       collabState.roomTitle = cfg.roomTitle || cfg.roomId || '';
@@ -19327,21 +19969,36 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabHandleServerMsg(msg);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (collabState.ws !== ws) return;
         collabState.connected = false;
-        collabState.connecting = false;
         collabState.inFlight = null;
-        if (!everOpened && !collabState.manualDisconnect && IS_MCP_APP && MCP_BRIDGE && collabState.apiBase) {
+        const closeReason = String((ev && ev.reason) || '').toLowerCase();
+        if (ev && ev.code === 1000 && closeReason.includes('room closed')) {
+          collabState.ws = null;
+          collabState.clientId = '';
+          collabState.members = [];
+          collabState.fileReady = false;
+          collabState.file = '';
+          collabState.connecting = false;
+          collabState.manualDisconnect = true;
+          collabUpdateUi();
+          showToast('房主已关闭该协同房间');
+          return;
+        }
+        const isDirectGuestPage = Boolean(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl);
+        if (!everOpened && !collabState.manualDisconnect && !isDirectGuestPage && IS_MCP_APP && MCP_BRIDGE && collabState.apiBase) {
           collabState.ws = null;
           collabState.connecting = true;
           collabUpdateUi();
           connectCollabViaRelay(epoch);
           return;
         }
-        collabUpdateUi();
         if (!collabState.manualDisconnect && collabState.wsUrl && collabState.token) {
+          collabState.connecting = true;
+          collabUpdateUi();
           collabState.reconnectTimer = setTimeout(() => {
+            collabState.reconnectTimer = null;
             if (!collabState.manualDisconnect && !collabState.connected) {
               connectCollabRoom({
                 roomId: collabState.roomId,
@@ -19356,6 +20013,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               });
             }
           }, 3000);
+        } else {
+          collabState.connecting = false;
+          collabUpdateUi();
         }
       };
     }
@@ -19393,11 +20053,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
           exitDiffPdfMode();
         }
-        disconnectCollabRoom(true);
         uninstallRemoteRoomRpcProxy();
+        disconnectCollabRoom(true, { reloadIfDraft: !wasRemote });
         clearCollabSessionMeta({ isHost: !wasRemote, pdfPath: prevPdf });
         if (wasRemote && IS_MCP_APP && MCP_BRIDGE) {
           if (collabPopover) collabPopover.classList.remove('open');
+          if (typeof resetAuthorEditsForPaperSwitch === 'function') resetAuthorEditsForPaperSwitch();
           try {
             const wsArgs = (projectPickerState && Array.isArray(projectPickerState.workspaceUris) && projectPickerState.workspaceUris.length)
               ? { workspace_uris: projectPickerState.workspaceUris }
@@ -19417,11 +20078,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (collabNickInput) {
       collabNickInput.addEventListener('change', () => {
         const v = collabNickInput.value.trim();
-        if (v) {
-          collabState.user = v.slice(0, 40);
-          safeStorageSet('chengmen_collab_nick', collabState.user);
-          collabScheduleCursorBroadcast();
+        if (!v) return;
+        if (typeof collabIsDraftMode === 'function' && collabIsDraftMode() && texDirty) {
+          collabNickInput.value = collabState.user;
+          showToast('当前有未保存个人草稿，请先保存或提交草稿后再修改协作昵称');
+          return;
         }
+        collabState.user = v.slice(0, 40);
+        safeStorageSet('chengmen_collab_nick', collabState.user);
+        if (collabJoinNickInput) collabJoinNickInput.value = collabState.user;
+        collabScheduleCursorBroadcast();
       });
     }
 
@@ -19576,7 +20242,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const collabLanStatus = document.getElementById('collabLanStatus');
     const collabLanPortInput = document.getElementById('collabLanPortInput');
     const collabLanStartBtn = document.getElementById('collabLanStartBtn');
-    const collabLanAttachBtn = document.getElementById('collabLanAttachBtn');
+    var collabLanAttachBtn = document.getElementById('collabLanAttachBtn');
     const collabLanStopBtn = document.getElementById('collabLanStopBtn');
     const collabLanActivePanel = document.getElementById('collabLanActivePanel');
     const collabLanIpSelect = document.getElementById('collabLanIpSelect');
@@ -19585,7 +20251,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const collabLanFwBtn = document.getElementById('collabLanFwBtn');
     const collabLanOtherRoomsNote = document.getElementById('collabLanOtherRoomsNote');
 
-    const lanRoomState = {
+    var lanRoomState = {
       running: false,
       serverRunning: false,
       busy: false,
@@ -19717,6 +20383,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           lanRoomState.selectedIp = list[0].ip;
           collabLanIpSelect.value = lanRoomState.selectedIp;
         }
+      }
+      if (collabPopover && collabPopover.classList.contains('open') && collabMenuBtn) {
+        positionPopoverBelow(collabMenuBtn, collabPopover);
       }
     }
 
@@ -19864,6 +20533,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         renderLanRoomPanel();
         try {
           const stopPdf = lanRoomState.pdfPath || currentPdfPath || '';
+          if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
+            exitDiffPdfMode();
+          }
           disconnectCollabRoom(true);
           clearCollabSessionMeta({ isHost: true, pdfPath: stopPdf });
           const stopRes = await callLanRoomApi('stop', { pdf_path: stopPdf || undefined });
@@ -19934,14 +20606,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     async function syncCollabForCurrentPaper() {
+      if (typeof collabState === 'undefined' || !collabState) return;
       if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
       if (collabState.remoteRpcUrl) return;
       const curKey = normCollabPdfKey(currentPdfPath);
       // If currently connected as local host to a DIFFERENT paper, detach local UI WS
       // WITHOUT stopping the previous paper's shared room in the background!
-      if (collabState.connected && !collabState.remoteRpcUrl && lanRoomState.pdfPath) {
+      if ((collabState.connected || collabState.connecting) && !collabState.remoteRpcUrl && lanRoomState.pdfPath) {
         if (curKey && normCollabPdfKey(lanRoomState.pdfPath) !== curKey) {
           disconnectCollabRoom(false);
+          collabState.mode = 'live';
+          collabState.draftHasConflict = false;
+          collabState.draftConflictRev = null;
+          collabState.draftBehindBy = 0;
           if (collabState.sessionHeartbeatTimer) {
             clearInterval(collabState.sessionHeartbeatTimer);
             collabState.sessionHeartbeatTimer = null;
@@ -19974,84 +20651,99 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       } catch (_) {}
     }
 
+    var _collabAutoRestoreDone = false;
+    var _collabAutoRestoreInFlight = false;
     async function autoRestoreCollabSession() {
+      if (typeof collabState === 'undefined' || !collabState) return;
       if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl) return;
-      if (collabState.connected || collabState.connecting) return;
-      const saved = await loadCollabSessionMetaAsync(currentPdfPath);
-      if (collabState.connected || collabState.connecting) return;
-
-      // 1. Guest mode (strictly scoped to THIS window/workspace)
-      if (saved && !saved.isHost && IS_MCP_APP && MCP_BRIDGE && saved.rpcUrl && saved.token && saved.wsUrl && saved.apiBase) {
-        if (saved.user) {
-          collabState.user = String(saved.user).slice(0, 40);
-          safeStorageSet('chengmen_collab_nick', collabState.user);
-          if (collabNickInput) collabNickInput.value = collabState.user;
-          if (collabJoinNickInput) collabJoinNickInput.value = collabState.user;
-        }
-        installRemoteRoomRpcProxy(saved.rpcUrl, saved.token);
-        connectCollabRoom({
-          roomId: saved.roomId || '',
-          roomTitle: saved.roomTitle || saved.roomId || '',
-          token: saved.token,
-          wsUrl: saved.wsUrl,
-          apiBase: saved.apiBase,
-          user: collabState.user,
-        });
-        startCollabSessionHeartbeat(() => ({
-          ...saved,
-          roomTitle: collabState.roomTitle || saved.roomTitle,
-          user: collabState.user,
-        }));
-        try {
-          const sc = await MCP_BRIDGE.callTool('open_paper', {}, 10);
-          if (sc) {
-            applyOpenPaperPayload(sc);
-            showToast(`🔄 已自动恢复协同房间 ${saved.roomId || ''}`);
-          }
-        } catch (err) {
-          const emsg = String(err?.message || err || '');
-          if (emsg.includes('403') || emsg.toLowerCase().includes('forbidden') || emsg.toLowerCase().includes('invalid or missing room token')) {
-            uninstallRemoteRoomRpcProxy();
-            disconnectCollabRoom(true);
-            clearCollabSessionMeta({ isHost: false });
-            showToast('协同房间令牌已失效，请重新粘贴邀请链接');
-          } else {
-            showToast('🔄 正在等待房主协同房间恢复并自动重连…');
-          }
-        }
+      if (_collabAutoRestoreDone || _collabAutoRestoreInFlight) return;
+      if (collabState.connected || collabState.connecting) {
+        _collabAutoRestoreDone = true;
         return;
       }
-
-      // 2. Host mode — STRICTLY matched to THIS window's currentPdfPath!
-      // If another project (e.g. KV2R) is shared while this window views an unshared paper (e.g. 农业),
-      // this window remains cleanly local while KV2R stays shared in the background.
-      if (!currentPdfPath) return;
+      _collabAutoRestoreInFlight = true;
       try {
-        const st = await callLanRoomApi('status', { pdf_path: currentPdfPath });
-        if (st && st.running && st.current_pdf_shared && st.local_ws_url && st.owner_token) {
-          attachHostToLanRoom(st, { userOverride: saved && saved.user ? saved.user : '' });
-          showToast(`🔄 已自动接管当前论文协同房间 (${st.primary_ip}:${st.port})`);
+        const saved = await loadCollabSessionMetaAsync(currentPdfPath);
+        if (collabState.connected || collabState.connecting) {
+          _collabAutoRestoreDone = true;
           return;
         }
-        applyLanStatusPayload(st || { running: false, shared_rooms: [] });
-        if (saved && saved.isHost && normCollabPdfKey(saved.pdfPath) === normCollabPdfKey(currentPdfPath)) {
-          const ageMs = Date.now() - (Number(saved.savedAt) || 0);
-          if (ageMs >= 0 && ageMs <= COLLAB_HOST_AUTO_RESTART_TTL_MS) {
-            const restartRes = await callLanRoomApi('start', {
-              port: Number(saved.port) || 8790,
-              host: '0.0.0.0',
-              pdf_path: currentPdfPath,
-            });
-            if (restartRes && restartRes.ok && restartRes.running) {
-              attachHostToLanRoom(restartRes, { userOverride: saved.user || '' });
-              showToast(`🔄 更新后已自动恢复协同房间 (${restartRes.primary_ip}:${restartRes.port})，合作者将自动重连`);
-              return;
-            }
-          } else if (ageMs > COLLAB_HOST_AUTO_RESTART_TTL_MS) {
-            clearCollabSessionMeta({ isHost: true, pdfPath: currentPdfPath });
+
+        // 1. Guest mode (strictly scoped to THIS window/workspace)
+        if (saved && !saved.isHost && IS_MCP_APP && MCP_BRIDGE && saved.rpcUrl && saved.token && saved.wsUrl && saved.apiBase) {
+          _collabAutoRestoreDone = true;
+          if (saved.user) {
+            collabState.user = String(saved.user).slice(0, 40);
+            safeStorageSet('chengmen_collab_nick', collabState.user);
+            if (collabNickInput) collabNickInput.value = collabState.user;
+            if (collabJoinNickInput) collabJoinNickInput.value = collabState.user;
           }
+          installRemoteRoomRpcProxy(saved.rpcUrl, saved.token);
+          connectCollabRoom({
+            roomId: saved.roomId || '',
+            roomTitle: saved.roomTitle || saved.roomId || '',
+            token: saved.token,
+            wsUrl: saved.wsUrl,
+            apiBase: saved.apiBase,
+            user: collabState.user,
+          });
+          startCollabSessionHeartbeat(() => ({
+            ...saved,
+            roomTitle: collabState.roomTitle || saved.roomTitle,
+            user: collabState.user,
+          }));
+          try {
+            const sc = await MCP_BRIDGE.callTool('open_paper', {}, 10);
+            if (sc) {
+              applyOpenPaperPayload(sc);
+              showToast(`🔄 已自动恢复协同房间 ${saved.roomId || ''}`);
+            }
+          } catch (err) {
+            const emsg = String(err?.message || err || '');
+            if (emsg.includes('403') || emsg.toLowerCase().includes('forbidden') || emsg.toLowerCase().includes('invalid or missing room token')) {
+              uninstallRemoteRoomRpcProxy();
+              disconnectCollabRoom(true);
+              clearCollabSessionMeta({ isHost: false });
+              showToast('协同房间令牌已失效，请重新粘贴邀请链接');
+            } else {
+              showToast('🔄 正在等待房主协同房间恢复并自动重连…');
+            }
+          }
+          return;
         }
-      } catch (_) {}
+
+        // 2. Host mode — STRICTLY matched to THIS window's currentPdfPath!
+        if (!currentPdfPath) return;
+        _collabAutoRestoreDone = true;
+        try {
+          const st = await callLanRoomApi('status', { pdf_path: currentPdfPath });
+          if (st && st.running && st.current_pdf_shared && st.local_ws_url && st.owner_token) {
+            attachHostToLanRoom(st, { userOverride: saved && saved.user ? saved.user : '' });
+            showToast(`🔄 已自动接管当前论文协同房间 (${st.primary_ip}:${st.port})`);
+            return;
+          }
+          applyLanStatusPayload(st || { running: false, shared_rooms: [] });
+          if (saved && saved.isHost && normCollabPdfKey(saved.pdfPath) === normCollabPdfKey(currentPdfPath)) {
+            const ageMs = Date.now() - (Number(saved.savedAt) || 0);
+            if (ageMs >= 0 && ageMs <= COLLAB_HOST_AUTO_RESTART_TTL_MS) {
+              const restartRes = await callLanRoomApi('start', {
+                port: Number(saved.port) || 8790,
+                host: '0.0.0.0',
+                pdf_path: currentPdfPath,
+              });
+              if (restartRes && restartRes.ok && restartRes.running) {
+                attachHostToLanRoom(restartRes, { userOverride: saved.user || '' });
+                showToast(`🔄 更新后已自动恢复协同房间 (${restartRes.primary_ip}:${restartRes.port})，合作者将自动重连`);
+                return;
+              }
+            } else if (ageMs > COLLAB_HOST_AUTO_RESTART_TTL_MS) {
+              clearCollabSessionMeta({ isHost: true, pdfPath: currentPdfPath });
+            }
+          }
+        } catch (_) {}
+      } finally {
+        _collabAutoRestoreInFlight = false;
+      }
     }
 
     // Best-effort clean disconnect on tab close / reload so relay presence disappears immediately
@@ -20098,7 +20790,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl && window.__CHENGMEN_COLLAB__.token) {
       connectCollabRoom(window.__CHENGMEN_COLLAB__);
     } else {
-      setTimeout(() => { autoRestoreCollabSession(); }, 600);
+      // Fallback for non-MCP standalone mode or empty startup; MCP App triggers immediately in applyOpenPaperPayload
+      setTimeout(() => { autoRestoreCollabSession(); }, 1800);
     }
 
     // =================================================================
@@ -20134,8 +20827,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     };
 
     const _IS_REMOTE_GUEST_PAGE = Boolean(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl);
-    if (_IS_REMOTE_GUEST_PAGE && updMenuWrap) {
-      updMenuWrap.style.display = 'none';
+    if (_IS_REMOTE_GUEST_PAGE) {
+      if (updMenuWrap) updMenuWrap.style.display = 'none';
+      if (openPaperPickerBtn) openPaperPickerBtn.style.display = 'none';
+      if (fileSelect) fileSelect.disabled = true;
     }
 
     async function callUpdaterApi(action, opts = {}) {
@@ -21159,7 +21854,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             if parsed.path == "/api/lan_room":
                 act = str(payload.get("action") or "status").strip().lower()
                 try:
-                    pdf_path = resolve_pdf(file_param) if act != "stop" else None
+                    pdf_path = resolve_pdf(file_param) if (act != "stop" or file_param) else None
                 except Exception:
                     pdf_path = None
                 out = manage_lan_room_for(

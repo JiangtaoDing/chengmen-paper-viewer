@@ -2098,6 +2098,10 @@ class LanRoomManager:
                 time.sleep(0.35)
                 self._clear_runtime_manifest_files(store_dir)
 
+            # Prune unshared zombie rooms from collab_rooms.json before fresh boot while
+            # preserving stable tokens for the target PDF being opened right now.
+            self._prune_persisted_rooms_store_locked(store_dir, keep_pdf=abs_pdf)
+
             sidecar_pid = _get_sidecar_parent_pid()
             parent_pid_for_server = sidecar_pid if sidecar_pid > 0 else os.getpid()
 
@@ -2203,6 +2207,41 @@ class LanRoomManager:
             self._save_runtime_manifest_locked(store_dir)
             return self._format_room_payload_locked(str(abs_pdf))
 
+    def _prune_persisted_rooms_store_locked(
+        self,
+        store_dir: Path,
+        *,
+        keep_pdf: Path | str | None = None,
+        remove_pdf: Path | str | None = None,
+        clear_all: bool = False,
+    ) -> None:
+        rooms_file = store_dir / "collab_rooms.json"
+        if not rooms_file.is_file():
+            return
+        try:
+            raw = json.loads(rooms_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("rooms"), list):
+                return
+            keep_key = os.path.normcase(str(Path(keep_pdf).resolve())) if keep_pdf else ""
+            rem_key = os.path.normcase(str(Path(remove_pdf).resolve())) if remove_pdf else ""
+            next_rooms: list[dict[str, Any]] = []
+            if not clear_all:
+                for r in raw["rooms"]:
+                    if not isinstance(r, dict) or not r.get("pdfPath"):
+                        continue
+                    rkey = os.path.normcase(str(Path(str(r["pdfPath"])).resolve()))
+                    if keep_key and rkey != keep_key:
+                        continue
+                    if rem_key and rkey == rem_key:
+                        continue
+                    next_rooms.append(r)
+            if len(next_rooms) != len(raw["rooms"]):
+                raw["rooms"] = next_rooms
+                raw["updatedAt"] = _now_iso()
+                _atomic_write_json(rooms_file, raw)
+        except Exception:
+            pass
+
     def _delete_room_on_running_locked(self, room_id: str) -> bool:
         if not room_id or self._port <= 0 or not self._admin_token:
             return False
@@ -2269,6 +2308,16 @@ class LanRoomManager:
                             "current_pdf_shared": False,
                             "shared_rooms": self._list_shared_rooms_locked(),
                         }
+                    # Closing the last room: explicitly delete it from collab_rooms.json
+                    # before terminating the Node server so it never resurrects as a zombie room.
+                    if rid:
+                        self._delete_room_on_running_locked(rid)
+            else:
+                if self._is_alive_locked():
+                    for r_obj in list(self._rooms.values()):
+                        rid_all = str((r_obj or {}).get("roomId") or "")
+                        if rid_all:
+                            self._delete_room_on_running_locked(rid_all)
             proc = self._proc
             detached_pid = self._detached_pid
             self._reset_locked()
@@ -2302,6 +2351,12 @@ class LanRoomManager:
         for pid in extra_pids:
             self._terminate_pid(pid)
         self._clear_runtime_manifest_files(store_dir)
+        with self._lock:
+            self._prune_persisted_rooms_store_locked(
+                store_dir,
+                remove_pdf=pdf_path if pdf_path else None,
+                clear_all=not bool(pdf_path),
+            )
         return {
             "ok": True,
             "running": False,

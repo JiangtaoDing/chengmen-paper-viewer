@@ -596,6 +596,30 @@ export async function compileUserIsolatedInSandbox({
   };
 }
 
+function renameSyncWithRetry(srcPath, dstPath) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      renameSync(srcPath, dstPath);
+      return;
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        lastErr = err;
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+        } catch {
+          const end = Date.now() + 15 * (attempt + 1);
+          while (Date.now() < end) {}
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
 /**
  * Atomically promote a collaborator's verified isolated PDF to the shared manuscript PDF.
  */
@@ -608,18 +632,42 @@ export function publishUserBuildToShared({ paperDir, rootTexName, userKey }) {
     return { ok: false, error: '尚未生成个人独立编译 PDF，请先编译成功后再发布到公共稿。' };
   }
   const dstPdf = join(absPaper, `${stem}.pdf`);
-  const tmpPdf = `${dstPdf}.pub.${process.pid}.${Date.now()}`;
+  const tmpPdf = `${dstPdf}.pub.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {
     copyFileSync(srcPdf, tmpPdf);
-    renameSync(tmpPdf, dstPdf);
+    renameSyncWithRetry(tmpPdf, dstPdf);
   } catch (err) {
     try { rmSync(tmpPdf, { force: true }); } catch {}
     return { ok: false, error: `发布公共 PDF 失败: ${err?.message || err}` };
+  }
+  // Also promote matching SyncTeX file atomically so forward/inverse jump coordinates stay aligned
+  let synctexPublished = false;
+  for (const ext of ['.synctex.gz', '.synctex']) {
+    const srcSync = join(buildDir, `${stem}${ext}`);
+    if (existsSync(srcSync)) {
+      const dstSync = join(absPaper, `${stem}${ext}`);
+      const otherExt = ext === '.synctex.gz' ? '.synctex' : '.synctex.gz';
+      const tmpSync = `${dstSync}.pub.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+      try {
+        copyFileSync(srcSync, tmpSync);
+        renameSyncWithRetry(tmpSync, dstSync);
+        synctexPublished = true;
+        // Remove stale alternate SyncTeX sibling so SyncTeX reader never picks outdated coordinates
+        const staleOther = join(absPaper, `${stem}${otherExt}`);
+        if (existsSync(staleOther)) {
+          try { rmSync(staleOther, { force: true }); } catch {}
+        }
+      } catch {
+        try { rmSync(tmpSync, { force: true }); } catch {}
+      }
+      break;
+    }
   }
   return {
     ok: true,
     pdf_path: dstPdf,
     pdf_mtime: statSync(dstPdf).mtimeMs / 1000,
+    synctex_published: synctexPublished,
     published_by: String(userKey || 'Collaborator'),
   };
 }

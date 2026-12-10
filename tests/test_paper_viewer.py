@@ -3823,7 +3823,7 @@ async function callLanRoomApi() {{
         self.assertIn("function loadCollabPreviewPageImage(", html)
         # saveAndCompileTex checks draft mode BEFORE collabState.connected
         idx_sc = html.index("async function saveAndCompileTex()")
-        sc_snip = html[idx_sc:idx_sc + 450]
+        sc_snip = html[idx_sc:idx_sc + 900]
         self.assertLess(sc_snip.index("collabIsDraftMode"), sc_snip.index("collabIsolatedCompile"))
 
         # 2. Diff PDF block splitter must ignore commented `% \begin{table}`
@@ -3852,6 +3852,160 @@ async function callLanRoomApi() {{
         ):
             with self.assertRaises(ValueError):
                 paper_collab.collab_http_proxy(bad_url, method="GET", timeout=2.0)
+
+    def test_v104_collab_and_display_alignment_fixes(self):
+        import paper_collab
+
+        # 1. LanRoomManager prunes stale/zombie rooms from persisted collab_rooms.json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "collab_data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            pdf_active = root / "active.pdf"
+            pdf_stale = root / "stale.pdf"
+            make_test_pdf(pdf_active)
+            make_test_pdf(pdf_stale)
+            store = data_dir / "collab_rooms.json"
+            store.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "rooms": [
+                            {"roomId": "active", "pdfPath": str(pdf_active), "tokens": {"owner": "own_keep"}},
+                            {"roomId": "stale", "pdfPath": str(pdf_stale), "tokens": {"owner": "own_drop"}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mgr = paper_collab.LanRoomManager()
+            with mgr._lock:
+                mgr._prune_persisted_rooms_store_locked(data_dir, keep_pdf=pdf_active)
+            after_keep = json.loads(store.read_text(encoding="utf-8"))
+            self.assertEqual([r["roomId"] for r in after_keep["rooms"]], ["active"])
+            self.assertEqual(after_keep["rooms"][0]["tokens"]["owner"], "own_keep")
+            with mgr._lock:
+                mgr._prune_persisted_rooms_store_locked(data_dir, remove_pdf=pdf_active)
+            after_rm = json.loads(store.read_text(encoding="utf-8"))
+            self.assertEqual(after_rm["rooms"], [])
+
+        # 2. PDF backend fixes: rounded page dims (L2), diagonal text exclusion (H7), numeric table body_fs immunity (H8)
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "diag_table.pdf"
+            doc = pymupdf.open()
+            p1 = doc.new_page(width=612.12345, height=792.98765)
+            p1.insert_text((60, 100), "Table 1: Benchmark Results across Models", fontsize=10)
+            # Include numeric-first-column rows (e.g., hyperparameter / year / index) so looks_heading never truncates tables
+            table_rows = [
+                "0.5  84.2  91.5  77.8  88.1  92.4  69.0  81.3",
+                "1  85.1  92.0  78.4  89.0  93.1  70.2  82.0",
+                "2024  GPT-4  89.2  93.4  80.1  90.5  94.2  72.1",
+                "Model-3  84.2  91.5  77.8  88.1  92.4  69.0  81.3",
+                "Model-4  84.8  91.9  78.2  88.7  92.9  69.8  81.9",
+                "Model-5  85.4  92.3  78.9  89.3  93.5  70.5  82.6",
+            ]
+            for row_i, row_txt in enumerate(table_rows):
+                p1.insert_text((60, 125 + row_i * 18), row_txt, fontsize=9)
+            p1.insert_text((60, 300), "1. Introduction", fontsize=12)
+            p1.insert_text(
+                (60, 325),
+                "Normal prose paragraph discussing our empirical findings across multiple benchmarks in detail.",
+                fontsize=10,
+            )
+            # Insert 45-degree rotated watermark/axis label
+            p1.insert_text((260, 480), "DIAGONAL_AXIS_LABEL", fontsize=11, morph=(pymupdf.Point(260, 480), pymupdf.Matrix(45)))
+            doc.save(pdf)
+            doc.close()
+
+            meta = paper_viewer.get_meta_for(pdf)
+            self.assertEqual(meta["pages"][0]["w"], 612.12)
+            self.assertEqual(meta["pages"][0]["h"], 792.99)
+
+            tlayer = paper_viewer.get_text_layer_for(pdf, 0)
+            joined_tlayer = " ".join(str(sp[4]) for sp in tlayer["runs"])
+            self.assertIn("Normal prose paragraph", joined_tlayer)
+            self.assertNotIn("DIAGONAL_AXIS_LABEL", joined_tlayer)
+
+            items = [
+                {"id": "Tab1", "anchor": "Table 1: Benchmark Results", "zh": "表1基准测试结果。"},
+                {"id": "1-P1", "anchor": "Normal prose paragraph discussing", "zh": "正文引言段落。"},
+            ]
+            paper_viewer._region_cache.clear()
+            regs, _smap = paper_viewer.build_regions(pdf, pdf.stat().st_mtime, 1.0, items)
+            tab_regs = [r for r in regs if r["id"] == "Tab1"]
+            self.assertTrue(tab_regs, "Expected Table 1 region to be detected")
+            # Table float box must extend down to cover the numeric rows rather than truncating on row 0,
+            # AND must break BEFORE section heading '1. Introduction' at y=300 (Finding #11)
+            tab_y1_pt = tab_regs[0]["rect"][3] * 792.99
+            tab_h_pt = (tab_regs[0]["rect"][3] - tab_regs[0]["rect"][1]) * 792.99
+            self.assertGreater(tab_h_pt, 70.0, f"Table 1 float truncated prematurely: {tab_h_pt:.1f}pt")
+            self.assertLess(tab_y1_pt, 290.0, f"Table 1 float swallowed section heading below it: y1={tab_y1_pt:.1f}pt")
+
+        # 3. Sidecar CSS shield enforces !important against Antigravity preload inline styles (C6)
+        sidecar_srv = (ROOT_DIR / "sidecars" / "paper_viewer" / "server.mjs").read_text(encoding="utf-8")
+        self.assertIn("background: var(--bg) !important;", sidecar_srv)
+        self.assertIn("color: var(--text) !important;", sidecar_srv)
+        self.assertIn("font-family: var(--font-sans, -apple-system", sidecar_srv)
+
+        # 4. Rendered HTML/CSS/JS invariants for v1.0.4 alignment + collab fixes
+        for mode in ("mcp-app", "http"):
+            html = paper_viewer.render_viewer_html(mode=mode)
+            # Mirror overflow hidden, no bold/italic highlight jitter, overlay above text layer
+            self.assertIn(".tex-mirror {", html)
+            m_mirror_start = html.index(".tex-mirror {")
+            m_mirror = html[m_mirror_start:html.index("}", m_mirror_start) + 1]
+            self.assertIn("overflow: hidden;", m_mirror)
+            self.assertNotIn("overflow-y: scroll;", m_mirror)
+            self.assertIn("left: 56px;", m_mirror)
+            # Regex checks on real .hl-sec/.hl-env/.hl-comment blocks (no bold/italic jitter)
+            for cls_name in (".hl-sec", ".hl-env"):
+                m_hl = re.search(re.escape(cls_name) + r"\s*\{([^}]*)\}", html)
+                self.assertIsNotNone(m_hl, f"Missing CSS rule for {cls_name}")
+                self.assertNotIn("font-weight", m_hl.group(1), f"{cls_name} must not set font-weight")
+            m_cmt = re.search(r"\.hl-comment\s*\{([^}]*)\}", html)
+            self.assertIsNotNone(m_cmt, "Missing CSS rule for .hl-comment")
+            self.assertNotIn("font-style", m_cmt.group(1), ".hl-comment must not set font-style")
+            # Overlay (z-index: 5) sits above text layer (z-index: 4)
+            m_tl = html[html.index(".page-text-layer {"):html.index(".page-text-layer {") + 250]
+            m_ov = html[html.index(".page-overlay {"):html.index(".page-overlay {") + 250]
+            self.assertIn("z-index: 4;", m_tl)
+            self.assertIn("z-index: 5;", m_ov)
+            # 16px scaled text layer defeating zh-CN 12px minimum font clamping
+            self.assertIn("const baseFs = 16;", html)
+            self.assertIn("scale(calc(var(--page-scale) *", html)
+            # Gate 1 regression guards: no otAlreadySynced->force overwrite, MCP preview guard,
+            # jumpToPage ignoreSuppress sync, relay outbox connectEpoch, wrapped popup padding fix, readOnly guards
+            self.assertNotIn("otAlreadySynced", html)
+            self.assertIn("if (!IS_MCP_APP || !MCP_BRIDGE || !currentMeta || (diffPdfState && diffPdfState.active)) return;", html)
+            self.assertIn("highlightZhCards(true, true);", html)
+            self.assertIn("marker.offsetTop - mRow.offsetTop", html)
+            self.assertIn("if (manual && wasDraft && reloadIfDraft && !wasRemote && currentTex && currentTex.available)", html)
+            self.assertIn("if (texReplaceOneBtn) texReplaceOneBtn.disabled = !canEditNow;", html)
+            self.assertIn("if (texAssetInsertBtn) texAssetInsertBtn.disabled = !canEditNow;", html)
+            self.assertIn("sc.svg_gz_chunk || sc.chunk_b64", html)
+            self.assertIn("function broadcastCollabEvent(", html)
+            self.assertIn("function resetAuthorEditsForPaperSwitch(", html)
+            self.assertIn("ResizeObserver", html)
+            self.assertNotIn("texTreeNewBtn", html)
+            self.assertNotIn("texTreeUploadBtn", html)
+            self.assertNotIn("commentAddBtn", html)
+            self.assertNotIn("texEditorBox ?", html)
+
+            # ZERO .innerHTML after Phase 3 marker
+            p3_idx = html.index("Phase 3: Multi-User Live OT")
+            self.assertNotIn(".innerHTML", html[p3_idx:])
+
+            # node --check passes every rendered <script> block
+            node_bin = shutil.which("node")
+            if node_bin:
+                scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+                self.assertGreaterEqual(len(scripts), 1)
+                with tempfile.TemporaryDirectory() as td:
+                    for idx, js_src in enumerate(scripts):
+                        js_file = Path(td) / f"v104_{mode}_{idx}.js"
+                        js_file.write_text(js_src, encoding="utf-8")
+                        chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+                        self.assertEqual(chk.returncode, 0, f"v1.0.4 JS syntax error ({mode} #{idx}):\n{chk.stderr}")
 
 
 if __name__ == "__main__":

@@ -9,8 +9,13 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+
+function normPathKey(p) {
+  const abs = resolve(String(p || ''));
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
 
 export const ROLES = ['viewer', 'commenter', 'editor', 'owner'];
 const ROLE_RANK = { viewer: 1, commenter: 2, editor: 3, owner: 4 };
@@ -72,28 +77,51 @@ export class RoomRegistry {
 
   _save() {
     mkdirSync(this.dataDir, { recursive: true });
-    const tmp = `${this.storePath}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${this.storePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
     const payload = {
       version: 1,
       updatedAt: new Date().toISOString(),
       rooms: Array.from(this.rooms.values()),
     };
-    writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
-    renameSync(tmp, this.storePath);
+    try {
+      writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
+      let lastErr = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          renameSync(tmp, this.storePath);
+          lastErr = null;
+          break;
+        } catch (err) {
+          const code = err && err.code;
+          if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+            lastErr = err;
+            try {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+            } catch {}
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
+    } finally {
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch {}
+    }
   }
 
   createOrGetRoom({ pdfPath, roomId = '', title = '' }) {
     const absPdf = resolve(pdfPath);
+    const absKey = normPathKey(absPdf);
     const paperDir = dirname(absPdf);
     if (!roomId) {
       for (const existing of this.rooms.values()) {
-        if (resolve(existing.pdfPath) === absPdf) {
+        if (normPathKey(existing.pdfPath) === absKey) {
           return existing;
         }
       }
     }
     let id = makeRoomId(roomId || basename(absPdf, '.pdf'));
-    if (this.rooms.has(id) && resolve(this.rooms.get(id).pdfPath) !== absPdf) {
+    if (this.rooms.has(id) && normPathKey(this.rooms.get(id).pdfPath) !== absKey) {
       id = `${id}-${randomBytes(2).toString('hex')}`;
     }
     if (this.rooms.has(id)) {
@@ -197,6 +225,9 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     app_save_tex: 'editor',
     app_compile_tex: 'editor',
     sync_paper_companion: 'editor',
+    app_save_venue_refs: 'editor',
+    app_search_venue_refs: 'editor',
+    app_download_venue_ref: 'editor',
 
     app_update_locks: 'owner',
     app_git_sync: 'owner',
@@ -244,12 +275,19 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     delete args.file;
     delete args.zh_path;
   } else if (toolName === 'app_select_paper') {
+    // Rooms are pinned to a single manuscript PDF; reject switching to an unrelated PDF
+    // so subsequent room-scoped RPCs never mix metadata of another file with room.pdfPath.
     const candidate = args.pdf_path || (args.file ? join(room.paperDir, String(args.file)) : room.pdfPath);
     if (!isInsidePaperDir(candidate)) {
       return { ok: false, status: 403, error: 'Refused: target PDF escapes room directory' };
     }
-    args.pdf_path = resolve(candidate);
+    if (normPathKey(candidate) !== normPathKey(room.pdfPath)) {
+      return { ok: false, status: 403, error: '当前协同房间仅绑定单篇主稿 PDF，请勿在房间内切换其他 PDF' };
+    }
+    args.pdf_path = room.pdfPath;
     delete args.paper_dir;
+    delete args.file;
+    delete args.zh_path;
   } else if (toolName === 'app_get_state' || toolName === 'app_save_state') {
     // Handled locally by collab server without exposing host global state
   } else {

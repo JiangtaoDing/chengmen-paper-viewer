@@ -12,6 +12,7 @@
  *   applyOp(applyOp(doc, opA), opBPrime) === applyOp(applyOp(doc, opB), opAPrime)
  */
 
+import { randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -463,11 +464,47 @@ export function threeWayMerge(baseText, oursText, theirsText, { oursLabel = '我
 // Per-Room Document, Presence & Async Draft Manager
 // ============================================================================
 
+function syncSleepMs(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + Math.max(1, ms);
+    while (Date.now() < end) {
+      // fallback busy-wait for environments without SharedArrayBuffer
+    }
+  }
+}
+
 function atomicWriteUtf8(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.cmtmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, content, 'utf-8');
-  renameSync(tmp, filePath);
+  const tmp = `${filePath}.cmtmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, content, 'utf-8');
+    let lastErr = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        renameSync(tmp, filePath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        const code = err && err.code;
+        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+          lastErr = err;
+          syncSleepMs(15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } finally {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+  }
 }
 
 /**
@@ -628,13 +665,23 @@ export class RoomCollabEngine {
     this._scheduleEditsFlush();
   }
 
-  _scheduleEditsFlush() {
+  _scheduleEditsFlush(delayMs = FLUSH_DEBOUNCE_MS) {
     this._editsDirty = true;
     if (this._editsFlushTimer) clearTimeout(this._editsFlushTimer);
     this._editsFlushTimer = setTimeout(() => {
       this._editsFlushTimer = null;
-      this.flushEdits();
-    }, FLUSH_DEBOUNCE_MS);
+      try {
+        this.flushEdits();
+        this._editsRetryCount = 0;
+      } catch (err) {
+        this._editsRetryCount = (this._editsRetryCount || 0) + 1;
+        if (this._editsRetryCount <= 5) {
+          this._scheduleEditsFlush(1500);
+        } else {
+          try { console.error('[collab] flushEdits failed after retries:', err?.message || err); } catch {}
+        }
+      }
+    }, delayMs);
     if (typeof this._editsFlushTimer.unref === 'function') this._editsFlushTimer.unref();
   }
 
@@ -715,7 +762,7 @@ export class RoomCollabEngine {
     return { relPath: relCheck.replace(/\\/g, '/'), absPath: abs };
   }
 
-  openDoc(relPath) {
+  openDoc(relPath, { notifyExternal = false, excludeClientId = '' } = {}) {
     const { relPath: normRel, absPath } = this.resolveSafeRelPath(relPath);
     if (!existsSync(absPath)) {
       throw new Error(`File not found: ${normRel}`);
@@ -725,37 +772,96 @@ export class RoomCollabEngine {
 
     let doc = this.docs.get(normRel);
     if (!doc) {
-      const content = readFileSync(absPath, 'utf-8').replace(/\r\n/g, '\n');
+      const rawDisk = readFileSync(absPath, 'utf-8');
+      const eol = rawDisk.includes('\r\n') ? '\r\n' : '\n';
+      const content = rawDisk.replace(/\r\n/g, '\n');
       doc = {
         relPath: normRel,
         absPath,
         rev: 0,
         content,
+        eol,
+        lastDiskContent: content,
         history: [],
         dirty: false,
         flushTimer: null,
+        flushRetryCount: 0,
         lastDiskMtimeMs: st.mtimeMs,
+        _justSyncedFromDisk: false,
       };
       this.docs.set(normRel, doc);
-    } else if (!doc.dirty && st.mtimeMs > doc.lastDiskMtimeMs + 5) {
-      // External write on disk (e.g., AI Agent or Git pull)
-      this.syncDocFromDisk(normRel);
+    } else {
+      doc._justSyncedFromDisk = false;
+      if (!doc.dirty && st.mtimeMs > doc.lastDiskMtimeMs + 5) {
+        // External write on disk (e.g., AI Agent or Git pull)
+        const extSync = this.syncDocFromDisk(normRel);
+        if (extSync) {
+          doc._justSyncedFromDisk = true;
+          if (notifyExternal) {
+            this.broadcast(
+              {
+                type: 'doc_sync',
+                file: normRel,
+                rev: extSync.rev,
+                content: extSync.content,
+                mtime: doc.lastDiskMtimeMs ? (doc.lastDiskMtimeMs / 1000) : null,
+                reason: '检测到磁盘外部修改（AI/编辑器）',
+              },
+              excludeClientId,
+            );
+            this.broadcast({
+              type: 'edits_updated',
+              file: normRel,
+              edits: this.getEditsSummary(),
+            });
+          }
+        }
+      }
     }
     return doc;
   }
 
-  syncDocFromDisk(relPath, { user = '', color = '' } = {}) {
+  syncDocFromDisk(relPath, { user = '', color = '', prevContent = null } = {}) {
     const { relPath: normRel, absPath } = this.resolveSafeRelPath(relPath);
-    const doc = this.docs.get(normRel);
-    if (!doc || !existsSync(absPath)) return null;
+    if (!existsSync(absPath)) return null;
     const st = statSync(absPath);
-    const diskText = readFileSync(absPath, 'utf-8').replace(/\r\n/g, '\n');
+    const rawDisk = readFileSync(absPath, 'utf-8');
+    const eol = rawDisk.includes('\r\n') ? '\r\n' : '\n';
+    const diskText = rawDisk.replace(/\r\n/g, '\n');
+
+    let doc = this.docs.get(normRel);
+    if (!doc) {
+      if (typeof prevContent !== 'string') return null;
+      const prevNorm = prevContent.replace(/\r\n/g, '\n');
+      if (diskText === prevNorm) return null;
+      doc = {
+        relPath: normRel,
+        absPath,
+        rev: 0,
+        content: prevNorm,
+        eol,
+        lastDiskContent: prevNorm,
+        history: [],
+        dirty: false,
+        flushTimer: null,
+        flushRetryCount: 0,
+        lastDiskMtimeMs: st.mtimeMs,
+        _justSyncedFromDisk: false,
+      };
+      this.docs.set(normRel, doc);
+    }
+
     doc.lastDiskMtimeMs = st.mtimeMs;
-    if (diskText === doc.content) return null;
+    doc.eol = eol;
+    if (diskText === doc.content) {
+      doc.lastDiskContent = diskText;
+      return null;
+    }
 
     const prevText = doc.content;
     const op = computeMinimalOp(prevText, diskText);
     doc.content = diskText;
+    doc.lastDiskContent = diskText;
     doc.rev += 1;
     doc.dirty = false;
     const actor = String(user || 'Disk/AI').trim() || 'Disk/AI';
@@ -768,13 +874,28 @@ export class RoomCollabEngine {
   }
 
   applyClientOp(relPath, baseRev, rawOp, { clientId = 'anon', user = 'Collaborator', color = '' } = {}) {
-    const doc = this.openDoc(relPath);
+    const doc = this.openDoc(relPath, { notifyExternal: true, excludeClientId: clientId });
+    const docMtimeSec = doc.lastDiskMtimeMs ? (doc.lastDiskMtimeMs / 1000) : null;
+    if (doc._justSyncedFromDisk) {
+      doc._justSyncedFromDisk = false;
+      return {
+        ok: false,
+        resync: true,
+        relPath: doc.relPath,
+        mtime: docMtimeSec,
+        error: '检测到磁盘外部修改（AI/编辑器），已同步最新版本',
+        rev: doc.rev,
+        content: doc.content,
+      };
+    }
     let op = normalizeOp(rawOp);
 
     if (typeof baseRev !== 'number' || !Number.isInteger(baseRev) || baseRev < 0 || baseRev > doc.rev) {
       return {
         ok: false,
         resync: true,
+        relPath: doc.relPath,
+        mtime: docMtimeSec,
         error: `Invalid baseRev ${baseRev} (server rev=${doc.rev})`,
         rev: doc.rev,
         content: doc.content,
@@ -787,6 +908,8 @@ export class RoomCollabEngine {
         return {
           ok: false,
           resync: true,
+          relPath: doc.relPath,
+          mtime: docMtimeSec,
           error: 'Client revision too far behind; full resync required',
           rev: doc.rev,
           content: doc.content,
@@ -836,36 +959,123 @@ export class RoomCollabEngine {
     };
   }
 
-  _scheduleFlush(doc) {
+  _scheduleFlush(doc, delayMs = FLUSH_DEBOUNCE_MS) {
     if (doc.flushTimer) clearTimeout(doc.flushTimer);
     doc.flushTimer = setTimeout(() => {
       doc.flushTimer = null;
-      this.flushDoc(doc.relPath);
-    }, FLUSH_DEBOUNCE_MS);
+      try {
+        this.flushDoc(doc.relPath);
+        doc.flushRetryCount = 0;
+      } catch (err) {
+        doc.dirty = true;
+        doc.flushRetryCount = (doc.flushRetryCount || 0) + 1;
+        if (doc.flushRetryCount <= 5) {
+          this._scheduleFlush(doc, 1500);
+        } else {
+          try { console.error('[collab] flushDoc failed after retries:', doc.relPath, err?.message || err); } catch {}
+        }
+      }
+    }, delayMs);
     if (typeof doc.flushTimer.unref === 'function') doc.flushTimer.unref();
   }
 
   flushDoc(relPath) {
-    const doc = this.docs.get(relPath);
+    let normRel = relPath;
+    try {
+      normRel = this.resolveSafeRelPath(relPath).relPath;
+    } catch {
+      // fall back to direct key lookup if already normalized
+    }
+    const doc = this.docs.get(normRel);
     if (!doc || !doc.dirty) return false;
     if (doc.flushTimer) {
       clearTimeout(doc.flushTimer);
       doc.flushTimer = null;
     }
-    atomicWriteUtf8(doc.absPath, doc.content);
+
+    // Protect against silent overwrite of concurrent external/AI disk edits during flush debounce.
+    // Compute merged content into local variables FIRST; only mutate doc state AFTER atomicWriteUtf8 succeeds
+    // so transient Windows EPERM/EBUSY retries can NEVER double-merge or double-bump doc.rev.
+    let nextContent = doc.content;
+    let mergeInfo = null;
+    try {
+      if (existsSync(doc.absPath)) {
+        const curStat = statSync(doc.absPath);
+        if (curStat.mtimeMs > doc.lastDiskMtimeMs + 5) {
+          const diskRaw = readFileSync(doc.absPath, 'utf-8');
+          const diskText = diskRaw.replace(/\r\n/g, '\n');
+          const baseText = typeof doc.lastDiskContent === 'string' ? doc.lastDiskContent : '';
+          if (diskText !== baseText && diskText !== doc.content) {
+            const m = threeWayMerge(baseText, doc.content, diskText, {
+              oursLabel: '协同实时编辑',
+              theirsLabel: '磁盘外部/AI修改',
+            });
+            const mergedNorm = m.merged.replace(/\r\n/g, '\n');
+            const op = computeMinimalOp(doc.content, mergedNorm);
+            nextContent = mergedNorm;
+            mergeInfo = { prevText: doc.content, mergedNorm, op, mergeHadConflict: m.hasConflicts };
+          }
+        }
+      }
+    } catch {
+      // proceed with flush if stat/read failed transiently
+    }
+
+    const prevMtimeSec = doc.lastDiskMtimeMs ? (doc.lastDiskMtimeMs / 1000) : null;
+    const diskOut = doc.eol === '\r\n' ? nextContent.replace(/\n/g, '\r\n') : nextContent;
+    atomicWriteUtf8(doc.absPath, diskOut);
+
+    if (mergeInfo) {
+      doc.content = mergeInfo.mergedNorm;
+      doc.rev += 1;
+      doc.history.push({ rev: doc.rev, op: mergeInfo.op, clientId: 'system:disk-merge', user: 'Disk/AI', ts: Date.now() });
+      if (doc.history.length > MAX_OP_HISTORY) doc.history.shift();
+      if (!isNoopOp(mergeInfo.op)) {
+        this._recordAttribution(doc.relPath, mergeInfo.prevText, mergeInfo.op, { user: 'Disk/AI', rev: doc.rev });
+      }
+    }
     doc.dirty = false;
+    doc.lastDiskContent = doc.content;
     try {
       doc.lastDiskMtimeMs = statSync(doc.absPath).mtimeMs;
     } catch {
       doc.lastDiskMtimeMs = Date.now();
     }
-    return true;
+    const mtimeSec = doc.lastDiskMtimeMs / 1000;
+    if (mergeInfo) {
+      this.broadcast({
+        type: 'doc_sync',
+        file: doc.relPath,
+        rev: doc.rev,
+        content: doc.content,
+        mtime: mtimeSec,
+        reason: mergeInfo.mergeHadConflict
+          ? '协同编辑与磁盘外部/AI修改存在重叠冲突，已保留双边标记'
+          : '已自动合并磁盘外部/AI修改',
+      });
+      this.broadcast({
+        type: 'edits_updated',
+        file: doc.relPath,
+        edits: this.getEditsSummary(),
+      });
+    } else {
+      // Keep every connected editor's cached mtime synchronized after debounced OT background flushes
+      this.broadcast({
+        type: 'flushed',
+        file: doc.relPath,
+        mtime: mtimeSec,
+        rev: doc.rev,
+      });
+    }
+    return { flushed: true, prevMtimeSec, mtime: mtimeSec, rev: doc.rev, mergedExternal: Boolean(mergeInfo) };
   }
 
   flushAll() {
+    const flushedMap = new Map();
     for (const relPath of this.docs.keys()) {
       try {
-        this.flushDoc(relPath);
+        const res = this.flushDoc(relPath);
+        if (res && res.flushed) flushedMap.set(relPath, res);
       } catch {
         // ignore
       }
@@ -875,6 +1085,7 @@ export class RoomCollabEngine {
     } catch {
       // ignore
     }
+    return flushedMap;
   }
 
   // ---- Presence ----
@@ -932,8 +1143,12 @@ export class RoomCollabEngine {
     const c = this.clients.get(clientId);
     if (!c) return null;
     if (typeof patch.user === 'string' && patch.user.trim()) {
-      c.user = patch.user.trim().slice(0, 40);
-      c.userKey = safeUserSlug(c.user);
+      const nextUser = patch.user.trim().slice(0, 40);
+      if (nextUser !== c.user) {
+        c.user = nextUser;
+        c.userKey = safeUserSlug(c.user);
+        c.color = this.getColorForUser(c.user);
+      }
     }
     if (typeof patch.file === 'string') c.file = patch.file.slice(0, 240);
     if (Number.isFinite(Number(patch.line))) c.line = Math.max(1, Math.floor(Number(patch.line)));

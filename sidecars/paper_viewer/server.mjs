@@ -138,6 +138,9 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --todo-soft: rgba(246, 183, 60, 0.16);
       --btn-bg: #32363f;
       --btn-hover: #404550;
+      background: var(--bg) !important;
+      color: var(--text) !important;
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif) !important;
     }
     select {
       color-scheme: dark;
@@ -170,6 +173,9 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
       --accent-soft: rgba(37, 99, 235, 0.12);
       --btn-bg: #eef2f7;
       --btn-hover: #dde4ee;
+      background: var(--bg) !important;
+      color: var(--text) !important;
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif) !important;
     }
     [data-theme="light"] select {
       color-scheme: light;

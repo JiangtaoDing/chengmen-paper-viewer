@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,7 +21,7 @@ import {
   updateLineAttributionForOp,
 } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
-import { buildSandboxCommand, CompileScheduler, safeUserSlug, userBuildDirFor } from './sandbox_compiler.mjs';
+import { buildSandboxCommand, CompileScheduler, publishUserBuildToShared, safeUserSlug, userBuildDirFor } from './sandbox_compiler.mjs';
 import { startCollabServer } from './server.mjs';
 import { attachWebSocketServer, connectWebSocket } from './ws_lite.mjs';
 
@@ -1012,6 +1012,250 @@ test('v1.0.3 security & isolation: CJK draft isolation, dot-slug traversal, case
     assert.ok(!html.includes('<img src=x'), 'Unescaped HTML tag reflected in 404 error page!');
     assert.ok(html.includes('&lt;img'), 'Expected HTML-escaped error text');
   } finally {
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.4 engine resilience: external disk/AI 3-way merge, CRLF preservation, prevContent attribution & presence color', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v104-eng-'));
+  const paperDir = join(tmp, 'paper');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath, texPath, secPath } = makeMinimalTexAndPdf(paperDir);
+
+  try {
+    // 1. Write CRLF file and verify flushDoc preserves \r\n line endings
+    const crlfOrig = [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'Line A: baseline first.',
+      'Line B: baseline second.',
+      'Line C: baseline third.',
+      'Line D: baseline fourth.',
+      '\\end{document}',
+      '',
+    ].join('\r\n');
+    writeFileSync(texPath, crlfOrig, 'utf-8');
+
+    const broadcasts = [];
+    const engine = new RoomCollabEngine({
+      roomId: 'v104-eng',
+      paperDir,
+      pdfPath,
+    });
+    engine.addClient({
+      clientId: 'observer',
+      user: 'Observer',
+      role: 'editor',
+      ws: { send: (raw) => broadcasts.push(typeof raw === 'string' ? JSON.parse(raw) : raw) },
+    });
+
+    const doc = engine.openDoc('paper.tex');
+    assert.equal(doc.eol, '\r\n', 'openDoc must detect and preserve CRLF EOL');
+
+    const op1 = computeMinimalOp(doc.content, doc.content.replace('Line A: baseline first.', 'Line A: Alice edited.'));
+    const r1 = engine.applyClientOp('paper.tex', doc.rev, op1, { clientId: 'c1', user: 'Alice' });
+    assert.equal(r1.ok, true);
+    broadcasts.length = 0;
+    // Non-normalized path ('./paper.tex') must resolve cleanly in flushDoc
+    const fl1 = engine.flushDoc('./paper.tex');
+    assert.equal(fl1.flushed, true);
+    assert.equal(typeof fl1.mtime, 'number');
+    assert.equal(typeof fl1.prevMtimeSec, 'number');
+    assert.ok(broadcasts.some((m) => m.type === 'flushed' && m.file === 'paper.tex' && typeof m.mtime === 'number'), 'Normal flush must broadcast flushed mtime');
+    const diskAfter1 = readFileSync(texPath, 'utf-8');
+    assert.ok(diskAfter1.includes('Line A: Alice edited.\r\n'), 'flushDoc must preserve CRLF endings on disk');
+
+    // 2. External/AI disk edit during active session -> flushDoc performs 3-way merge instead of wiping!
+    const op2 = computeMinimalOp(doc.content, doc.content.replace('Line A: Alice edited.', 'Line A: Alice second edit.'));
+    const r2 = engine.applyClientOp('paper.tex', doc.rev, op2, { clientId: 'c1', user: 'Alice' });
+    assert.equal(r2.ok, true);
+    const extDisk = diskAfter1.replace('Line D: baseline fourth.', 'Line D: External AI edit.');
+    writeFileSync(texPath, extDisk, 'utf-8');
+    const futureSec = Date.now() / 1000 + 5;
+    utimesSync(texPath, futureSec, futureSec);
+
+    broadcasts.length = 0;
+    const fl2 = engine.flushDoc('paper.tex');
+    assert.equal(fl2.flushed, true);
+    const diskAfter2 = readFileSync(texPath, 'utf-8');
+    assert.ok(diskAfter2.includes('Line A: Alice second edit.\r\n'), 'Collab edit must survive external disk merge');
+    assert.ok(diskAfter2.includes('Line D: External AI edit.\r\n'), 'External/AI disk edit must NOT be overwritten on flush');
+    assert.ok(broadcasts.some((m) => m.type === 'doc_sync' && m.file === 'paper.tex'), '3-way merged flush must broadcast doc_sync');
+
+    // 3. External disk edit BEFORE applyClientOp -> returns { ok: false, resync: true } and broadcasts doc_sync
+    const extDisk2 = diskAfter2.replace('Line C: baseline third.', 'Line C: Another AI edit.');
+    writeFileSync(texPath, extDisk2, 'utf-8');
+    const futureSec2 = Date.now() / 1000 + 10;
+    utimesSync(texPath, futureSec2, futureSec2);
+    broadcasts.length = 0;
+    const staleOp = computeMinimalOp(doc.content, doc.content.replace('Line B: baseline second.', 'Line B: stale client.'));
+    const r3 = engine.applyClientOp('paper.tex', doc.rev, staleOp, { clientId: 'c1', user: 'Alice' });
+    assert.equal(r3.ok, false);
+    assert.equal(r3.resync, true, 'External disk change before applyClientOp must force resync');
+    assert.ok(doc.content.includes('Line C: Another AI edit.'));
+    assert.ok(broadcasts.some((m) => m.type === 'doc_sync' && m.file === 'paper.tex'));
+
+    // 4. syncDocFromDisk with explicit prevContent records attribution even when file was never opened in engine.docs
+    assert.equal(engine.docs.has('intro.tex'), false);
+    const prevIntro = readFileSync(secPath, 'utf-8');
+    const nextIntro = prevIntro.replace('Line 1: Shared baseline paragraph.', 'Line 1: Inline card edit by Carol.');
+    writeFileSync(secPath, nextIntro, 'utf-8');
+    engine.syncDocFromDisk('intro.tex', { user: 'Carol', prevContent: prevIntro });
+    const editsSnap = engine.getEditsSummary();
+    assert.ok(
+      (editsSnap.authors || []).some((a) => a.user === 'Carol'),
+      'syncDocFromDisk with prevContent must attribute edits for unopened files',
+    );
+
+    // 5. updatePresence nickname change refreshes user color consistently
+    engine.addClient({ clientId: 'cli_nick', user: 'OldNick', role: 'editor', ws: { send: () => {} } });
+    const beforeColor = engine.clients.get('cli_nick').color;
+    engine.updatePresence('cli_nick', { user: 'CompletelyDifferentAuthorName' });
+    const expectedColor = engine.getColorForUser('CompletelyDifferentAuthorName');
+    assert.equal(engine.clients.get('cli_nick').user, 'CompletelyDifferentAuthorName');
+    assert.equal(engine.clients.get('cli_nick').color, expectedColor);
+    assert.ok(typeof beforeColor === 'string' && beforeColor.startsWith('#'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.4 rooms scope, synctex publish & WS comments_updated / mtime / external join sync', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v104-srv-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath, secPath } = makeMinimalTexAndPdf(paperDir);
+  const otherPdfPath = join(paperDir, 'other.pdf');
+  writeFileSync(otherPdfPath, readFileSync(pdfPath));
+
+  // 1. RoomRegistry Windows case-insensitive dedup + app_select_paper lock + venue_refs editor scope
+  const reg = new RoomRegistry(dataDir);
+  const r1 = reg.createOrGetRoom({ pdfPath, roomId: 'main' });
+  if (process.platform === 'win32') {
+    const swapped = pdfPath.replace(/paper\.pdf$/i, 'PAPER.PDF');
+    const r2 = reg.createOrGetRoom({ pdfPath: swapped });
+    assert.equal(r2.roomId, r1.roomId, 'Windows case-differing PDF path must deduplicate to same room');
+  }
+
+  // app_select_paper must reject switching to another PDF in the same directory even for owner
+  const selOther = authorizeAndScopeToolCall(r1, 'owner', 'app_select_paper', { pdf_path: otherPdfPath });
+  assert.equal(selOther.ok, false, 'app_select_paper must lock strictly to room.pdfPath');
+  const selSame = authorizeAndScopeToolCall(r1, 'owner', 'app_select_paper', { pdf_path: pdfPath });
+  assert.equal(selSame.ok, true);
+
+  // venue_refs write allowed for editor, denied for viewer
+  const vrEditor = authorizeAndScopeToolCall(r1, 'editor', 'app_save_venue_refs', { target_venue: 'ICML 2027' });
+  assert.equal(vrEditor.ok, true);
+  const vrViewer = authorizeAndScopeToolCall(r1, 'viewer', 'app_save_venue_refs', { target_venue: 'ICML 2027' });
+  assert.equal(vrViewer.ok, false);
+
+  // 2. publishUserBuildToShared must copy paper.synctex.gz alongside paper.pdf and remove stale .synctex sibling
+  const uDir = userBuildDirFor(paperDir, 'Alice');
+  mkdirSync(uDir, { recursive: true });
+  writeFileSync(join(uDir, 'paper.pdf'), readFileSync(pdfPath));
+  writeFileSync(join(uDir, 'paper.synctex.gz'), Buffer.from('fake-synctex-gz-bytes'));
+  writeFileSync(join(paperDir, 'paper.synctex'), 'stale-uncompressed-synctex');
+  const pubRes = publishUserBuildToShared({ paperDir, rootTexName: 'paper.tex', userKey: 'Alice' });
+  assert.equal(pubRes.ok, true);
+  assert.equal(pubRes.synctex_published, true);
+  assert.equal(readFileSync(join(paperDir, 'paper.synctex.gz'), 'utf-8'), 'fake-synctex-gz-bytes');
+  assert.equal(existsSync(join(paperDir, 'paper.synctex')), false, 'Stale alternate .synctex sibling must be removed');
+
+  // 3. Live WS server: doc_init/flushed mtime, comments_updated RBAC broadcast, join_file external sync
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'v104-ws',
+    dataDir: join(tmp, 'srv-data'),
+    heartbeatMs: 0,
+    quiet: true,
+  });
+  let wsEditor = null;
+  let wsCommenter = null;
+  let wsViewer = null;
+  try {
+    const room = srv.initialRooms[0];
+    const wsBase = srv.baseUrl.replace(/^http:/, 'ws:');
+    wsEditor = await connectWebSocket(`${wsBase}/r/v104-ws/ws?token=${room.tokens.editor}&user=Ed`);
+    await waitForWsMessage(wsEditor, (m) => m.type === 'welcome');
+    wsCommenter = await connectWebSocket(`${wsBase}/r/v104-ws/ws?token=${room.tokens.commenter}&user=Cmt`);
+    await waitForWsMessage(wsCommenter, (m) => m.type === 'welcome');
+    wsViewer = await connectWebSocket(`${wsBase}/r/v104-ws/ws?token=${room.tokens.viewer}&user=Vw`);
+    await waitForWsMessage(wsViewer, (m) => m.type === 'welcome');
+
+    // join_file returns doc_init with mtime
+    const initEdP = waitForWsMessage(wsEditor, (m) => m.type === 'doc_init' && m.file === 'intro.tex');
+    wsEditor.send({ type: 'join_file', file: 'intro.tex' });
+    const initEd = await initEdP;
+    assert.equal(typeof initEd.mtime, 'number');
+    assert.ok(initEd.mtime > 0);
+
+    // flush returns flushed with mtime
+    const flP = waitForWsMessage(wsEditor, (m) => m.type === 'flushed' && m.file === 'intro.tex');
+    wsEditor.send({ type: 'flush', file: 'intro.tex' });
+    const flMsg = await flP;
+    assert.equal(typeof flMsg.mtime, 'number');
+    assert.ok(flMsg.mtime > 0);
+
+    // WS comments_updated: commenter broadcasts to peers; viewer is rejected with 403
+    const cmtRxP = waitForWsMessage(wsEditor, (m) => m.type === 'comments_updated' && m.action === 'reply');
+    wsCommenter.send({ type: 'comments_updated', action: 'reply', thread_id: 't1' });
+    const cmtRx = await cmtRxP;
+    assert.equal(cmtRx.by, 'Cmt');
+
+    const vwErrP = waitForWsMessage(wsViewer, (m) => m.type === 'error' && m.code === 403);
+    wsViewer.send({ type: 'comments_updated', action: 'reply', thread_id: 't1' });
+    await vwErrP;
+
+    // External disk edit before peer joins triggers doc_sync to already-connected editor
+    const diskIntro = readFileSync(secPath, 'utf-8');
+    writeFileSync(secPath, diskIntro + '\n% External AI appended note\n', 'utf-8');
+    const bumpSec = Date.now() / 1000 + 6;
+    utimesSync(secPath, bumpSec, bumpSec);
+    const syncEdP = waitForWsMessage(wsEditor, (m) => m.type === 'doc_sync' && m.file === 'intro.tex');
+    const initCmtP = waitForWsMessage(wsCommenter, (m) => m.type === 'doc_init' && m.file === 'intro.tex');
+    wsCommenter.send({ type: 'join_file', file: 'intro.tex' });
+    const [syncEd, initCmt] = await Promise.all([syncEdP, initCmtP]);
+    assert.ok(syncEd.content.includes('External AI appended note'));
+    assert.equal(typeof syncEd.mtime, 'number');
+    assert.equal(initCmt.content, syncEd.content);
+
+    // Gate 1 #1 regression: /rpc app_save_tex MUST return conflict:true (not overwrite!) when flushAll() merges an external/AI disk edit
+    const curBase = initCmt.content;
+    const opEd = computeMinimalOp(curBase, curBase.replace('Line 1: Shared baseline paragraph.', 'Line 1: Editor unsaved OT line.'));
+    const ackEdP = waitForWsMessage(wsEditor, (m) => m.type === 'ack' && m.seq === 77);
+    wsEditor.send({ type: 'op', file: 'intro.tex', baseRev: initCmt.rev, op: opEd, seq: 77 });
+    await ackEdP;
+    // Concurrent AI edit on disk during 1.2s OT flush debounce
+    const aiText = curBase.replace('Line 5: Ending sentence.', 'Line 5: AI external edit MUST survive.');
+    writeFileSync(secPath, aiText, 'utf-8');
+    const bumpSec2 = Date.now() / 1000 + 12;
+    utimesSync(secPath, bumpSec2, bumpSec2);
+    const rpcSaveResp = await fetch(`${srv.baseUrl}/r/v104-ws/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
+      body: JSON.stringify({
+        name: 'app_save_tex',
+        arguments: {
+          tex_rel: 'intro.tex',
+          content: curBase.replace('Line 1: Shared baseline paragraph.', 'Line 1: Editor unsaved OT line.'),
+          expected_mtime: initCmt.mtime,
+          force: false,
+        },
+      }),
+    }).then((r) => r.json());
+    const rpcSaveSc = rpcSaveResp?.result?.structuredContent;
+    assert.equal(rpcSaveSc?.conflict, true, 'RPC app_save_tex must return conflict when flushAll merged external AI edit');
+    const finalDiskIntro = readFileSync(secPath, 'utf-8');
+    assert.ok(finalDiskIntro.includes('Line 5: AI external edit MUST survive.'), 'External AI edit must survive on disk');
+    assert.ok(finalDiskIntro.includes('Line 1: Editor unsaved OT line.'), 'Merged OT edit must also survive on disk');
+  } finally {
+    try { wsEditor?.close(); } catch {}
+    try { wsCommenter?.close(); } catch {}
+    try { wsViewer?.close(); } catch {}
     await srv.close();
     rmSync(tmp, { recursive: true, force: true });
   }
