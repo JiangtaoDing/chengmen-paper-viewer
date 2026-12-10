@@ -393,7 +393,9 @@ export async function startCollabServer({
   const compileScheduler = new CompileScheduler({ maxConcurrent: maxConcurrentCompiles });
   const worker = new PythonMcpWorker({ pythonExe, dataDir: join(absDataDir, 'worker_data') });
 
-  const RELAY_SESSION_TTL_MS = 75_000; // 75s: ~3x long-poll cycle; cleans closed/reloaded tabs promptly
+  // 180s: tolerates Chromium/Electron background tab throttling (60s+ timers) while
+  // tabId eviction + pagehide disconnect + hostKey dedup prevent stale ghost chips.
+  const RELAY_SESSION_TTL_MS = 180_000;
   const hostKeySalt = randomBytes(16).toString('hex');
   function normalizeRemoteIp(rawAddr) {
     let ip = String(rawAddr || '').trim().toLowerCase();
@@ -701,11 +703,29 @@ export async function startCollabServer({
             sendJson(res, 400, { ok: false, error: 'pdfPath is required and must exist on server' });
             return;
           }
+          const rotateTokens = Boolean(data.rotateTokens);
           const room = registry.createOrGetRoom({
             pdfPath: String(data.pdfPath),
             roomId: String(data.roomId || ''),
             title: String(data.title || ''),
+            rotateTokens,
           });
+          if (rotateTokens) {
+            const eng = engines.get(room.roomId);
+            if (eng) {
+              try { eng.flushAll(); } catch {}
+              for (const c of Array.from(eng.clients.values())) {
+                try { if (c.ws && typeof c.ws.close === 'function') c.ws.close(1000, 'token rotated'); } catch {}
+                eng.removeClient(c.clientId);
+              }
+            }
+            for (const [cid, rc] of Array.from(relayClients.entries())) {
+              if (rc && rc.room && rc.room.roomId === room.roomId) {
+                try { if (rc.engine && typeof rc.engine.removeClient === 'function') rc.engine.removeClient(cid); } catch {}
+                relayClients.delete(cid);
+              }
+            }
+          }
           const actualP = httpServer.address()?.port || port;
           const lanIps = detectLanAddresses();
           const primaryIp = lanIps[0]?.ip || '127.0.0.1';
@@ -1671,6 +1691,9 @@ export async function startCollabServer({
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
   });
+  // Exceed Python collab_http_proxy keep-alive pool TTL (20s) so server never closes idle sockets prematurely.
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 70_000;
 
   // ---- WebSocket Live Collaboration Server (/r/<roomId>/ws) ----
   const wss = attachWebSocketServer(httpServer, {

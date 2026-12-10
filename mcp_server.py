@@ -272,14 +272,12 @@ class StateStore:
 
 _APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
+# Native Sidecar (`sidecars/paper_viewer/sidecar.json`) is the sole Antigravity sidebar/aux-pane UI
+# entrypoint ("Chengmen 论文双语阅读器"). Omit `com.google.antigravity/ui.entrypoints` here so the
+# plugin never registers a duplicate "Chengmen Paper Viewer" sidebar panel alongside the Sidecar,
+# while preserving standard SEP-1865 `ui.resourceUri` compatibility for `resources/read` & inline views.
 _OPEN_PAPER_META = {
     "ui": {"resourceUri": APP_RESOURCE_URI},
-    "com.google.antigravity/ui": {
-        "entrypoints": [
-            {"type": "aux_pane", "title": "Chengmen Paper Viewer"},
-            {"type": "global", "title": "Chengmen Paper Viewer"},
-        ]
-    },
 }
 
 UI_RESOURCE_DESCRIPTOR = {
@@ -807,7 +805,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "start", "stop", "open_browser"]},
+                "action": {"type": "string", "enum": ["status", "start", "stop", "open_browser", "rotate_tokens"]},
                 "port": {"type": "integer", "minimum": 0, "maximum": 65535},
                 "host": {"type": "string", "enum": ["0.0.0.0", "127.0.0.1"]},
                 "url": {"type": "string"},
@@ -1945,7 +1943,7 @@ class ChengmenMcpServer:
             try:
                 pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=(action == "status"))
             except Exception:
-                if action == "start":
+                if action in ("start", "rotate_tokens"):
                     raise
                 pdf_path = None
         res = paper_viewer.manage_lan_room_for(

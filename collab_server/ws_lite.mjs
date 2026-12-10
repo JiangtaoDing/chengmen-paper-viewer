@@ -65,6 +65,7 @@ export class WebSocketConnection extends EventEmitter {
     this.maxPayloadBytes = maxPayloadBytes;
     this.readyState = WS_STATE.OPEN;
     this.isAlive = true;
+    this.missedHeartbeats = 0;
     this._buffer = Buffer.alloc(0);
     this._fragOpcode = null;
     this._fragChunks = [];
@@ -87,6 +88,11 @@ export class WebSocketConnection extends EventEmitter {
     });
 
     socket.setNoDelay(true);
+    try {
+      if (typeof socket.setKeepAlive === 'function') {
+        socket.setKeepAlive(true, 15000);
+      }
+    } catch {}
 
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('error', (err) => {
@@ -253,16 +259,20 @@ export class WebSocketConnection extends EventEmitter {
     }
     if (opcode === 0x09) {
       this.isAlive = true;
+      this.missedHeartbeats = 0;
       this.pong(payload);
       return;
     }
     if (opcode === 0x0a) {
       this.isAlive = true;
+      this.missedHeartbeats = 0;
       this.emit('pong', payload);
       return;
     }
 
     if (opcode === 0x01 || opcode === 0x02) {
+      this.isAlive = true;
+      this.missedHeartbeats = 0;
       if (fin) {
         this._emitMessage(opcode === 0x01 ? payload.toString('utf-8') : payload);
       } else {
@@ -274,6 +284,8 @@ export class WebSocketConnection extends EventEmitter {
     }
 
     if (opcode === 0x00) {
+      this.isAlive = true;
+      this.missedHeartbeats = 0;
       if (this._fragOpcode === null) {
         this.close(1002, 'Unexpected continuation frame');
         return;
@@ -328,17 +340,29 @@ function rejectUpgrade(socket, statusCode, message) {
  */
 export function attachWebSocketServer(
   httpServer,
-  { onUpgrade, onConnection, maxPayloadBytes = 4 * 1024 * 1024, heartbeatMs = 25000 } = {},
+  {
+    onUpgrade,
+    onConnection,
+    maxPayloadBytes = 4 * 1024 * 1024,
+    heartbeatMs = 25000,
+    maxMissedHeartbeats = 3,
+  } = {},
 ) {
   const clients = new Set();
+  const missLimit = Math.max(1, Number(maxMissedHeartbeats) || 3);
 
   const heartbeatTimer = heartbeatMs > 0
     ? setInterval(() => {
         for (const ws of clients) {
           if (!ws.isAlive) {
-            ws.terminate();
-            clients.delete(ws);
-            continue;
+            ws.missedHeartbeats = (ws.missedHeartbeats || 0) + 1;
+            if (ws.missedHeartbeats >= missLimit) {
+              ws.terminate();
+              clients.delete(ws);
+              continue;
+            }
+          } else {
+            ws.missedHeartbeats = 0;
           }
           ws.isAlive = false;
           ws.ping('hb');

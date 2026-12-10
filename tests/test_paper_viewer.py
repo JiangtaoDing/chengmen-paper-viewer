@@ -2744,6 +2744,8 @@ class TestPhase2And3CollaborationSuite(unittest.TestCase):
 
             fn_needs = extract_fn("function collabNeedsHttpRelay(")
             fn_proxy = extract_fn("async function collabProxyRequest(")
+            fn_ws_sched = extract_fn("function scheduleWsReconnect(")
+            fn_ws_open = extract_fn("function openCollabWebSocket(")
             fn_connect = extract_fn("function connectCollabRoom(")
             fn_install = extract_fn("function installRemoteRoomRpcProxy(")
 
@@ -2755,7 +2757,8 @@ const collabState = {{
   ws: null, connected: false, connecting: false, manualDisconnect: false,
   apiBase: '', wsUrl: '', roomId: '', roomTitle: '', role: 'viewer',
   sandboxMode: 'local', inviteLinks: {{}}, inFlight: null, reconnectTimer: null,
-  remoteRpcUrl: '',
+  remoteRpcUrl: '', wsPingTimer: null, wsLastActivityAt: 0, wsReconnectAttempt: 0,
+  wsSilentReconnect: false, wsReconnectToastShown: false, connectEpoch: 0, roomSessionSeq: 0,
 }};
 let relayFallbackCalls = 0;
 const currentTex = {{ available: false }};
@@ -2765,6 +2768,8 @@ function connectCollabViaRelay() {{ relayFallbackCalls += 1; collabState.transpo
 function showToast() {{}}
 function collabHandleServerMsg() {{}}
 function collabJoinActiveFile() {{}}
+function clearCollabSessionMeta() {{}}
+function uninstallRemoteRoomRpcProxy() {{ collabState.remoteRpcUrl = ''; }}
 const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_updater']);
 const COLLAB_TAB_ID = 'tab_test_1';
 const COLLAB_DEVICE_ID = 'dev_test_1';
@@ -2785,6 +2790,8 @@ globalThis.WebSocket = FakeWebSocket;
 
 {fn_needs}
 {fn_proxy}
+{fn_ws_sched}
+{fn_ws_open}
 {fn_connect}
 {fn_install}
 

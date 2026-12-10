@@ -52,43 +52,33 @@ function makeRoleTokens() {
   };
 }
 
+function isValidRoleTokens(tokens) {
+  if (!tokens || typeof tokens !== 'object') return false;
+  for (const role of ROLES) {
+    if (typeof tokens[role] !== 'string' || !tokens[role].trim()) return false;
+  }
+  return true;
+}
+
 export class RoomRegistry {
   constructor(dataDir) {
     this.dataDir = resolve(dataDir);
     this.storePath = join(this.dataDir, 'collab_rooms.json');
+    this.vaultPath = join(this.dataDir, 'room_tokens_vault.json');
     this.rooms = new Map();
+    this.tokenVault = new Map(); // normPathKey(pdfPath) -> { roomId, pdfPath, tokens, updatedAt }
     this._load();
   }
 
-  _load() {
-    if (!existsSync(this.storePath)) return;
-    try {
-      const raw = JSON.parse(readFileSync(this.storePath, 'utf-8'));
-      const list = Array.isArray(raw?.rooms) ? raw.rooms : [];
-      for (const r of list) {
-        if (r && r.roomId && r.pdfPath) {
-          this.rooms.set(r.roomId, r);
-        }
-      }
-    } catch {
-      // ignore corrupted store and start fresh
-    }
-  }
-
-  _save() {
+  _atomicWriteJson(targetPath, payload) {
     mkdirSync(this.dataDir, { recursive: true });
-    const tmp = `${this.storePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
-    const payload = {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      rooms: Array.from(this.rooms.values()),
-    };
+    const tmp = `${targetPath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
     try {
       writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
       let lastErr = null;
       for (let attempt = 0; attempt < 6; attempt++) {
         try {
-          renameSync(tmp, this.storePath);
+          renameSync(tmp, targetPath);
           lastErr = null;
           break;
         } catch (err) {
@@ -109,34 +99,143 @@ export class RoomRegistry {
     }
   }
 
-  createOrGetRoom({ pdfPath, roomId = '', title = '' }) {
+  _load() {
+    if (existsSync(this.vaultPath)) {
+      try {
+        const rawVault = JSON.parse(readFileSync(this.vaultPath, 'utf-8'));
+        const entries = Array.isArray(rawVault?.entries) ? rawVault.entries : [];
+        for (const e of entries) {
+          if (e && e.pdfPath && isValidRoleTokens(e.tokens)) {
+            const key = normPathKey(e.pdfPath);
+            this.tokenVault.set(key, {
+              roomId: String(e.roomId || '').trim(),
+              pdfPath: resolve(String(e.pdfPath)),
+              tokens: {
+                owner: e.tokens.owner.trim(),
+                editor: e.tokens.editor.trim(),
+                commenter: e.tokens.commenter.trim(),
+                viewer: e.tokens.viewer.trim(),
+              },
+              updatedAt: e.updatedAt || new Date().toISOString(),
+            });
+          }
+        }
+      } catch {
+        // ignore corrupted vault and rebuild cleanly
+      }
+    }
+    let vaultDirty = false;
+    if (existsSync(this.storePath)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.storePath, 'utf-8'));
+        const list = Array.isArray(raw?.rooms) ? raw.rooms : [];
+        for (const r of list) {
+          if (r && r.roomId && r.pdfPath) {
+            this.rooms.set(r.roomId, r);
+            const key = normPathKey(r.pdfPath);
+            if (!this.tokenVault.has(key) && isValidRoleTokens(r.tokens)) {
+              this.tokenVault.set(key, {
+                roomId: String(r.roomId),
+                pdfPath: resolve(String(r.pdfPath)),
+                tokens: {
+                  owner: r.tokens.owner.trim(),
+                  editor: r.tokens.editor.trim(),
+                  commenter: r.tokens.commenter.trim(),
+                  viewer: r.tokens.viewer.trim(),
+                },
+                updatedAt: r.createdAt || new Date().toISOString(),
+              });
+              vaultDirty = true;
+            }
+          }
+        }
+      } catch {
+        // ignore corrupted store and start fresh
+      }
+    }
+    if (vaultDirty) {
+      try { this._saveVault(); } catch {}
+    }
+  }
+
+  _save() {
+    this._atomicWriteJson(this.storePath, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      rooms: Array.from(this.rooms.values()),
+    });
+  }
+
+  _saveVault() {
+    this._atomicWriteJson(this.vaultPath, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      entries: Array.from(this.tokenVault.values()),
+    });
+  }
+
+  _rememberInVault(room) {
+    if (!room || !room.pdfPath || !isValidRoleTokens(room.tokens)) return;
+    const key = normPathKey(room.pdfPath);
+    this.tokenVault.set(key, {
+      roomId: room.roomId,
+      pdfPath: resolve(room.pdfPath),
+      tokens: { ...room.tokens },
+      updatedAt: new Date().toISOString(),
+    });
+    this._saveVault();
+  }
+
+  createOrGetRoom({ pdfPath, roomId = '', title = '', rotateTokens = false }) {
     const absPdf = resolve(pdfPath);
     const absKey = normPathKey(absPdf);
     const paperDir = dirname(absPdf);
     if (!roomId) {
       for (const existing of this.rooms.values()) {
         if (normPathKey(existing.pdfPath) === absKey) {
+          if (rotateTokens) {
+            existing.tokens = makeRoleTokens();
+            existing.rotatedAt = new Date().toISOString();
+            this._save();
+            this._rememberInVault(existing);
+          }
           return existing;
         }
       }
     }
-    let id = makeRoomId(roomId || basename(absPdf, '.pdf'));
+    const vaultRec = this.tokenVault.get(absKey) || null;
+    const vaultId = (vaultRec && typeof vaultRec.roomId === 'string' && /^[a-z0-9][a-z0-9_-]{1,39}$/.test(vaultRec.roomId))
+      ? vaultRec.roomId
+      : '';
+    let id = roomId ? makeRoomId(roomId) : (vaultId || makeRoomId(basename(absPdf, '.pdf')));
     if (this.rooms.has(id) && normPathKey(this.rooms.get(id).pdfPath) !== absKey) {
-      id = `${id}-${randomBytes(2).toString('hex')}`;
+      const baseSlug = id.slice(0, 27).replace(/-+$/, '') || 'room';
+      id = `${baseSlug}-${randomBytes(2).toString('hex')}`;
     }
     if (this.rooms.has(id)) {
-      return this.rooms.get(id);
+      const existing = this.rooms.get(id);
+      if (rotateTokens) {
+        existing.tokens = makeRoleTokens();
+        existing.rotatedAt = new Date().toISOString();
+        this._save();
+        this._rememberInVault(existing);
+      }
+      return existing;
     }
+    const tokens = (!rotateTokens && vaultRec && isValidRoleTokens(vaultRec.tokens))
+      ? { ...vaultRec.tokens }
+      : makeRoleTokens();
     const room = {
       roomId: id,
       title: String(title || basename(absPdf, '.pdf')),
       pdfPath: absPdf,
       paperDir,
-      tokens: makeRoleTokens(),
+      tokens,
       createdAt: new Date().toISOString(),
     };
     this.rooms.set(id, room);
     this._save();
+    this._rememberInVault(room);
     return room;
   }
 

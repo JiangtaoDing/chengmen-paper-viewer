@@ -1,5 +1,6 @@
 (function () {
   const MAX_CONCURRENT_TOOL_CALLS = 3;
+  const MAX_CONCURRENT_RELAY_CALLS = 2;
   const RPC_TOKEN = window.__CHENGMEN_RPC_TOKEN__ || '';
 
   function stripUndefinedDeep(val) {
@@ -68,8 +69,16 @@
   let lastSyncedZhPath = '';
   let myWorkspaceUris = [];
   let activeCalls = 0;
+  let activeRelayCalls = 0;
   let nextSeq = 0;
   const pendingQueue = [];
+  const relayPendingQueue = [];
+
+  function isCollabRelayControlCall(name, args) {
+    if (name !== 'app_collab_proxy' || !args || typeof args !== 'object') return false;
+    const u = String(args.url || '');
+    return /\/api\/relay(?:\?|$)/i.test(u);
+  }
 
   function normalizeFsPath(raw) {
     let s = String(raw || '').trim();
@@ -174,6 +183,23 @@
   }
 
   function pumpQueue() {
+    while (activeRelayCalls < MAX_CONCURRENT_RELAY_CALLS && relayPendingQueue.length > 0) {
+      relayPendingQueue.sort((a, b) => (b.priority - a.priority) || (a.seq - b.seq));
+      const job = relayPendingQueue.shift();
+      if (!job) break;
+      if (job.signal && job.signal.aborted) {
+        job.reject(makeAbortError());
+        continue;
+      }
+      activeRelayCalls += 1;
+      postRpcTool(job.name, job.args, job.signal)
+        .then((res) => job.resolve(res))
+        .catch((err) => job.reject(err))
+        .finally(() => {
+          activeRelayCalls = Math.max(0, activeRelayCalls - 1);
+          pumpQueue();
+        });
+    }
     while (activeCalls < MAX_CONCURRENT_TOOL_CALLS && pendingQueue.length > 0) {
       pendingQueue.sort((a, b) => (b.priority - a.priority) || (a.seq - b.seq));
       const job = pendingQueue.shift();
@@ -231,20 +257,21 @@
         },
         reject,
       };
+      const targetQueue = isCollabRelayControlCall(job.name, job.args) ? relayPendingQueue : pendingQueue;
       if (signal) {
         signal.addEventListener(
           'abort',
           () => {
-            const idx = pendingQueue.indexOf(job);
+            const idx = targetQueue.indexOf(job);
             if (idx !== -1) {
-              pendingQueue.splice(idx, 1);
+              targetQueue.splice(idx, 1);
               reject(makeAbortError());
             }
           },
           { once: true },
         );
       }
-      pendingQueue.push(job);
+      targetQueue.push(job);
       pumpQueue();
     });
   }

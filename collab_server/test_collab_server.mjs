@@ -1319,3 +1319,174 @@ test('v1.0.5 presence hostKey normalization for WS & HTTP relay clients', async 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('v1.0.6 stable token vault across close/reopen, explicit token rotation with WS kick, tolerant ws_lite heartbeat & HTTP keepAliveTimeout', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v106-stab-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath } = makeMinimalTexAndPdf(paperDir);
+
+  try {
+    // 1. RoomRegistry persists stable tokens in room_tokens_vault.json across deleteRoom + fresh boot
+    const reg1 = new RoomRegistry(dataDir);
+    const r1 = reg1.createOrGetRoom({ pdfPath, roomId: 'stable_paper' });
+    const origTokens = { ...r1.tokens };
+    assert.equal(existsSync(join(dataDir, 'room_tokens_vault.json')), true);
+
+    // Deleting active room removes it from active rooms (404 semantics, zero zombie room),
+    // while retaining the vault entry for seamless reopen.
+    reg1.deleteRoom('stable_paper');
+    assert.equal(reg1.getRoom('stable_paper'), null);
+
+    const reg2 = new RoomRegistry(dataDir);
+    assert.equal(reg2.getRoom('stable_paper'), null, 'Closed room must NOT resurrect as zombie on restart');
+    const r2 = reg2.createOrGetRoom({ pdfPath });
+    assert.equal(r2.roomId, 'stable_paper');
+    assert.deepEqual(r2.tokens, origTokens, 'Reopening same paper must preserve all 4 role tokens');
+
+    // Explicit rotateTokens: true generates fresh tokens and updates the vault
+    const r3 = reg2.createOrGetRoom({ pdfPath, rotateTokens: true });
+    assert.equal(r3.roomId, 'stable_paper');
+    assert.notEqual(r3.tokens.editor, origTokens.editor);
+    assert.notEqual(r3.tokens.owner, origTokens.owner);
+    const rotatedTokens = { ...r3.tokens };
+    reg2.deleteRoom('stable_paper');
+    const reg3 = new RoomRegistry(dataDir);
+    const r4 = reg3.createOrGetRoom({ pdfPath });
+    assert.deepEqual(r4.tokens, rotatedTokens, 'Rotated tokens must persist across subsequent reopens');
+
+    // 2. Live server: keepAliveTimeout >= 60s + POST /api/rooms rotateTokens kicks active WS with 'token rotated'
+    const srv = await startCollabServer({
+      host: '127.0.0.1',
+      port: 0,
+      pdfPath,
+      dataDir,
+      heartbeatMs: 0,
+      quiet: true,
+    });
+    let wsEd = null;
+    try {
+      assert.ok(srv.httpServer.keepAliveTimeout >= 60_000, 'keepAliveTimeout must exceed Python proxy pool TTL');
+      const liveRoom = srv.initialRooms[0];
+      assert.deepEqual(liveRoom.tokens, rotatedTokens);
+      // Create a second independent room on the same server to verify rotation isolation
+      const otherDir = join(tmp, 'paper_b');
+      mkdirSync(otherDir, { recursive: true });
+      const pdfB = join(otherDir, 'other_paper_with_a_very_long_filename_suffix.pdf');
+      writeFileSync(pdfB, readFileSync(pdfPath));
+      const roomBResp = await fetch(`${srv.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': srv.adminToken },
+        body: JSON.stringify({ pdfPath: pdfB }),
+      }).then((r) => r.json());
+      assert.equal(roomBResp.ok, true);
+      const roomBId = roomBResp.room.roomId;
+      const roomBEdTok = roomBResp.tokens.editor;
+
+      const wsBase = srv.baseUrl.replace(/^http:/, 'ws:');
+      wsEd = await connectWebSocket(`${wsBase}/r/${liveRoom.roomId}/ws?token=${liveRoom.tokens.editor}&user=Teammate`);
+      await waitForWsMessage(wsEd, (m) => m.type === 'welcome');
+      const wsB = await connectWebSocket(`${wsBase}/r/${roomBId}/ws?token=${roomBEdTok}&user=OtherProj`);
+      await waitForWsMessage(wsB, (m) => m.type === 'welcome');
+      let wsBClosed = false;
+      wsB.once('close', () => { wsBClosed = true; });
+
+      // Also attach an HTTP relay client to Room A
+      const rlyConn = await fetch(`${srv.baseUrl}/r/${liveRoom.roomId}/api/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': liveRoom.tokens.editor },
+        body: JSON.stringify({ action: 'connect', user: 'RelayGuest', tabId: 'tab_rly_rot' }),
+      }).then((r) => r.json());
+      assert.equal(rlyConn.ok, true);
+
+      const closedP = new Promise((resolve) => {
+        wsEd.once('close', (code, reason) => resolve({ code, reason }));
+      });
+      const rotResp = await fetch(`${srv.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': srv.adminToken },
+        body: JSON.stringify({ pdfPath, rotateTokens: true }),
+      }).then((r) => r.json());
+      assert.equal(rotResp.ok, true);
+      assert.notEqual(rotResp.tokens.editor, rotatedTokens.editor);
+
+      const closeEv = await closedP;
+      assert.equal(closeEv.code, 1000);
+      assert.match(String(closeEv.reason || ''), /token rotated/i);
+      assert.equal(wsBClosed, false, 'Rotating Room A tokens must NOT disconnect Room B');
+
+      // Evicted relay client gets immediate 403 on next poll with old token, and is removed from relayClients
+      assert.equal(srv.relayClients.has(rlyConn.clientId), false, 'Relay client must be evicted on token rotation');
+      const oldRlyPoll = await fetch(`${srv.baseUrl}/r/${liveRoom.roomId}/api/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Collab-Token': rotatedTokens.editor },
+        body: JSON.stringify({ action: 'poll', clientId: rlyConn.clientId }),
+      });
+      assert.equal(oldRlyPoll.status, 403);
+
+      // Old token rejected with 403, new token accepted with 200, Room B still 200
+      const oldTry = await fetch(`${srv.baseUrl}/r/${liveRoom.roomId}/api/room`, {
+        headers: { 'X-Collab-Token': rotatedTokens.editor },
+      });
+      assert.equal(oldTry.status, 403);
+      const newTry = await fetch(`${srv.baseUrl}/r/${liveRoom.roomId}/api/room`, {
+        headers: { 'X-Collab-Token': rotResp.tokens.editor },
+      });
+      assert.equal(newTry.status, 200);
+      const roomBTry = await fetch(`${srv.baseUrl}/r/${roomBId}/api/room`, {
+        headers: { 'X-Collab-Token': roomBEdTok },
+      });
+      assert.equal(roomBTry.status, 200);
+      try { wsB.close(); } catch {}
+    } finally {
+      try { wsEd?.close(); } catch {}
+      await srv.close();
+    }
+
+    // 3. ws_lite tolerant heartbeat: data frames keep connection alive even without pongs,
+    //    and silent sockets survive up to 2 missed pings before termination on the 3rd.
+    const hbSrv = createServer();
+    const hbWss = attachWebSocketServer(hbSrv, {
+      heartbeatMs: 55,
+      maxMissedHeartbeats: 3,
+      onConnection: (ws) => {
+        ws.on('message', () => {});
+      },
+    });
+    await new Promise((r) => hbSrv.listen(0, '127.0.0.1', r));
+    const hbPort = hbSrv.address().port;
+    let activeClient = null;
+    let silentClient = null;
+    try {
+      activeClient = await connectWebSocket(`ws://127.0.0.1:${hbPort}/ws`);
+      // Suppress automatic pong on client to verify normal data frames alone refresh server liveness
+      activeClient.pong = () => true;
+      let activeClosed = false;
+      activeClient.on('close', () => { activeClosed = true; });
+      const tick = setInterval(() => {
+        if (!activeClosed) activeClient.send('{"type":"ping"}');
+      }, 45);
+      await new Promise((r) => setTimeout(r, 260));
+      clearInterval(tick);
+      assert.equal(activeClosed, false, 'Active client sending data frames must stay alive across >4 heartbeat intervals');
+
+      // Truly silent dead client (no pongs and no data) is terminated after 3 missed intervals
+      silentClient = await connectWebSocket(`ws://127.0.0.1:${hbPort}/ws`);
+      silentClient.pong = () => true;
+      const silentClosedP = new Promise((resolve) => silentClient.once('close', () => resolve(true)));
+      const closedInTime = await Promise.race([
+        silentClosedP,
+        new Promise((resolve) => setTimeout(() => resolve(false), 600)),
+      ]);
+      assert.equal(closedInTime, true, 'Truly silent dead socket must still be reaped after maxMissedHeartbeats');
+    } finally {
+      try { activeClient?.close(); } catch {}
+      try { silentClient?.close(); } catch {}
+      hbWss.closeAll();
+      await new Promise((r) => hbSrv.close(r));
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

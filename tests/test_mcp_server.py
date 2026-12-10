@@ -199,11 +199,11 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             }
             self.assertEqual(set(tools.keys()), expected_names)
 
-            # open_paper entrypoints & resourceUri
+            # open_paper preserves SEP-1865 resourceUri without registering duplicate Antigravity sidebar entrypoints
+            # (native Sidecar `sidecars/paper_viewer/sidecar.json` owns the sole sidebar UI entry)
             op_meta = tools["open_paper"]["_meta"]
             self.assertEqual(op_meta["ui"]["resourceUri"], "ui://chengmen/viewer.html")
-            ep_types = [e["type"] for e in op_meta["com.google.antigravity/ui"]["entrypoints"]]
-            self.assertEqual(ep_types, ["aux_pane", "global"])
+            self.assertNotIn("com.google.antigravity/ui", op_meta)
 
             # Every app_* tool MUST have visibility=["app"]
             for name, td_def in tools.items():
@@ -1846,6 +1846,119 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 },
             })
             self.assertTrue(r_bad_dl["result"]["isError"])
+
+    def test_v106_stable_tokens_across_stop_restart_rotate_and_error_extraction(self) -> None:
+        """Regression test for v1.0.6:
+        - Stopping & reopening a LAN room preserves stable tokens so teammates never hit 403 on host restart;
+        - Explicit rotate_tokens revokes old tokens;
+        - collab_http_proxy extracts readable error messages (never raw Python dict repr);
+        - Sidecar bridge isolates /api/relay into a dedicated fast-lane queue;
+        - Viewer JS exposes WS keepalive, silent reconnect, visibility rescue & rotate button cleanly.
+        """
+        import shutil
+        import paper_collab
+        import paper_viewer
+
+        bridge_src = (REPO_ROOT / "sidecars" / "paper_viewer" / "sidecar_bridge.js").read_text(encoding="utf-8")
+        self.assertIn("MAX_CONCURRENT_RELAY_CALLS", bridge_src)
+        self.assertIn("isCollabRelayControlCall", bridge_src)
+
+        html = paper_viewer.render_viewer_html(mode="mcp-app")
+        for sym in ("openCollabWebSocket", "scheduleWsReconnect", "rescueCollabConnectionNow", "collabLanRotateBtn"):
+            self.assertIn(sym, html)
+
+        if not shutil.which("node"):
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            pdir.mkdir(parents=True)
+            pdf = pdir / "stable_v106.pdf"
+            _make_sample_pdf(pdf)
+            lan_store = root / "lan_data"
+            mgr = paper_collab.LanRoomManager()
+            try:
+                st1 = mgr.start(pdf, port=0, host="127.0.0.1", data_dir=lan_store)
+                self.assertTrue(st1.get("running"))
+                tok1_owner = st1["owner_token"]
+                tok1_editor_link = st1["invite_links"]["editor"]
+                rid1 = st1["room_id"]
+                self.assertTrue((lan_store / "room_tokens_vault.json").is_file())
+
+                # Stop room completely, then start again: tokens MUST remain identical!
+                st_stop = mgr.stop(pdf_path=pdf, data_dir=lan_store)
+                self.assertFalse(st_stop.get("running"))
+                self.assertFalse(st_stop.get("server_running"))
+
+                st2 = mgr.start(pdf, port=0, host="127.0.0.1", data_dir=lan_store)
+                self.assertTrue(st2.get("running"))
+                self.assertEqual(st2["room_id"], rid1)
+                self.assertEqual(st2["owner_token"], tok1_owner, "Owner token must persist across close & reopen")
+                self.assertIn(
+                    tok1_editor_link.split("?token=")[1],
+                    st2["invite_links"]["editor"],
+                    "Editor invite token must persist across close & reopen",
+                )
+
+                # Explicit rotate_tokens revokes old token; proxy returns clean string error (not Python dict repr)
+                st_rot = mgr.rotate_tokens(pdf, data_dir=lan_store)
+                self.assertTrue(st_rot.get("ok"))
+                self.assertTrue(st_rot.get("running"))
+                self.assertNotEqual(st_rot["owner_token"], tok1_owner)
+
+                room_api = f"http://127.0.0.1:{st_rot['port']}/r/{rid1}/api/room"
+                bad_res = paper_collab.collab_http_proxy(room_api, method="GET", token=tok1_owner, timeout=5.0)
+                self.assertFalse(bad_res["ok"])
+                self.assertEqual(bad_res["status"], 403)
+                self.assertEqual(bad_res["error"], "Forbidden: invalid or missing room token")
+                self.assertNotIn("{'code'", bad_res["error"])
+
+                good_res = paper_collab.collab_http_proxy(room_api, method="GET", token=st_rot["owner_token"], timeout=5.0)
+                self.assertTrue(good_res["ok"])
+                self.assertEqual(good_res["status"], 200)
+
+                # Non-idempotent POST must NEVER be retried when IncompleteRead happens after response headers
+                import http.client
+                post_attempts = 0
+
+                class _FakeResp:
+                    status = 200
+                    will_close = True
+                    def getheader(self, _k: str) -> str:
+                        return "close"
+                    def read(self) -> bytes:
+                        raise http.client.IncompleteRead(b"partial")
+
+                class _FakeConn:
+                    sock = None
+                    def request(self, *_a: object, **_kw: object) -> None:
+                        nonlocal post_attempts
+                        post_attempts += 1
+                    def getresponse(self) -> _FakeResp:
+                        return _FakeResp()
+                    def close(self) -> None:
+                        pass
+
+                with mock.patch.object(
+                    paper_collab,
+                    "_borrow_keepalive_conn",
+                    side_effect=[(_FakeConn(), True), (_FakeConn(), False)],
+                ):
+                    inc_res = paper_collab.collab_http_proxy(
+                        f"http://127.0.0.1:{st_rot['port']}/r/{rid1}/rpc",
+                        method="POST",
+                        token=st_rot["owner_token"],
+                        payload={"name": "app_comments", "arguments": {"action": "create_thread"}},
+                        timeout=5.0,
+                    )
+                    self.assertFalse(inc_res["ok"])
+                    self.assertEqual(post_attempts, 1, "Non-idempotent POST must NOT retry after IncompleteRead")
+            finally:
+                try:
+                    mgr.stop(data_dir=lan_store)
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

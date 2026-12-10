@@ -2000,10 +2000,13 @@ class LanRoomManager:
                 return self._format_room_payload_locked(matched_key)
             return self._format_room_payload_locked(self._active_pdf)
 
-    def _register_room_on_running_locked(self, abs_pdf: Path) -> dict[str, Any]:
+    def _register_room_on_running_locked(self, abs_pdf: Path, *, rotate_tokens: bool = False) -> dict[str, Any]:
         conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=10)
         try:
-            body = json.dumps({"pdfPath": str(abs_pdf)}).encode("utf-8")
+            body_obj: dict[str, Any] = {"pdfPath": str(abs_pdf)}
+            if rotate_tokens:
+                body_obj["rotateTokens"] = True
+            body = json.dumps(body_obj).encode("utf-8")
             conn.request(
                 "POST",
                 "/api/rooms",
@@ -2032,6 +2035,25 @@ class LanRoomManager:
             return self._format_room_payload_locked(pdf_key)
         finally:
             conn.close()
+
+    def rotate_tokens(
+        self,
+        pdf_path: Path | str,
+        *,
+        data_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
+        abs_pdf = Path(pdf_path).resolve()
+        if not abs_pdf.is_file():
+            raise FileNotFoundError(f"PDF not found: {abs_pdf}")
+        with self._lock:
+            store_dir = self._resolve_store_dir(data_dir)
+            if not self._is_alive_locked():
+                self._reset_locked()
+                self._try_reattach_locked(store_dir)
+            if not self._is_alive_locked():
+                return {"ok": False, "running": False, "error": "当前局域网协同房间未在运行，无法刷新链接令牌。"}
+            self._sync_rooms_from_manifest_and_server_locked(store_dir, query_server=False)
+            return self._register_room_on_running_locked(abs_pdf, rotate_tokens=True)
 
     def start(
         self,
@@ -2398,6 +2420,10 @@ def manage_lan_room(
         return _LAN_ROOM_MGR.start(pdf_path, port=port, host=host, data_dir=data_dir)
     if act == "stop":
         return _LAN_ROOM_MGR.stop(pdf_path=pdf_path, data_dir=data_dir)
+    if act == "rotate_tokens":
+        if not pdf_path:
+            return {"ok": False, "running": False, "error": "请先打开一篇论文 PDF 再刷新协同链接令牌。"}
+        return _LAN_ROOM_MGR.rotate_tokens(pdf_path, data_dir=data_dir)
     if act == "open_browser":
         import webbrowser
         target = str(url or "").strip()
@@ -2444,7 +2470,22 @@ def _is_lan_or_loopback_host(host: str) -> bool:
 _PROXY_POOL_LOCK = threading.Lock()
 _PROXY_CONN_POOL: dict[tuple[str, str, int], list[tuple[float, http.client.HTTPConnection]]] = {}
 _PROXY_POOL_MAX_PER_KEY = 4
-_PROXY_POOL_TTL_SEC = 25.0
+_PROXY_POOL_TTL_SEC = 20.0  # Strictly below collab_server keepAliveTimeout (65s) to prevent half-closed socket races
+
+
+def _extract_http_error_message(data: Any, fallback: str) -> str:
+    if isinstance(data, dict):
+        err_val = data.get("error")
+        if isinstance(err_val, dict):
+            msg = str(err_val.get("message") or err_val.get("error") or "").strip()
+            if msg:
+                return msg
+        elif isinstance(err_val, str) and err_val.strip():
+            return err_val.strip()
+        msg2 = str(data.get("message") or "").strip()
+        if msg2:
+            return msg2
+    return fallback
 
 
 def _borrow_keepalive_conn(
@@ -2547,12 +2588,15 @@ def collab_http_proxy(
 
     # Fast direct Keep-Alive connection pool for LAN / Tailscale / loopback hosts
     # (avoids system proxy hijacking AND cuts TCP handshakes to zero across high-RTT DERP links)
+    payload_action = str(payload.get("action") or "").strip().lower() if isinstance(payload, dict) else ""
+    is_idempotent = (meth == "GET") or (raw_path.endswith("/api/relay") and payload_action == "poll")
     if _is_lan_or_loopback_host(host):
         last_exc: Exception | None = None
         for attempt in range(2):
             conn: http.client.HTTPConnection | None = None
             reused = False
             sent_request = False
+            got_response = False
             try:
                 conn, reused = _borrow_keepalive_conn(parsed.scheme, host, port, connect_timeout)
                 if conn.sock is not None:
@@ -2560,6 +2604,7 @@ def collab_http_proxy(
                 sent_request = True
                 conn.request(meth, path_qs, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
+                got_response = True
                 raw = resp.read().decode("utf-8", errors="replace")
                 status_code = resp.status
                 keep_open = (resp.getheader("Connection") or "").lower() != "close"
@@ -2573,15 +2618,39 @@ def collab_http_proxy(
                     data = {"ok": False, "error": raw[:300] or f"HTTP {status_code}"}
                 if 200 <= status_code < 300:
                     return {"ok": True, "status": status_code, "data": data}
-                return {"ok": False, "status": status_code, "data": data, "error": str(data.get("error") or f"HTTP {status_code}")}
-            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
+                return {
+                    "ok": False,
+                    "status": status_code,
+                    "data": data,
+                    "error": _extract_http_error_message(data, f"HTTP {status_code}"),
+                }
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ) as exc:
                 if conn is not None:
                     try:
                         conn.close()
                     except Exception:
                         pass
                 last_exc = exc
-                if reused and attempt == 0:
+                # Never retry non-idempotent POSTs after response headers were already received
+                if reused and attempt == 0 and (not got_response or is_idempotent):
+                    continue
+                break
+            except http.client.IncompleteRead as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                last_exc = exc
+                if reused and attempt == 0 and is_idempotent:
                     continue
                 break
             except ConnectionRefusedError:
@@ -2602,9 +2671,8 @@ def collab_http_proxy(
                         conn.close()
                     except Exception:
                         pass
-                # Only retry a stale reused socket when timeout happened before sending the request
-                # (never retry non-idempotent POST after the request was already dispatched).
-                if reused and attempt == 0 and (not sent_request or meth == "GET"):
+                # Retry a stale reused socket when timeout happened before dispatch or on idempotent read/poll requests
+                if reused and attempt == 0 and (not sent_request or is_idempotent):
                     last_exc = exc
                     continue
                 if sent_request:
@@ -2640,7 +2708,12 @@ def collab_http_proxy(
             data = json.loads(raw) if raw.strip() else {"ok": False, "error": str(exc)}
         except Exception:
             data = {"ok": False, "error": raw[:300] or str(exc)}
-        return {"ok": False, "status": exc.code, "data": data, "error": str(data.get("error") or exc)}
+        return {
+            "ok": False,
+            "status": exc.code,
+            "data": data,
+            "error": _extract_http_error_message(data, str(exc)),
+        }
     except Exception as exc:
         return {"ok": False, "status": 0, "data": {}, "error": f"无法连接协同房间: {exc}"}
 
