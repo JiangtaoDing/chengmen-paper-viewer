@@ -21223,7 +21223,27 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       idleRetryTimer: null,
       idleRetryCount: 0,
       hostNoticeToasted: false,
+      lastActionError: '',
+      pendingApplyConfirm: false,
+      pendingApplyConfirmTimer: null,
+      pendingApplyWarnText: '',
+      pendingRollbackConfirm: false,
+      pendingRollbackConfirmTimer: null,
     };
+
+    function clearUpdaterConfirmState() {
+      updaterUiState.pendingApplyConfirm = false;
+      updaterUiState.pendingApplyWarnText = '';
+      if (updaterUiState.pendingApplyConfirmTimer) {
+        clearTimeout(updaterUiState.pendingApplyConfirmTimer);
+        updaterUiState.pendingApplyConfirmTimer = null;
+      }
+      updaterUiState.pendingRollbackConfirm = false;
+      if (updaterUiState.pendingRollbackConfirmTimer) {
+        clearTimeout(updaterUiState.pendingRollbackConfirmTimer);
+        updaterUiState.pendingRollbackConfirmTimer = null;
+      }
+    }
 
     const _IS_REMOTE_GUEST_PAGE = Boolean(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl);
     if (_IS_REMOTE_GUEST_PAGE) {
@@ -21295,6 +21315,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           showToast(`✅ 已更新至 ${verb}！请关闭并重新打开阅读器面板（或在插件页开关一次）以加载新版本。`);
           return;
         }
+        const collabRestartHint = Boolean(
+          res && res.collab_server_changed && typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running
+        );
         if (res && res.server_mjs_changed) {
           showToast(`✅ 已切换至 ${verb}，正在平滑重启 Sidecar...`);
           let oldInstanceId = '';
@@ -21314,8 +21337,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           window.location.reload();
           return;
         }
-        showToast(`✅ 已切换至 ${verb}，正在热重载界面...`);
-        setTimeout(() => { window.location.reload(); }, 650);
+        showToast(
+          collabRestartHint
+            ? `✅ 已切换至 ${verb}，正在热重载界面（重开局域网房间即可启用新版协同服务）...`
+            : `✅ 已切换至 ${verb}，正在热重载界面...`
+        );
+        if (targetVer) {
+          await waitForServerVersionReady('/healthz', targetVer, '', 12);
+        }
+        setTimeout(() => { window.location.reload(); }, 200);
         return;
       }
       showToast(`✅ 已切换至 ${verb}，正在重启本地服务...`);
@@ -21372,17 +21402,34 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
       if (updStatusLine) {
         if (updaterUiState.busy) {
-          updStatusLine.textContent = '正在执行更新/校验操作，请勿关闭窗口...';
+          updStatusLine.textContent = '⏳ 正在执行更新/校验操作，请勿关闭窗口...';
+          updStatusLine.style.color = '';
+        } else if (updaterUiState.pendingApplyConfirm) {
+          updStatusLine.textContent = updaterUiState.pendingApplyWarnText || '⚠ 更新后将刷新页面，请在 8 秒内再次点击按钮确认立即更新。';
+          updStatusLine.style.color = 'var(--todo, #f6b73c)';
+        } else if (updaterUiState.pendingRollbackConfirm) {
+          updStatusLine.textContent = '⚠ 确认回滚到更新前备份的上一版本吗？请在 8 秒内再次点击按钮确认回滚。';
+          updStatusLine.style.color = 'var(--todo, #f6b73c)';
+        } else if (updaterUiState.lastActionError) {
+          updStatusLine.textContent = `❌ ${updaterUiState.lastActionError}`;
+          updStatusLine.style.color = '#f87171';
+        } else if (install.dev_protected && hasUpd) {
+          updStatusLine.textContent = `🔒 发现新版本 v${latVer}（${install.reason || '当前目录处于开发保护状态，已禁止自动覆写'}）`;
+          updStatusLine.style.color = 'var(--todo, #f6b73c)';
         } else if (data.error && !hasUpd) {
           updStatusLine.textContent = `检查更新失败：${data.error}`;
+          updStatusLine.style.color = '#f87171';
         } else if (hasUpd) {
           const skipTag = isSkipped ? '（已跳过提醒）' : '';
           const brkTag = manifest && manifest.breaking ? ' · 含破坏性变更，请手动确认' : '';
           updStatusLine.textContent = `发现新版本 v${latVer}${skipTag}${brkTag}`;
+          updStatusLine.style.color = '';
         } else if (data.last_checked_iso) {
           updStatusLine.textContent = `已是最新版本 v${curVer}`;
+          updStatusLine.style.color = '';
         } else {
           updStatusLine.textContent = `当前运行 v${curVer}，点击「检查更新」获取最新 Release`;
+          updStatusLine.style.color = '';
         }
       }
 
@@ -21410,7 +21457,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (updApplyBtn) {
         updApplyBtn.style.display = hasUpd ? 'inline-flex' : 'none';
         updApplyBtn.disabled = updaterUiState.busy || Boolean(install.dev_protected);
-        updApplyBtn.textContent = updaterUiState.busy ? '⏳ 更新中...' : `⬇ 立即更新到 v${latVer}`;
+        updApplyBtn.textContent = updaterUiState.busy
+          ? '⏳ 更新中...'
+          : (updaterUiState.pendingApplyConfirm ? '⚠ 再次点击确认更新' : `⬇ 立即更新到 v${latVer}`);
         updApplyBtn.title = install.dev_protected
           ? (install.reason || '当前目录处于开发保护状态')
           : '下载、校验 SHA-256、备份当前版本并原子热替换';
@@ -21428,7 +21477,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         updRollbackBtn.style.display = canRb ? 'inline-flex' : 'none';
         updRollbackBtn.disabled = updaterUiState.busy;
         if (canRb) {
-          updRollbackBtn.textContent = `↩ 回滚至 v${backups[0].from_version || '上版'}`;
+          updRollbackBtn.textContent = updaterUiState.pendingRollbackConfirm
+            ? '⚠ 再次点击确认回滚'
+            : `↩ 回滚至 v${backups[0].from_version || '上版'}`;
         }
       }
 
@@ -21449,25 +21500,42 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     async function runUpdaterApply({ fromAuto = false } = {}) {
       if (updaterUiState.busy) return;
       if (fromAuto && !isEditorIdleForAutoUpdate()) return;
+      // Sandboxed Antigravity Sidecar / WebViews silently block window.confirm() (always returns false).
+      // Use an in-popover two-step click confirmation instead when busy so updates work reliably everywhere!
       if (!fromAuto && !isEditorIdleForAutoUpdate()) {
         const busyWarn = [];
         if (typeof texDirty !== 'undefined' && texDirty) busyWarn.push('有未保存的 LaTeX 源码');
         if (typeof collabState !== 'undefined' && collabState && collabState.connected) busyWarn.push('当前正在多人协同房间中');
-        if (busyWarn.length && !window.confirm(`检测到${busyWarn.join('且')}，更新后将刷新页面。确定现在更新吗？`)) {
+        if (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running) busyWarn.push('本机局域网房间运行中');
+        if (busyWarn.length && !updaterUiState.pendingApplyConfirm) {
+          clearUpdaterConfirmState();
+          updaterUiState.lastActionError = '';
+          updaterUiState.pendingApplyConfirm = true;
+          updaterUiState.pendingApplyWarnText = `⚠ 检测到${busyWarn.join('、')}，更新后将刷新页面。请在 8 秒内再次点击「确认更新」继续。`;
+          updaterUiState.pendingApplyConfirmTimer = setTimeout(() => {
+            updaterUiState.pendingApplyConfirm = false;
+            updaterUiState.pendingApplyWarnText = '';
+            updaterUiState.pendingApplyConfirmTimer = null;
+            if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          }, 8000);
+          renderUpdaterUi(updaterUiState.data || {});
+          showToast(updaterUiState.pendingApplyWarnText);
           return;
         }
       }
+      clearUpdaterConfirmState();
+      updaterUiState.lastActionError = '';
       updaterUiState.busy = true;
       renderUpdaterUi(updaterUiState.data || {});
       try {
-        if (fromAuto) {
-          showToast('⬇ 正在后台自动下载并校验新版本...');
-        }
+        showToast(fromAuto ? '⬇ 正在后台自动下载并校验新版本...' : '⬇ 正在下载并校验新版本（如直连较慢将自动切换国内镜像）...');
         const res = await callUpdaterApi('apply', { auto_pip: false });
         if (!res || !res.ok) {
-          const msg = (res && res.error) || '更新失败';
-          showToast('❌ 自动更新失败：' + msg);
+          const msg = String((res && res.error) || '更新失败');
+          updaterUiState.lastActionError = `更新失败：${msg}`;
+          showToast('❌ ' + updaterUiState.lastActionError);
           if (res && res.status) renderUpdaterUi(res.status);
+          else renderUpdaterUi(updaterUiState.data || {});
           return;
         }
         if (res.already_latest) {
@@ -21480,10 +21548,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         await triggerPostUpdateReload(res);
       } catch (err) {
-        showToast('❌ 更新异常：' + String((err && err.message) || err));
+        const emsg = String((err && err.message) || err);
+        updaterUiState.lastActionError = `更新异常：${emsg}`;
+        showToast('❌ ' + updaterUiState.lastActionError);
       } finally {
         updaterUiState.busy = false;
-        if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+        renderUpdaterUi(updaterUiState.data || {});
       }
     }
 
@@ -21534,20 +21604,32 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (opening) {
           positionPopoverBelow(updMenuBtn, updPopover);
           refreshUpdaterStatus(false, false);
+        } else {
+          clearUpdaterConfirmState();
         }
       };
       updPopover.onclick = (e) => e.stopPropagation();
-      document.addEventListener('click', () => updPopover.classList.remove('open'));
+      document.addEventListener('click', () => {
+        if (updPopover.classList.contains('open')) {
+          updPopover.classList.remove('open');
+          clearUpdaterConfirmState();
+        }
+      });
     }
 
     if (updCheckBtn) {
       updCheckBtn.onclick = async () => {
         if (updaterUiState.busy) return;
+        clearUpdaterConfirmState();
+        updaterUiState.lastActionError = '';
         updaterUiState.busy = true;
         renderUpdaterUi(updaterUiState.data || {});
         try {
           const res = await callUpdaterApi('check', { force: true });
           updaterUiState.busy = false;
+          if (res && !res.ok && res.error) {
+            updaterUiState.lastActionError = `检查更新失败：${res.error}`;
+          }
           if (res) renderUpdaterUi(res);
           if (res && res.update_available) {
             showToast(`发现新版本 v${res.latest_version}！`);
@@ -21558,8 +21640,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           }
         } catch (err) {
           updaterUiState.busy = false;
+          updaterUiState.lastActionError = '检查更新异常：' + String((err && err.message) || err);
           if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
-          showToast('检查更新异常：' + String((err && err.message) || err));
+          showToast(updaterUiState.lastActionError);
         }
       };
     }
@@ -21585,21 +21668,38 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (updRollbackBtn) {
       updRollbackBtn.onclick = async () => {
         if (updaterUiState.busy) return;
-        if (!window.confirm('确认回滚到更新前自动备份的上一版本吗？回滚完成后将重载界面。')) return;
+        if (!updaterUiState.pendingRollbackConfirm) {
+          clearUpdaterConfirmState();
+          updaterUiState.lastActionError = '';
+          updaterUiState.pendingRollbackConfirm = true;
+          updaterUiState.pendingRollbackConfirmTimer = setTimeout(() => {
+            updaterUiState.pendingRollbackConfirm = false;
+            updaterUiState.pendingRollbackConfirmTimer = null;
+            if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          }, 8000);
+          renderUpdaterUi(updaterUiState.data || {});
+          showToast('⚠ 确认回滚到上一版本吗？请在 8 秒内再次点击「确认回滚」');
+          return;
+        }
+        clearUpdaterConfirmState();
+        updaterUiState.lastActionError = '';
         updaterUiState.busy = true;
         renderUpdaterUi(updaterUiState.data || {});
         try {
           const res = await callUpdaterApi('rollback', {});
           if (!res || !res.ok) {
-            showToast('❌ 回滚失败：' + String((res && res.error) || 'unknown error'));
+            const msg = String((res && res.error) || 'unknown error');
+            updaterUiState.lastActionError = `回滚失败：${msg}`;
+            showToast('❌ ' + updaterUiState.lastActionError);
             return;
           }
           await triggerPostUpdateReload(res);
         } catch (err) {
-          showToast('❌ 回滚异常：' + String((err && err.message) || err));
+          updaterUiState.lastActionError = `回滚异常：${String((err && err.message) || err)}`;
+          showToast('❌ ' + updaterUiState.lastActionError);
         } finally {
           updaterUiState.busy = false;
-          if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          renderUpdaterUi(updaterUiState.data || {});
         }
       };
     }
@@ -21633,6 +21733,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     if (updSaveMirrorBtn && updMirrorInput) {
       updSaveMirrorBtn.onclick = async () => {
+        clearUpdaterConfirmState();
+        updaterUiState.lastActionError = '';
         try {
           const res = await callUpdaterApi('set_config', { mirror_url: updMirrorInput.value.trim() });
           if (res) renderUpdaterUi(res);
@@ -21649,6 +21751,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         btn.onclick = async () => {
           const val = btn.getAttribute('data-mirror') || '';
           if (updMirrorInput) updMirrorInput.value = val;
+          clearUpdaterConfirmState();
+          updaterUiState.lastActionError = '';
           try {
             const res = await callUpdaterApi('set_config', { mirror_url: val });
             if (res) renderUpdaterUi(res);

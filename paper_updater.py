@@ -1058,10 +1058,11 @@ class PaperUpdater:
         used_mirror = False
 
         for url, via_mirror in candidates:
+            per_cand_timeout = min(float(timeout), 8.0) if len(candidates) > 1 else float(timeout)
             try:
                 raw_bytes = _fetch_bytes(
                     url,
-                    timeout=timeout,
+                    timeout=per_cand_timeout,
                     max_bytes=MAX_MANIFEST_BYTES,
                     extra_allowed_hosts=extra_hosts,
                 )
@@ -1121,6 +1122,7 @@ class PaperUpdater:
             else ""
         )
         prev_host_hashes = self._snapshot_host_config_hashes()
+        prev_collab_hashes = self._snapshot_collab_server_hashes()
 
         rc_f, _, err_f = _run_git(self.plugin_root, ["fetch", "--tags", "origin"], timeout=35.0)
         if rc_f != 0:
@@ -1131,7 +1133,8 @@ class PaperUpdater:
             rc_p, out_p, err_p = _run_git(self.plugin_root, ["pull", "--ff-only"], timeout=35.0)
             if rc_p != 0:
                 raise RuntimeError(
-                    f"git pull --ff-only 失败（分支可能已分叉，请手动处理）: {err_p or out_p}"
+                    "git pull --ff-only 失败（本地分支有独立提交或已分叉，请先执行 "
+                    f"git checkout main && git pull 或改用一键 Release 安装脚本）: {err_p or out_p}"
                 )
         else:
             tag = f"v{target_version}"
@@ -1151,6 +1154,7 @@ class PaperUpdater:
             else ""
         )
         new_host_hashes = self._snapshot_host_config_hashes()
+        new_collab_hashes = self._snapshot_collab_server_hashes()
         return {
             "ok": True,
             "mode": "git",
@@ -1158,10 +1162,25 @@ class PaperUpdater:
             "new_version": new_ver,
             "backup_id": "",
             "server_mjs_changed": prev_server_hash != new_server_hash,
+            "collab_server_changed": prev_collab_hashes != new_collab_hashes,
             "requires_host_reload": prev_host_hashes != new_host_hashes,
             "pip_required": bool(prev_req_hash and new_req_hash and prev_req_hash != new_req_hash),
             "pip_synced": False,
         }
+
+    def _snapshot_collab_server_hashes(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        cdir = self.plugin_root / "collab_server"
+        if not cdir.is_dir():
+            return out
+        for p in sorted(cdir.glob("*.mjs")):
+            if p.name.startswith("test_"):
+                continue
+            try:
+                out[p.name] = sha256_text_normalized(p)
+            except OSError:
+                continue
+        return out
 
     def _snapshot_host_config_hashes(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -1273,12 +1292,17 @@ class PaperUpdater:
             download_err = ""
             actual_sha = ""
             downloaded_from = ""
-            for url, _via_mirror in candidates:
+            for url, via_mirror in candidates:
+                per_cand_timeout = (
+                    min(float(timeout), 25.0 if via_mirror else 18.0)
+                    if len(candidates) > 1
+                    else float(timeout)
+                )
                 try:
                     _nbytes, got_sha = _download_to_file(
                         url,
                         stage_zip,
-                        timeout=timeout,
+                        timeout=per_cand_timeout,
                         max_bytes=MAX_ARCHIVE_BYTES,
                         extra_allowed_hosts=extra_hosts,
                     )
@@ -1320,6 +1344,7 @@ class PaperUpdater:
                     else ""
                 )
                 prev_host_hashes = self._snapshot_host_config_hashes()
+                prev_collab_hashes = self._snapshot_collab_server_hashes()
 
                 # Create snapshot backup BEFORE mutating any live file
                 backup_id = f"v{local_ver}_{_now_stamp()}"
@@ -1428,7 +1453,9 @@ class PaperUpdater:
                     else ""
                 )
                 new_host_hashes = self._snapshot_host_config_hashes()
+                new_collab_hashes = self._snapshot_collab_server_hashes()
                 server_mjs_changed = prev_server_hash != new_server_hash
+                collab_server_changed = prev_collab_hashes != new_collab_hashes
                 requires_host_reload = bool(
                     manifest.get("requires_host_reload") or (prev_host_hashes != new_host_hashes)
                 )
@@ -1468,6 +1495,7 @@ class PaperUpdater:
                     "files_updated": len(written_rels),
                     "files_removed": len(removed_rels),
                     "server_mjs_changed": server_mjs_changed,
+                    "collab_server_changed": collab_server_changed,
                     "requires_host_reload": requires_host_reload,
                     "pip_required": pip_required,
                     "pip_synced": pip_synced,
@@ -1516,6 +1544,7 @@ class PaperUpdater:
                 if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
                 else ""
             )
+            prev_collab_hashes = self._snapshot_collab_server_hashes()
 
             for rel in added_files:
                 fp = self.plugin_root / rel
@@ -1536,6 +1565,7 @@ class PaperUpdater:
                 if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
                 else ""
             )
+            new_collab_hashes = self._snapshot_collab_server_hashes()
 
             _atomic_write_json(
                 self.plugin_root / ".chengmen_install.json",
@@ -1565,6 +1595,7 @@ class PaperUpdater:
                 "backup_id": chosen["backup_id"],
                 "files_restored": restored,
                 "server_mjs_changed": prev_server_hash != new_server_hash,
+                "collab_server_changed": prev_collab_hashes != new_collab_hashes,
                 "requires_host_reload": True,
                 "status": self.get_status(),
             }

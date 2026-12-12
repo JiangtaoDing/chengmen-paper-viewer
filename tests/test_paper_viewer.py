@@ -4104,6 +4104,127 @@ console.log('V105_DEDUPE_OK');
             self.assertEqual(res.returncode, 0, f"v1.0.5 dedupe harness failed:\n{res.stderr}\n{res.stdout}")
             self.assertIn("V105_DEDUPE_OK", res.stdout)
 
+    def test_v107_updater_zero_window_confirm_two_step_apply_and_error_persistence(self):
+        """Regression test for v1.0.7:
+        1. Rendered HTML must contain ZERO native window.confirm / window.alert / window.prompt calls
+           (which silently return false in sandboxed Antigravity Sidecar/WebViews).
+        2. Clicking Update while connected to a collab room uses a two-step in-popover confirmation:
+           1st click arms pendingApplyConfirm without calling apply; 2nd click executes apply.
+        3. When apply fails while update_available=true, updStatusLine persistently displays the
+           exact failure reason instead of overwriting it with '发现新版本'.
+        """
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        non_comment_lines = "\n".join(
+            ln for ln in html.splitlines() if not ln.lstrip().startswith("//")
+        )
+        self.assertNotIn("window.confirm(", non_comment_lines)
+        self.assertNotIn("window.alert(", non_comment_lines)
+        self.assertNotIn("window.prompt(", non_comment_lines)
+
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        def extract_fn(header: str) -> str:
+            start = html.index(header)
+            brace = html.index(") {", start) + 2
+            depth = 0
+            for idx in range(brace, len(html)):
+                ch = html[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return html[start:idx + 1]
+            raise AssertionError(f"Unbalanced braces for {header}")
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            fn_idle = extract_fn("function isEditorIdleForAutoUpdate(")
+            fn_clear = extract_fn("function clearUpdaterConfirmState(")
+            fn_render = extract_fn("function renderUpdaterUi(")
+            fn_apply = extract_fn("async function runUpdaterApply(")
+            harness = f"""
+const document = {{ hidden: false, activeElement: null }};
+let texDirty = false;
+let texCompiling = false;
+const collabState = {{ connected: true, connecting: false }};
+const lanRoomState = {{ running: false }};
+const updaterUiState = {{
+  data: null, busy: false, idleRetryTimer: null, idleRetryCount: 0, hostNoticeToasted: false,
+  lastActionError: '', pendingApplyConfirm: false, pendingApplyConfirmTimer: null,
+  pendingApplyWarnText: '', pendingRollbackConfirm: false, pendingRollbackConfirmTimer: null,
+}};
+const makeEl = () => ({{
+  textContent: '', value: '', title: '', disabled: false,
+  style: {{}}, classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+}});
+const updMenuBtn = makeEl(), updBtnLabel = makeEl(), updVersionTitle = makeEl(),
+      updInstallBadge = makeEl(), updStatusLine = makeEl(), updHostNoticeBox = makeEl(),
+      updHostNoticeText = makeEl(), updNotesBox = makeEl(), updApplyBtn = makeEl(),
+      updCheckBtn = makeEl(), updSkipBtn = makeEl(), updRollbackBtn = makeEl(),
+      updPolicySelect = makeEl(), updChannelSelect = makeEl(), updMirrorInput = makeEl(),
+      updMetaFooter = makeEl();
+const toasts = [];
+function showToast(m) {{ toasts.push(String(m)); }}
+let applyCalls = 0;
+let reloadCalls = 0;
+let nextApplyResult = {{ ok: false, error: 'git pull --ff-only 失败（分支已分叉）', status: {{
+  current_version: '1.0.6', latest_version: '1.0.7', update_available: true, is_skipped: false,
+  install: {{ mode: 'git', dev_protected: false }}, manifest: {{ notes_zh: 'notes' }}, backups: [],
+}} }};
+async function callUpdaterApi(action) {{
+  if (action === 'apply') {{ applyCalls += 1; return nextApplyResult; }}
+  return {{ ok: true }};
+}}
+async function triggerPostUpdateReload() {{ reloadCalls += 1; }}
+
+{fn_idle}
+{fn_clear}
+{fn_render}
+{fn_apply}
+
+(async () => {{
+  const statusWithUpd = {{
+    current_version: '1.0.6', latest_version: '1.0.7', update_available: true, is_skipped: false,
+    install: {{ mode: 'release', dev_protected: false }}, manifest: {{ notes_zh: 'v1.0.7' }}, backups: [],
+  }};
+  renderUpdaterUi(statusWithUpd);
+
+  // 1. Connected to collab room: 1st click must arm 2-step confirmation (no window.confirm, no apply call yet)
+  await runUpdaterApply({{ fromAuto: false }});
+  if (applyCalls !== 0 || !updaterUiState.pendingApplyConfirm) {{
+    throw new Error('1st click while busy must arm pendingApplyConfirm without calling apply');
+  }}
+  if (!updApplyBtn.textContent.includes('再次点击确认更新')) {{
+    throw new Error('Expected button to show confirm label, got: ' + updApplyBtn.textContent);
+  }}
+
+  // 2. 2nd click executes apply; when apply fails while update_available=true, status line MUST persist the error!
+  await runUpdaterApply({{ fromAuto: false }});
+  if (applyCalls !== 1) throw new Error('Expected 2nd click to invoke apply, got applyCalls=' + applyCalls);
+  if (!updStatusLine.textContent.includes('git pull --ff-only 失败')) {{
+    throw new Error('Error message was swallowed by renderUpdaterUi: ' + updStatusLine.textContent);
+  }}
+
+  // 3. Subsequent confirmed click with ok:true succeeds and triggers reload
+  nextApplyResult = {{ ok: true, new_version: '1.0.7', server_mjs_changed: false }};
+  await runUpdaterApply({{ fromAuto: false }}); // 1st click arms confirm
+  await runUpdaterApply({{ fromAuto: false }}); // 2nd click applies
+  if (applyCalls !== 2 || reloadCalls !== 1) {{
+    throw new Error(`Expected applyCalls=2 reloadCalls=1, got ${{applyCalls}} / ${{reloadCalls}}`);
+  }}
+  if (updaterUiState.lastActionError !== '') {{
+    throw new Error('Expected lastActionError cleared on retry');
+  }}
+  clearUpdaterConfirmState();
+  console.log('V107_UPDATER_UI_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"v1.0.7 updater UI harness failed:\n{res.stderr}\n{res.stdout}")
+            self.assertIn("V107_UPDATER_UI_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

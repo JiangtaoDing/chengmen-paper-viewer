@@ -581,6 +581,72 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
                     httpd.shutdown()
                     httpd.server_close()
 
+    def test_v107_fast_mirror_fallback_and_collab_server_changed_flag(self) -> None:
+        """Regression test for v1.0.7:
+        1. Per-candidate download timeout caps direct GitHub to <=18s when mirrors exist so blackholed
+           networks fail over rapidly instead of stalling 60s.
+        2. apply_update accurately reports collab_server_changed=True when collab_server/*.mjs changes
+           and False when unchanged.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            install_dir = root / "installed"
+            data_dir = root / "data"
+            src_v110 = root / "src_v110"
+            dist_dir = root / "dist"
+            _make_minimal_plugin_tree(
+                install_dir,
+                "1.0.6",
+                extra_files={"collab_server/server.mjs": "// collab v1.0.6\n"},
+            )
+            _make_minimal_plugin_tree(
+                src_v110,
+                "1.1.0",
+                extra_files={"collab_server/server.mjs": "// collab v1.1.0 updated\n"},
+            )
+
+            build_release.build_release(
+                repo_root=src_v110,
+                out_dir=dist_dir,
+                tag="v1.1.0",
+                download_base_url="https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.0",
+            )
+            manifest = json.loads((dist_dir / "manifest.json").read_text(encoding="utf-8"))
+            zip_bytes = (dist_dir / manifest["asset"]["name"]).read_bytes()
+            zip_sha = manifest["asset"]["sha256"]
+
+            upd = paper_updater.PaperUpdater(plugin_root=install_dir, data_dir=data_dir)
+            st = upd.load_state()
+            st["latest_manifest"] = manifest
+            upd.save_state(st)
+
+            observed_timeouts: list[tuple[str, float]] = []
+
+            def fake_download(url: str, dst: Path, *, timeout: float = 60.0, **_kw: object) -> tuple[int, str]:
+                observed_timeouts.append((url, timeout))
+                if url.startswith("https://github.com/"):
+                    raise TimeoutError("simulated GitHub direct timeout")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(zip_bytes)
+                return len(zip_bytes), zip_sha
+
+            with mock.patch.object(paper_updater, "_download_to_file", side_effect=fake_download):
+                res = upd.apply_update(timeout=60.0)
+
+            self.assertTrue(res["ok"], f"apply_update failed: {res}")
+            self.assertEqual(res["new_version"], "1.1.0")
+            self.assertTrue(res["collab_server_changed"], "Expected collab_server_changed=True when server.mjs changed")
+            self.assertGreaterEqual(len(observed_timeouts), 2)
+            # Direct GitHub attempt must be capped at <= 18s (not 60s), mirror at <= 25s
+            self.assertLessEqual(observed_timeouts[0][1], 18.0)
+            self.assertLessEqual(observed_timeouts[1][1], 25.0)
+            self.assertIn("ghfast.top", observed_timeouts[1][0])
+
+            # Rollback should also detect collab_server_changed=True when reverting server.mjs
+            rb = upd.rollback_update()
+            self.assertTrue(rb["ok"])
+            self.assertTrue(rb["collab_server_changed"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
