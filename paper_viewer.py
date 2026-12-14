@@ -4058,8 +4058,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     [data-theme="light"] button.active {
       color: var(--accent);
     }
-    #fileSelect { max-width: 155px; }
-    #pageInput { width: 40px; text-align: center; }
+    #fileSelect { max-width: 145px; }
+    #pageInput { width: 38px; text-align: center; }
     #searchInput { width: 112px; }
     .muted { color: var(--muted); font-size: 12px; }
     .spacer { flex: 1; }
@@ -4320,11 +4320,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       overflow: hidden;
     }
     .split-container.tri-col { flex-direction: row !important; }
-    .split-container.tri-col > #texPaneHost { order: 1; }
-    .split-container.tri-col > #splitterTex { order: 2; width: 5px; height: auto; cursor: col-resize; }
+    .split-container.tri-col > #viewer { order: 1; min-width: 210px; }
+    .split-container.tri-col > #splitter { order: 2; width: 5px; height: auto; cursor: col-resize; }
     .split-container.tri-col > #zhPane { order: 3; min-width: 200px; }
-    .split-container.tri-col > #splitter { order: 4; width: 5px; height: auto; cursor: col-resize; }
-    .split-container.tri-col > #viewer { order: 5; min-width: 210px; }
+    .split-container.tri-col > #splitterTex { order: 4; width: 5px; height: auto; cursor: col-resize; }
+    .split-container.tri-col > #texPaneHost { order: 5; }
     @media (max-width: 720px) {
       .viewer { min-width: 150px; }
       .zh-pane { min-width: 160px; }
@@ -6378,6 +6378,72 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-size: 11.5px;
     }
     .upd-popover.open { display: flex; }
+    /* Compact collapsible top-toolbar overflow menu */
+    .toolbar-more-wrap { position: relative; }
+    .toolbar-more-popover {
+      display: none;
+      position: fixed;
+      top: 40px;
+      left: 8px;
+      width: min(326px, calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
+      max-height: 76vh;
+      overflow-x: hidden;
+      overflow-y: auto;
+      background: var(--cm-popover-bg, #252830);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+      padding: 10px;
+      z-index: 120;
+      flex-direction: column;
+      gap: 9px;
+      font-size: 11.5px;
+    }
+    .toolbar-more-popover.open { display: flex; }
+    .toolbar-more-sec {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .toolbar-more-sec + .toolbar-more-sec {
+      padding-top: 8px;
+      border-top: 1px solid var(--border-subtle, var(--border));
+    }
+    .toolbar-more-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .toolbar-more-search {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .toolbar-more-search #searchInput {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+    }
+    .toolbar-more-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .toolbar-more-grid > button {
+      height: 25px;
+      font-size: 11.5px;
+      padding: 0 8px;
+    }
+    .toolbar-more-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
     .upd-head {
       display: flex;
       align-items: center;
@@ -7264,7 +7330,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="group">
         <select id="fileSelect" title="选择 PDF"></select>
         <button id="openPaperPickerBtn" class="mcp-only" title="打开本地 PDF 文件或切换论文目录">📂 换论文</button>
-        <button id="openTexBtn" class="mcp-only mcp-cap-hidden" title="在 Antigravity 侧栏打开对应 .tex 源码">📄 源码</button>
       </div>
       <div class="sep"></div>
       <div class="group">
@@ -7272,7 +7337,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="pageInput" type="number" min="1" value="1" />
         <span class="muted">/ <span id="pageCount">-</span></span>
         <button id="nextBtn" title="下一页">▶</button>
-        <button id="backJumpBtn" disabled title="返回跳转前的位置 (Alt+←)">↩ 返回</button>
       </div>
       <div class="sep"></div>
       <div class="group">
@@ -7280,25 +7344,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span id="zoomLabel" class="muted" style="min-width:34px;text-align:center;">适应</span>
         <button id="zoomInBtn" title="放大">+</button>
         <button id="fitBtn" class="active" title="适应宽度">适应</button>
-        <button id="panModeBtn" title="切换抓手平移模式（默认可直接划选复制英文；按住空格或拖空白处也可平移）">抓手</button>
-      </div>
-      <div class="sep"></div>
-      <div class="group">
-        <button id="zhToggleBtn" class="active" title="在右侧显示中文对照面板">中文对照</button>
-        <button id="texToggleBtn" title="在右侧直接查看并改写 LaTeX (.tex) 英文源码">LaTeX 源码</button>
-        <button id="triColBtn" title="三栏并列同时查看：LaTeX 源码 | 中文对照 | 论文 PDF (Alt+3)">三栏并列</button>
-        <button id="splitDirBtn" title="切换左右分栏 / 上下分栏">左右分栏</button>
-        <button id="pdfLockMarkBtn" title="默认关闭以防干扰 PDF 排版判断；开启后仅在锁定段左侧显示细竖条">PDF锁标</button>
-        <button id="authorColorBtn" class="active" title="按不同协作者 / Git 作者颜色在左侧 PDF、中文对照卡片与 LaTeX 源码中实时高亮改动区域">🎨 改动着色</button>
-      </div>
-      <div class="sep"></div>
-      <div class="group">
-        <input id="searchInput" type="text" placeholder="搜英文 PDF..." />
-        <button id="searchBtn">搜</button>
+        <button id="triColBtn" title="三栏并列同时查看：论文 PDF | 中文对照 | LaTeX 源码 (Alt+3)">三栏</button>
       </div>
       <div class="spacer"></div>
       <div class="group">
-        <button id="venueRefsBtn" title="设置目标期刊/会议并检索下载 ≥12 篇顶配标杆论文 (Best/Spotlight → Oral) (Alt+V)">🎯 会刊/参考</button>
         <div class="collab-menu-wrap">
           <button id="collabMenuBtn" title="多人实时同屏协同 / TeXPage 风格异步草稿与邀请链接">🌐 协同</button>
           <div id="collabPopover" class="collab-popover">
@@ -7446,11 +7495,46 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
           </div>
         </div>
-        <span class="live-badge" title="自动检测 PDF 与中文对照更新">
-          <span id="liveDot" class="dot"></span>
-          <span id="updatedAt">--:--:--</span>
-        </span>
-        <button id="reloadBtn" title="手动刷新">↻</button>
+        <div class="toolbar-more-wrap">
+          <button id="toolbarMoreBtn" type="button" title="展开更多工具：英文 PDF 搜索、视图分栏、返回/抓手、PDF锁标、改动着色、会刊参考与刷新">⋯ 更多</button>
+          <div id="toolbarMorePopover" class="toolbar-more-popover">
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-title"><span>🔍 英文 PDF 搜索</span></div>
+              <div class="toolbar-more-search">
+                <input id="searchInput" type="text" placeholder="搜英文 PDF..." />
+                <button id="searchBtn">搜</button>
+              </div>
+            </div>
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-title"><span>📐 视图与分栏</span></div>
+              <div class="toolbar-more-grid">
+                <button id="zhToggleBtn" class="active" title="在右侧显示中文对照面板">中文对照</button>
+                <button id="texToggleBtn" title="在右侧直接查看并改写 LaTeX (.tex) 英文源码">LaTeX 源码</button>
+                <button id="splitDirBtn" title="切换左右分栏 / 上下分栏">左右分栏</button>
+                <button id="openTexBtn" class="mcp-only mcp-cap-hidden" title="在 Antigravity 侧栏打开对应 .tex 源码">📄 源码</button>
+              </div>
+            </div>
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-title"><span>🛠 阅读与标注</span></div>
+              <div class="toolbar-more-grid">
+                <button id="backJumpBtn" disabled title="返回跳转前的位置 (Alt+←)">↩ 返回</button>
+                <button id="panModeBtn" title="切换抓手平移模式（默认可直接划选复制英文；按住空格或拖空白处也可平移）">抓手</button>
+                <button id="pdfLockMarkBtn" title="默认关闭以防干扰 PDF 排版判断；开启后仅在锁定段左侧显示细竖条">PDF锁标</button>
+                <button id="authorColorBtn" class="active" title="按不同协作者 / Git 作者颜色在左侧 PDF、中文对照卡片与 LaTeX 源码中实时高亮改动区域">🎨 改动着色</button>
+                <button id="venueRefsBtn" title="设置目标期刊/会议并检索下载 ≥12 篇顶配标杆论文 (Best/Spotlight → Oral) (Alt+V)">🎯 会刊/参考</button>
+              </div>
+            </div>
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-footer">
+                <span class="live-badge" title="自动检测 PDF 与中文对照更新">
+                  <span id="liveDot" class="dot"></span>
+                  <span id="updatedAt">--:--:--</span>
+                </span>
+                <button id="reloadBtn" title="手动刷新">↻ 刷新</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -7532,7 +7616,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
           </div>
         </section>
-        <div id="splitterTex" class="splitter hidden" title="拖动调整 LaTeX 源码与中文对照宽度"></div>
+        <div id="splitterTex" class="splitter hidden" title="拖动调整中文对照与 LaTeX 源码宽度"></div>
         <main id="viewer" class="viewer">
           <div id="diffPdfBanner" class="diff-pdf-banner">
             <span id="diffPdfBannerText">📑 正在审阅修订对比 PDF</span>
@@ -7557,7 +7641,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                   <span>LaTeX 源码</span>
                   <span id="texDirtyPill" class="pill dirty-pill" style="display:none;">未保存</span>
                 </button>
-                <button id="paneTabBothBtn" class="pane-tab" title="三栏并列：LaTeX 源码 | 中文对照 | 论文 PDF (Alt+3)">
+                <button id="paneTabBothBtn" class="pane-tab" title="三栏并列：论文 PDF | 中文对照 | LaTeX 源码 (Alt+3)">
                   <span>三栏</span>
                 </button>
                 <button id="paneTabCommentsBtn" class="pane-tab" title="段落与行级审稿批注（支持回复、解决状态与一键交 AI 修改）">
@@ -8096,6 +8180,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const zhToggleBtn = document.getElementById('zhToggleBtn');
     const texToggleBtn = document.getElementById('texToggleBtn');
     const triColBtn = document.getElementById('triColBtn');
+    const toolbarMoreBtn = document.getElementById('toolbarMoreBtn');
+    const toolbarMorePopover = document.getElementById('toolbarMorePopover');
+    function closeToolbarMorePopover() {
+      if (toolbarMorePopover) toolbarMorePopover.classList.remove('open');
+      if (toolbarMoreBtn) toolbarMoreBtn.classList.remove('active');
+    }
     const paneTabZhBtn = document.getElementById('paneTabZhBtn');
     const paneTabTexBtn = document.getElementById('paneTabTexBtn');
     const paneTabBothBtn = document.getElementById('paneTabBothBtn');
@@ -9471,7 +9561,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!openPaperPickerBtn) return;
       const pname = String(projectPickerState.activeProjectName || '').trim();
       if (pname) {
-        const shortName = pname.length > 18 ? pname.slice(0, 17) + '…' : pname;
+        const shortName = pname.length > 13 ? pname.slice(0, 12) + '…' : pname;
         openPaperPickerBtn.textContent = `📁 ${shortName} ▾`;
         openPaperPickerBtn.title = `按项目切换论文（当前项目：${pname}）`;
       } else {
@@ -13331,10 +13421,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (st && st.is_repo && st.branch) {
           const chCnt = Array.isArray(st.changes) ? st.changes.length : 0;
           const badge = chCnt > 0 ? ` •${chCnt}` : '';
-          gitMenuBtn.textContent = `⎇ ${st.branch}${badge}`;
+          const shortBr = st.branch.length > 13 ? st.branch.slice(0, 12) + '…' : st.branch;
+          gitMenuBtn.textContent = `⎇ ${shortBr}${badge}`;
+          gitMenuBtn.title = `本地 Git / GitHub 协作同步（分支：${st.branch}${chCnt > 0 ? `，${chCnt} 项待提交改动` : ''}）`;
           gitMenuBtn.classList.toggle('active', chCnt > 0 || (st.ahead || 0) > 0 || (st.behind || 0) > 0);
         } else {
           gitMenuBtn.textContent = '⎇ Git';
+          gitMenuBtn.title = '本地 Git / GitHub 协作同步（拉取、Diff 预览、一键提交推送）';
           gitMenuBtn.classList.remove('active');
         }
       }
@@ -16638,21 +16731,31 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         document.body.style.userSelect = 'none';
       });
     }
+    function computeTriColWidths(kind, clientX, rectLeft, rectRight, containerWidth, currentWidths) {
+      const w = Math.max(1, containerWidth - 10); // subtract 2 x 5px splitters
+      const minPct = Math.min(28, Math.max(18, (160 / w) * 100));
+      const curTex = Number(currentWidths && currentWidths[0]) || 34;
+      const curPdf = Number(currentWidths && currentWidths[2]) || 38;
+      if (kind === 'tex') {
+        // Visual order: #viewer (PDF) | #splitter (main) | #zhPane (中文对照) | #splitterTex (tex) | #texPaneHost (LaTeX 源码)
+        const fixedPdf = Math.max(minPct, Math.min(curPdf, 100 - 2 * minPct));
+        const maxTex = Math.max(minPct, 100 - fixedPdf - minPct);
+        const texPct = Math.max(minPct, Math.min(maxTex, ((rectRight - clientX) / w) * 100));
+        const zhPct = Math.max(minPct, 100 - fixedPdf - texPct);
+        return [texPct, zhPct, fixedPdf];
+      }
+      // kind === 'main': dragging #splitter between left #viewer (PDF) and middle #zhPane
+      const fixedTex = Math.max(minPct, Math.min(curTex, 100 - 2 * minPct));
+      const maxPdf = Math.max(minPct, 100 - fixedTex - minPct);
+      const pdfPct = Math.max(minPct, Math.min(maxPdf, ((clientX - rectLeft) / w) * 100));
+      const zhPct = Math.max(minPct, 100 - fixedTex - pdfPct);
+      return [fixedTex, zhPct, pdfPct];
+    }
     window.addEventListener('mousemove', (e) => {
       if (!isDragging) return;
       const rect = splitContainer.getBoundingClientRect();
       if (rightPaneMode === 'both' && zhVisible) {
-        const w = Math.max(1, rect.width - 10); // subtract 2 x 5px splitters
-        const minPct = Math.min(28, Math.max(18, (160 / w) * 100));
-        if (dragSplitterKind === 'tex') {
-          const texPct = Math.max(minPct, Math.min(100 - triWidths[2] - minPct, ((e.clientX - rect.left) / w) * 100));
-          const zhPct = Math.max(minPct, 100 - triWidths[2] - texPct);
-          triWidths = [texPct, zhPct, triWidths[2]];
-        } else {
-          const pdfPct = Math.max(minPct, Math.min(100 - triWidths[0] - minPct, ((rect.right - e.clientX) / w) * 100));
-          const zhPct = Math.max(minPct, 100 - triWidths[0] - pdfPct);
-          triWidths = [triWidths[0], zhPct, pdfPct];
-        }
+        triWidths = computeTriColWidths(dragSplitterKind, e.clientX, rect.left, rect.right, rect.width, triWidths);
         if (texPaneHost) texPaneHost.style.flex = `0 0 ${triWidths[0].toFixed(1)}%`;
         zhPane.style.flex = `0 0 ${triWidths[1].toFixed(1)}%`;
         viewer.style.flex = `1 1 ${triWidths[2].toFixed(1)}%`;
@@ -16814,6 +16917,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
     if (openTexBtn) {
       openTexBtn.onclick = async () => {
+        closeToolbarMorePopover();
         if (!IS_MCP_APP || !MCP_BRIDGE || !currentTexUri) return;
         const res = await MCP_BRIDGE.openFileInAuxPane(currentTexUri);
         if (res && res.ok) {
@@ -16930,10 +17034,52 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       viewer.classList.toggle('force-pan', active);
       if (panModeBtn) panModeBtn.classList.toggle('active', panMode);
     }
+    function isTextInputTarget(el) {
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+    }
     function isInteractiveTarget(el) {
       if (!el) return false;
       const tag = el.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A' || !!el.isContentEditable;
+    }
+    function closeUpdPopoverIfOpen() {
+      const up = document.getElementById('updPopover');
+      if (up && up.classList.contains('open')) {
+        if (typeof clearUpdaterConfirmState === 'function') clearUpdaterConfirmState();
+        up.classList.remove('open');
+        return true;
+      }
+      return false;
+    }
+    function dismissOpenPopoverOnEscape(activeEl) {
+      if (isTextInputTarget(activeEl)) return false;
+      const cp = document.getElementById('collabPopover');
+      if (selActionBar && selActionBar.classList.contains('open')) {
+        hideSelectionActionBar();
+        return true;
+      }
+      if (lockPopover && lockPopover.classList.contains('open')) {
+        lockPopover.classList.remove('open');
+        return true;
+      }
+      if (cp && cp.classList.contains('open')) {
+        cp.classList.remove('open');
+        return true;
+      }
+      if (gitPopover && gitPopover.classList.contains('open')) {
+        gitPopover.classList.remove('open');
+        return true;
+      }
+      if (closeUpdPopoverIfOpen()) {
+        return true;
+      }
+      if (toolbarMorePopover && toolbarMorePopover.classList.contains('open')) {
+        closeToolbarMorePopover();
+        return true;
+      }
+      return false;
     }
     function stepZhCard(delta) {
       if (!lastFilteredIds.length) return;
@@ -16977,7 +17123,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       };
     }
     if (venueRefsBtn) {
-      venueRefsBtn.onclick = () => openVenueRefsModal();
+      venueRefsBtn.onclick = () => {
+        closeToolbarMorePopover();
+        openVenueRefsModal();
+      };
     }
     if (reviewVenuePill) {
       reviewVenuePill.onclick = () => {
@@ -17119,6 +17268,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
       }
 
+      if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (dismissOpenPopoverOnEscape(document.activeElement)) {
+          e.preventDefault();
+          return;
+        }
+      }
+
       if (isInteractiveTarget(document.activeElement)) {
         return;
       }
@@ -17169,19 +17325,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
         if (e.key === 'Escape') {
-          const cp = document.getElementById('collabPopover');
-          const up = document.getElementById('updPopover');
-          if (selActionBar && selActionBar.classList.contains('open')) {
-            hideSelectionActionBar();
-          } else if (lockPopover && lockPopover.classList.contains('open')) {
-            lockPopover.classList.remove('open');
-          } else if (cp && cp.classList.contains('open')) {
-            cp.classList.remove('open');
-          } else if (gitPopover && gitPopover.classList.contains('open')) {
-            gitPopover.classList.remove('open');
-          } else if (up && up.classList.contains('open')) {
-            up.classList.remove('open');
-          } else if (pickedIds.size > 0) {
+          if (pickedIds.size > 0) {
             clearPickedItems(false);
           }
         }
@@ -17862,14 +18006,32 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       pop.style.overflowY = 'auto';
       pop.style.right = 'auto';
     }
-    if (gitMenuBtn && gitPopover) {
-      gitMenuBtn.onclick = (e) => {
+    if (toolbarMoreBtn && toolbarMorePopover) {
+      toolbarMoreBtn.onclick = (e) => {
         e.stopPropagation();
+        if (gitPopover) gitPopover.classList.remove('open');
         if (lockPopover) lockPopover.classList.remove('open');
         const cp = document.getElementById('collabPopover');
         if (cp) cp.classList.remove('open');
-        const up = document.getElementById('updPopover');
-        if (up) up.classList.remove('open');
+        closeUpdPopoverIfOpen();
+        const opening = !toolbarMorePopover.classList.contains('open');
+        toolbarMorePopover.classList.toggle('open', opening);
+        toolbarMoreBtn.classList.toggle('active', opening);
+        if (opening) {
+          positionPopoverBelow(toolbarMoreBtn, toolbarMorePopover);
+        }
+      };
+      toolbarMorePopover.onclick = (e) => e.stopPropagation();
+      document.addEventListener('click', () => closeToolbarMorePopover());
+    }
+    if (gitMenuBtn && gitPopover) {
+      gitMenuBtn.onclick = (e) => {
+        e.stopPropagation();
+        closeToolbarMorePopover();
+        if (lockPopover) lockPopover.classList.remove('open');
+        const cp = document.getElementById('collabPopover');
+        if (cp) cp.classList.remove('open');
+        closeUpdPopoverIfOpen();
         const opening = !gitPopover.classList.contains('open');
         gitPopover.classList.toggle('open', opening);
         if (opening) {
@@ -17966,11 +18128,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (lockMenuBtn && lockPopover) {
       lockMenuBtn.onclick = (e) => {
         e.stopPropagation();
+        closeToolbarMorePopover();
         if (gitPopover) gitPopover.classList.remove('open');
         const cp = document.getElementById('collabPopover');
         if (cp) cp.classList.remove('open');
-        const up = document.getElementById('updPopover');
-        if (up) up.classList.remove('open');
+        closeUpdPopoverIfOpen();
         lockPopover.classList.toggle('open');
         if (lockPopover.classList.contains('open')) {
           renderLockControls();
@@ -17995,6 +18157,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     };
     zhFilterInput.addEventListener('input', () => renderZhPane(false));
     document.getElementById('reloadBtn').onclick = () => {
+      closeToolbarMorePopover();
       fileSwitchEpoch += 1;
       if (metaAbortCtrl) metaAbortCtrl.abort();
       if (zhAbortCtrl) zhAbortCtrl.abort();
@@ -18008,10 +18171,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       showToast('已刷新 PDF 与右侧面板');
     };
-    document.getElementById('searchBtn').onclick = runSearch;
+    document.getElementById('searchBtn').onclick = () => {
+      runSearch();
+      if (searchInput && searchInput.value.trim()) closeToolbarMorePopover();
+    };
     searchInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') runSearch();
-      if (e.key === 'Escape') { searchInput.value = ''; runSearch(); }
+      if (e.key === 'Enter') {
+        runSearch();
+        if (searchInput.value.trim()) closeToolbarMorePopover();
+      }
+      if (e.key === 'Escape') {
+        if (searchInput.value) {
+          searchInput.value = '';
+          runSearch();
+        } else {
+          closeToolbarMorePopover();
+          searchInput.blur();
+        }
+      }
     });
     viewer.addEventListener('scroll', updateCurrentPageOnScroll, { passive: true });
     window.addEventListener('resize', () => {
@@ -18022,6 +18199,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       if (gitPopover && gitPopover.classList.contains('open')) positionPopoverBelow(gitMenuBtn, gitPopover);
       if (lockPopover && lockPopover.classList.contains('open')) positionPopoverBelow(lockMenuBtn, lockPopover);
+      if (toolbarMorePopover && toolbarMoreBtn && toolbarMorePopover.classList.contains('open')) positionPopoverBelow(toolbarMoreBtn, toolbarMorePopover);
       const cp = document.getElementById('collabPopover');
       const cb = document.getElementById('collabMenuBtn');
       if (cp && cb && cp.classList.contains('open')) positionPopoverBelow(cb, cp);
@@ -20379,10 +20557,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (collabMenuBtn && collabPopover) {
       collabMenuBtn.onclick = (e) => {
         e.stopPropagation();
+        closeToolbarMorePopover();
         if (gitPopover) gitPopover.classList.remove('open');
         if (lockPopover) lockPopover.classList.remove('open');
-        const up = document.getElementById('updPopover');
-        if (up) up.classList.remove('open');
+        closeUpdPopoverIfOpen();
         const opening = !collabPopover.classList.contains('open');
         collabPopover.classList.toggle('open', opening);
         if (opening) {
@@ -21595,6 +21773,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (updMenuBtn && updPopover) {
       updMenuBtn.onclick = (e) => {
         e.stopPropagation();
+        closeToolbarMorePopover();
         if (gitPopover) gitPopover.classList.remove('open');
         if (lockPopover) lockPopover.classList.remove('open');
         const cp = document.getElementById('collabPopover');

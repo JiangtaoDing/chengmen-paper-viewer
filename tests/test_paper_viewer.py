@@ -2449,9 +2449,11 @@ class TestMultiParagraphComposerAndShortcuts(unittest.TestCase):
             'id="texPaneHost"',
             'id="splitterTex"',
             'id="exitTriColBtn"',
-            ".split-container.tri-col > #texPaneHost { order: 1; }",
+            ".split-container.tri-col > #viewer { order: 1;",
+            ".split-container.tri-col > #splitter { order: 2;",
             ".split-container.tri-col > #zhPane { order: 3;",
-            ".split-container.tri-col > #viewer { order: 5;",
+            ".split-container.tri-col > #splitterTex { order: 4;",
+            ".split-container.tri-col > #texPaneHost { order: 5; }",
             "function isTexPaneVisible()",
             "function isZhPaneVisible()",
             "paper_tri_widths",
@@ -4224,6 +4226,189 @@ async function triggerPostUpdateReload() {{ reloadCalls += 1; }}
             res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 0, f"v1.0.7 updater UI harness failed:\n{res.stderr}\n{res.stdout}")
             self.assertIn("V107_UPDATER_UI_OK", res.stdout)
+
+    def test_v108_toolbar_more_popover_and_tri_col_pdf_zh_tex_order(self):
+        """v1.0.8: low-frequency toolbar items fold into #toolbarMorePopover and tri-col order is PDF | 中文对照 | LaTeX 源码."""
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+
+        # 1. Verify opaque popover styling and three-column left-to-right order: PDF (1) | 中文对照 (3) | LaTeX 源码 (5)
+        for marker in (
+            ".toolbar-more-popover {",
+            "background: var(--cm-popover-bg, #252830);",
+            ".split-container.tri-col > #viewer { order: 1; min-width: 210px; }",
+            ".split-container.tri-col > #splitter { order: 2; width: 5px; height: auto; cursor: col-resize; }",
+            ".split-container.tri-col > #zhPane { order: 3; min-width: 200px; }",
+            ".split-container.tri-col > #splitterTex { order: 4; width: 5px; height: auto; cursor: col-resize; }",
+            ".split-container.tri-col > #texPaneHost { order: 5; }",
+            'title="三栏并列同时查看：论文 PDF | 中文对照 | LaTeX 源码 (Alt+3)"',
+            'title="三栏并列：论文 PDF | 中文对照 | LaTeX 源码 (Alt+3)"',
+            'title="拖动调整中文对照与 LaTeX 源码宽度"',
+            "function closeToolbarMorePopover()",
+            "function computeTriColWidths(",
+        ):
+            self.assertIn(marker, html, f"Missing expected v1.0.8 marker: {marker}")
+
+        # 2. Verify #toolbarMorePopover resides inside .toolbar and contains all folded controls without duplicate IDs
+        tb_start = html.index('<div class="toolbar">')
+        tb_end = html.index('<div id="authorLegendBar"', tb_start)
+        toolbar_html = html[tb_start:tb_end]
+        more_start = toolbar_html.index('<div id="toolbarMorePopover" class="toolbar-more-popover">')
+        main_bar_html = toolbar_html[:more_start]
+        more_popover_html = toolbar_html[more_start:]
+
+        for primary_id in (
+            "fileSelect", "openPaperPickerBtn", "prevBtn", "pageInput", "nextBtn",
+            "zoomOutBtn", "zoomLabel", "zoomInBtn", "fitBtn", "triColBtn",
+            "collabMenuBtn", "gitMenuBtn", "updMenuBtn", "toolbarMoreBtn",
+        ):
+            self.assertIn(f'id="{primary_id}"', main_bar_html, f"Primary control #{primary_id} missing from main toolbar")
+            self.assertEqual(html.count(f'id="{primary_id}"'), 1, f"Duplicate id={primary_id} detected")
+
+        for folded_id in (
+            "searchInput", "searchBtn", "zhToggleBtn", "texToggleBtn", "splitDirBtn",
+            "openTexBtn", "backJumpBtn", "panModeBtn", "pdfLockMarkBtn",
+            "authorColorBtn", "venueRefsBtn", "liveDot", "updatedAt", "reloadBtn",
+        ):
+            self.assertIn(f'id="{folded_id}"', more_popover_html, f"Folded control #{folded_id} missing from #toolbarMorePopover")
+            self.assertNotIn(f'id="{folded_id}"', main_bar_html, f"Folded control #{folded_id} leaked onto main toolbar")
+            self.assertEqual(html.count(f'id="{folded_id}"'), 1, f"Duplicate id={folded_id} detected")
+
+        # 3. Verify JS syntax & real Node execution of computeTriColWidths for PDF | 中文对照 | LaTeX 源码
+        node_bin = shutil.which("node")
+        if node_bin:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+            self.assertTrue(scripts)
+            with tempfile.TemporaryDirectory() as tmp:
+                for idx, js_src in enumerate(scripts):
+                    js_file = Path(tmp) / f"v108_check_{idx}.js"
+                    js_file.write_text(js_src, encoding="utf-8")
+                    chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(chk.returncode, 0, f"JS syntax error:\n{chk.stderr}")
+
+            def extract_fn(header: str) -> str:
+                s = html.index(header)
+                b = html.index(") {", s) + 2
+                d = 0
+                e = b
+                for idx in range(b, len(html)):
+                    if html[idx] == "{":
+                        d += 1
+                    elif html[idx] == "}":
+                        d -= 1
+                        if d == 0:
+                            e = idx + 1
+                            break
+                return html[s:e]
+
+            fn_tri = extract_fn("function computeTriColWidths(")
+            fn_text_input = extract_fn("function isTextInputTarget(")
+            fn_close_more = extract_fn("function closeToolbarMorePopover(")
+            fn_close_upd = extract_fn("function closeUpdPopoverIfOpen(")
+            fn_dismiss_esc = extract_fn("function dismissOpenPopoverOnEscape(")
+            harness = f"""
+{fn_tri}
+const approx = (a, b, eps = 0.05) => Math.abs(a - b) <= eps;
+const assertSum100 = (arr, label) => {{
+  const s = arr[0] + arr[1] + arr[2];
+  if (!approx(s, 100, 0.05)) throw new Error(`${{label}}: sum=${{s}} arr=${{JSON.stringify(arr)}}`);
+}};
+
+// Initial widths: [tex=34, zh=28, pdf=38]; container rect [0..1010] => w=1000, minPct=18
+// 1. Drag #splitter ('main', between left PDF & middle zh) right to x=450 -> PDF grows to 45, zh shrinks to 21, tex stays 34
+let r = computeTriColWidths('main', 450, 0, 1010, 1010, [34, 28, 38]);
+assertSum100(r, 'main-right');
+if (!approx(r[0], 34) || !approx(r[1], 21) || !approx(r[2], 45)) throw new Error('main-right mismatch: ' + JSON.stringify(r));
+
+// 2. Drag #splitter ('main') far left to x=50 -> PDF clamps to minPct=18, zh grows to 48, tex stays 34
+r = computeTriColWidths('main', 50, 0, 1010, 1010, [34, 28, 38]);
+assertSum100(r, 'main-left-clamp');
+if (!approx(r[0], 34) || !approx(r[1], 48) || !approx(r[2], 18)) throw new Error('main-left-clamp mismatch: ' + JSON.stringify(r));
+
+// 3. Drag #splitterTex ('tex', between middle zh & right LaTeX) left to x=610 -> right LaTeX grows to 40, zh shrinks to 22, left PDF stays 38
+r = computeTriColWidths('tex', 610, 0, 1010, 1010, [34, 28, 38]);
+assertSum100(r, 'tex-left');
+if (!approx(r[0], 40) || !approx(r[1], 22) || !approx(r[2], 38)) throw new Error('tex-left mismatch: ' + JSON.stringify(r));
+
+// 4. Drag #splitterTex ('tex') right to x=760 -> right LaTeX shrinks to 25, zh grows to 37, left PDF stays 38
+r = computeTriColWidths('tex', 760, 0, 1010, 1010, [34, 28, 38]);
+assertSum100(r, 'tex-right');
+if (!approx(r[0], 25) || !approx(r[1], 37) || !approx(r[2], 38)) throw new Error('tex-right mismatch: ' + JSON.stringify(r));
+
+// 5. Drag #splitterTex ('tex') far left to x=100 -> LaTeX clamps to 100 - 38 - 18 = 44, zh clamps to 18, PDF stays 38
+r = computeTriColWidths('tex', 100, 0, 1010, 1010, [34, 28, 38]);
+assertSum100(r, 'tex-max-clamp');
+if (!approx(r[0], 44) || !approx(r[1], 18) || !approx(r[2], 38)) throw new Error('tex-max-clamp mismatch: ' + JSON.stringify(r));
+
+// 6. Narrow viewport (width=610 => w=600, minPct=26.67) with oversized saved PDF=55 still sums to 100 and respects minPct
+r = computeTriColWidths('tex', 400, 0, 610, 610, [25, 20, 55]);
+assertSum100(r, 'narrow-oversized-pdf');
+if (r.some(v => v < 26.6)) throw new Error('narrow-oversized-pdf minPct violated: ' + JSON.stringify(r));
+
+// 7. Narrow viewport (width=610, minPct=26.67) with undersized saved PDF=18 ('tex') and undersized saved TeX=18 ('main')
+r = computeTriColWidths('tex', 100, 0, 610, 610, [40, 42, 18]);
+assertSum100(r, 'narrow-undersized-pdf');
+if (r.some(v => v < 26.6)) throw new Error('narrow-undersized-pdf minPct violated: ' + JSON.stringify(r));
+
+r = computeTriColWidths('main', 500, 0, 610, 610, [18, 42, 40]);
+assertSum100(r, 'narrow-undersized-tex');
+if (r.some(v => v < 26.6)) throw new Error('narrow-undersized-tex minPct violated: ' + JSON.stringify(r));
+
+// 8. Escape dismissal works when focus is on BUTTON (e.g. clicking #toolbarMoreBtn or #updMenuBtn) and yields to INPUT
+const makeClassList = (initial = []) => {{
+  const set = new Set(initial);
+  return {{
+    contains: (c) => set.has(c),
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+  }};
+}};
+const selActionBar = {{ classList: makeClassList() }};
+const lockPopover = {{ classList: makeClassList() }};
+const gitPopover = {{ classList: makeClassList() }};
+const collabPopover = {{ classList: makeClassList() }};
+const updPopover = {{ classList: makeClassList() }};
+const toolbarMorePopover = {{ classList: makeClassList(['open']) }};
+const toolbarMoreBtn = {{ classList: makeClassList(['active']) }};
+let clearUpdCalls = 0;
+function clearUpdaterConfirmState() {{ clearUpdCalls += 1; }}
+function hideSelectionActionBar() {{ selActionBar.classList.remove('open'); }}
+const document = {{
+  getElementById: (id) => (id === 'collabPopover' ? collabPopover : (id === 'updPopover' ? updPopover : null)),
+}};
+
+{fn_text_input}
+{fn_close_more}
+{fn_close_upd}
+{fn_dismiss_esc}
+
+// Input focused -> must NOT hijack Escape (searchInput handles its own Escape)
+if (dismissOpenPopoverOnEscape({{ tagName: 'INPUT' }}) !== false) {{
+  throw new Error('Escape must not hijack focused INPUT');
+}}
+if (!toolbarMorePopover.classList.contains('open')) {{
+  throw new Error('toolbarMorePopover should remain open when INPUT focused');
+}}
+// Button focused -> MUST dismiss toolbarMorePopover and deactivate toolbarMoreBtn
+if (dismissOpenPopoverOnEscape({{ tagName: 'BUTTON' }}) !== true) {{
+  throw new Error('Escape must dismiss toolbarMorePopover when BUTTON is focused');
+}}
+if (toolbarMorePopover.classList.contains('open') || toolbarMoreBtn.classList.contains('active')) {{
+  throw new Error('toolbarMorePopover or toolbarMoreBtn still active after Escape');
+}}
+// Open updPopover with BUTTON focused -> MUST dismiss and reset updater 2-step confirmation
+updPopover.classList.add('open');
+if (dismissOpenPopoverOnEscape({{ tagName: 'BUTTON' }}) !== true) {{
+  throw new Error('Escape must dismiss updPopover when BUTTON is focused');
+}}
+if (updPopover.classList.contains('open') || clearUpdCalls !== 1) {{
+  throw new Error('updPopover not closed or clearUpdaterConfirmState not called: ' + clearUpdCalls);
+}}
+
+console.log('V108_TRI_COL_DRAG_OK');
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"v1.0.8 tri-col drag harness failed:\n{res.stderr}\n{res.stdout}")
+            self.assertIn("V108_TRI_COL_DRAG_OK", res.stdout)
 
 
 if __name__ == "__main__":
