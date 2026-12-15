@@ -46,6 +46,31 @@ const PAPER_COLLAB_PY = join(PLUGIN_ROOT, 'paper_collab.py');
 const VENUE_REFS_PY = join(PLUGIN_ROOT, 'venue_refs.py');
 const PAPER_UPDATER_PY = join(PLUGIN_ROOT, 'paper_updater.py');
 const COLLAB_BRIDGE_JS = join(__dirname, 'collab_bridge.js');
+const SERVER_HASH_FILES = [
+  'server.mjs',
+  'collab_engine.mjs',
+  'ws_lite.mjs',
+  'rooms.mjs',
+  'sandbox_compiler.mjs',
+];
+
+export function computeServerCodeHash() {
+  const h = createHash('sha256');
+  for (const fn of SERVER_HASH_FILES) {
+    const fp = join(__dirname, fn);
+    h.update(fn);
+    h.update('\0');
+    try {
+      h.update(readFileSync(fp));
+    } catch {
+      h.update('missing');
+    }
+    h.update('\0');
+  }
+  return h.digest('hex').slice(0, 12);
+}
+
+const SERVER_CODE_HASH = computeServerCodeHash();
 
 function escapeHtml(raw) {
   return String(raw ?? '')
@@ -382,6 +407,12 @@ export async function startCollabServer({
   adminToken = process.env.CHENGMEN_ADMIN_TOKEN || randomBytes(20).toString('hex'),
   pythonExe = resolvePythonExe(),
   heartbeatMs = 25000,
+  relayPresenceIdleMs = 30_000,
+  relaySessionTtlMs = 180_000,
+  relayReaperIntervalMs = 5_000,
+  staleRelayEvictMs = 8_000,
+  staleHiddenRelayEvictMs = 28_000,
+  wsProbeTimeoutMs = 4_000,
   quiet = false,
 } = {}) {
   const absDataDir = resolve(dataDir);
@@ -389,16 +420,29 @@ export async function startCollabServer({
 
   const registry = new RoomRegistry(absDataDir);
   const engines = new Map(); // roomId -> RoomCollabEngine
-  const relayClients = new Map(); // clientId -> { room, role, engine, client, ws, queue, lastSeen }
+  const relayClients = new Map(); // clientId -> { room, role, engine, client, ws, queue, lastSeen, hidden }
+  const wsProbeTimers = new Map(); // clientId -> Timeout
   const compileScheduler = new CompileScheduler({ maxConcurrent: maxConcurrentCompiles });
   const worker = new PythonMcpWorker({ pythonExe, dataDir: join(absDataDir, 'worker_data') });
 
-  // 180s: tolerates Chromium/Electron background tab throttling (60s+ timers) while
-  // tabId eviction + pagehide disconnect + hostKey dedup prevent stale ghost chips.
-  const RELAY_SESSION_TTL_MS = 180_000;
+  // Two-tier relay lifecycle:
+  //   - Presence hides silent relay sessions after 30s so closed tabs vanish rapidly.
+  //   - Underlying relay session remains resumable up to 180s to tolerate throttled Chromium background tabs.
+  //   - On reconnect from same device/host, foreground tabs (polling <=2.2s) evict after 8s,
+  //     while hidden background tabs (20s keepalive) or legacy clients evict only after 28s.
+  const RELAY_PRESENCE_IDLE_MS = Number.isFinite(Number(relayPresenceIdleMs)) ? Math.max(50, Number(relayPresenceIdleMs)) : 30_000;
+  const RELAY_SESSION_TTL_MS = Number.isFinite(Number(relaySessionTtlMs)) ? Math.max(RELAY_PRESENCE_IDLE_MS, Number(relaySessionTtlMs)) : 180_000;
+  const RELAY_REAPER_INTERVAL_MS = Number.isFinite(Number(relayReaperIntervalMs)) ? Math.max(25, Number(relayReaperIntervalMs)) : 5_000;
+  const STALE_RELAY_EVICT_MS = Number.isFinite(Number(staleRelayEvictMs)) ? Math.max(0, Number(staleRelayEvictMs)) : 8_000;
+  const STALE_HIDDEN_RELAY_EVICT_MS = Number.isFinite(Number(staleHiddenRelayEvictMs))
+    ? Math.max(STALE_RELAY_EVICT_MS, Number(staleHiddenRelayEvictMs))
+    : Math.max(STALE_RELAY_EVICT_MS, 28_000);
+  const WS_PROBE_TIMEOUT_MS = Number.isFinite(Number(wsProbeTimeoutMs)) ? Math.max(50, Number(wsProbeTimeoutMs)) : 4_000;
   const hostKeySalt = randomBytes(16).toString('hex');
   function normalizeRemoteIp(rawAddr) {
     let ip = String(rawAddr || '').trim().toLowerCase();
+    const zoneIdx = ip.indexOf('%');
+    if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
     if (ip.startsWith('::ffff:')) ip = ip.slice(7);
     if (ip === '::1' || ip === '0:0:0:0:0:0:0:1') return '127.0.0.1';
     return ip;
@@ -408,23 +452,95 @@ export async function startCollabServer({
     if (!ip) return '';
     const localIps = new Set(['127.0.0.1', 'localhost']);
     try {
-      for (const entry of detectLanAddresses()) {
-        if (entry && entry.ip) localIps.add(entry.ip);
+      const ifaces = networkInterfaces();
+      for (const addrs of Object.values(ifaces)) {
+        for (const info of addrs || []) {
+          if (info && info.address) {
+            localIps.add(normalizeRemoteIp(info.address));
+          }
+        }
       }
     } catch {}
     if (localIps.has(ip)) return 'host-local';
     return 'net_' + createHash('sha256').update(`${hostKeySalt}|${targetRoomId}|${ip}`).digest('hex').slice(0, 12);
   }
+  function probeWsClientLiveness(engine, candidate, { deferSyncBroadcast = false } = {}) {
+    if (!candidate || !candidate.ws || typeof candidate.ws.ping !== 'function') return;
+    const cid = candidate.clientId;
+    if (wsProbeTimers.has(cid)) return;
+    const ws = candidate.ws;
+    let settled = false;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      const t = wsProbeTimers.get(cid);
+      if (t) {
+        clearTimeout(t);
+        wsProbeTimers.delete(cid);
+      }
+      if (typeof ws.off === 'function') {
+        ws.off('pong', onAlive);
+        ws.off('message', onAlive);
+        ws.off('close', cleanup);
+      } else if (typeof ws.removeListener === 'function') {
+        ws.removeListener('pong', onAlive);
+        ws.removeListener('message', onAlive);
+        ws.removeListener('close', cleanup);
+      }
+    };
+    const evictBroken = (broadcastNow) => {
+      cleanup();
+      try {
+        if (typeof ws.terminate === 'function') ws.terminate();
+        else if (typeof ws.close === 'function') ws.close(4000, 'liveness probe timeout');
+      } catch {}
+      if (engine.clients.has(cid)) {
+        engine.removeClient(cid);
+        if (broadcastNow) {
+          engine.broadcast({ type: 'presence', members: engine.listPresence() });
+        }
+      }
+    };
+    const onAlive = () => cleanup();
+    ws.on('pong', onAlive);
+    ws.on('message', onAlive);
+    ws.on('close', cleanup);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      evictBroken(true);
+    }, WS_PROBE_TIMEOUT_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    wsProbeTimers.set(cid, timer);
+    try {
+      const ok = ws.ping('probe');
+      if (ok === false) {
+        evictBroken(!deferSyncBroadcast);
+      }
+    } catch {
+      evictBroken(!deferSyncBroadcast);
+    }
+  }
   const relayReaper = setInterval(() => {
-    const cutoff = Date.now() - RELAY_SESSION_TTL_MS;
-    for (const [cid, entry] of relayClients.entries()) {
-      if (entry.lastSeen < cutoff) {
+    const nowMs = Date.now();
+    const hardCutoff = nowMs - RELAY_SESSION_TTL_MS;
+    const idleCutoff = nowMs - RELAY_PRESENCE_IDLE_MS;
+    const dirtyEngines = new Set();
+    for (const [cid, entry] of Array.from(relayClients.entries())) {
+      if (entry.lastSeen < hardCutoff) {
+        const wasVisible = !entry.client?.presenceHidden;
         relayClients.delete(cid);
         entry.engine.removeClient(cid);
-        entry.engine.broadcast({ type: 'presence', members: entry.engine.listPresence() });
+        if (wasVisible) dirtyEngines.add(entry.engine);
+      } else if (entry.lastSeen < idleCutoff) {
+        if (entry.engine.setClientPresenceHidden(cid, true)) {
+          dirtyEngines.add(entry.engine);
+        }
       }
     }
-  }, 15_000);
+    for (const eng of dirtyEngines) {
+      eng.broadcast({ type: 'presence', members: eng.listPresence() });
+    }
+  }, RELAY_REAPER_INTERVAL_MS);
   if (typeof relayReaper.unref === 'function') relayReaper.unref();
 
   function dispatchCollabMsg({ room, role, engine, client, ws, msg }) {
@@ -486,6 +602,7 @@ export async function startCollabServer({
           return;
         }
         ws.send({ type: 'ack', file: resObj.relPath, rev: resObj.rev, seq: msg.seq ?? null });
+        engine.touchClientSeen(clientId, { active: true });
         if (!resObj.noop) {
           engine.broadcast(
             {
@@ -661,7 +778,8 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '0.9.2',
+        version: '1.0.9',
+        serverCodeHash: SERVER_CODE_HASH,
         sandboxMode,
         roomCount: registry.rooms.size,
         primaryIp: lanIps[0]?.ip || '127.0.0.1',
@@ -676,7 +794,7 @@ export async function startCollabServer({
       const body = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>Chengmen Collab Server</title>` +
         `<style>body{font-family:system-ui,sans-serif;background:#181a20;color:#eaecef;max-width:720px;margin:48px auto;padding:0 20px;line-height:1.6}` +
         `code{background:#262a34;padding:2px 6px;border-radius:4px;color:#7cb7ff}.card{background:#22252d;border:1px solid #363b47;border-radius:10px;padding:18px;margin-top:16px}</style></head>` +
-        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v0.9.2)</h1>` +
+        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v1.0.9)</h1>` +
         `<div class="card"><div>当前在线论文房间数：<strong>${roomsSummary.length}</strong> · 编译沙箱模式：<code>${sandboxMode}</code></div>` +
         `<p style="color:#98a0ad;margin-bottom:0">请使用房主分享的带权限邀请链接 <code>/r/&lt;roomId&gt;?token=&lt;role_token&gt;</code> 访问对应论文协同空间。</p></div></body></html>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -863,10 +981,23 @@ export async function startCollabServer({
             const user = String(data.user || '').trim() || `User-${randomBytes(2).toString('hex')}`;
             const tabId = String(data.tabId || '').trim().slice(0, 64);
             const deviceId = String(data.deviceId || '').trim().slice(0, 64);
-            if (tabId) {
-              for (const evictedCid of engine.evictClientsByTabId(tabId)) {
-                relayClients.delete(evictedCid);
-              }
+            const hostKey = computeClientHostKey(req, room.roomId);
+            const initialHidden = typeof data.hidden === 'boolean' ? data.hidden : undefined;
+            const { evictedIds, wsProbeClients } = engine.evictStaleClientsOnReconnect({
+              tabId,
+              deviceId,
+              hostKey,
+              user,
+              role,
+              staleRelayMs: STALE_RELAY_EVICT_MS,
+              staleHiddenRelayMs: STALE_HIDDEN_RELAY_EVICT_MS,
+              relayLookup: relayClients,
+            });
+            for (const evictedCid of evictedIds) {
+              relayClients.delete(evictedCid);
+            }
+            for (const cand of wsProbeClients) {
+              probeWsClientLiveness(engine, cand, { deferSyncBroadcast: true });
             }
             const clientId = `rly_${randomBytes(6).toString('hex')}`;
             const queue = [];
@@ -879,9 +1010,8 @@ export async function startCollabServer({
               },
               close() {},
             };
-            const hostKey = computeClientHostKey(req, room.roomId);
             const client = engine.addClient({ clientId, user, role, ws: virtualWs, tabId, deviceId, hostKey });
-            const entry = { room, role, engine, client, ws: virtualWs, queue, lastSeen: Date.now() };
+            const entry = { room, role, engine, client, ws: virtualWs, queue, lastSeen: Date.now(), hidden: initialHidden };
             relayClients.set(clientId, entry);
             virtualWs.send({
               type: 'welcome',
@@ -909,29 +1039,45 @@ export async function startCollabServer({
             sendJson(res, 404, { ok: false, expired: true, error: 'Relay session expired; please reconnect' });
             return;
           }
-          entry.lastSeen = Date.now();
+
+          if (action === 'disconnect') {
+            const wasVisible = !entry.client?.presenceHidden;
+            relayClients.delete(clientId);
+            engine.removeClient(clientId);
+            if (wasVisible) {
+              engine.broadcast({ type: 'presence', members: engine.listPresence() });
+            }
+            sendJson(res, 200, { ok: true });
+            return;
+          }
 
           if (action === 'poll') {
+            entry.lastSeen = Date.now();
+            if (typeof data.hidden === 'boolean') entry.hidden = data.hidden;
+            const unhidPresence = entry.engine.touchClientSeen(clientId);
+            if (unhidPresence) {
+              entry.engine.broadcast({ type: 'presence', members: entry.engine.listPresence() });
+            }
             const messages = entry.queue.splice(0, entry.queue.length);
             sendJson(res, 200, { ok: true, messages });
             return;
           }
           if (action === 'send') {
+            entry.lastSeen = Date.now();
+            if (typeof data.hidden === 'boolean') entry.hidden = data.hidden;
             const msgs = Array.isArray(data.messages) ? data.messages : (data.msg ? [data.msg] : []);
+            const willBroadcastCursor = msgs.some((m) => m && typeof m === 'object' && m.type === 'cursor');
+            const unhidPresence = entry.engine.touchClientSeen(clientId);
             for (const m of msgs) {
               if (m && typeof m === 'object') {
                 dispatchCollabMsg({ room, role, engine, client: entry.client, ws: entry.ws, msg: m });
               }
             }
+            if (unhidPresence && !willBroadcastCursor) {
+              entry.engine.broadcast({ type: 'presence', members: entry.engine.listPresence() });
+            }
             const outMsgs = entry.queue.splice(0, entry.queue.length);
             sendJson(res, 200, { ok: true, messages: outMsgs });
-            return;
-          }
-          if (action === 'disconnect') {
-            relayClients.delete(clientId);
-            engine.removeClient(clientId);
-            engine.broadcast({ type: 'presence', members: engine.listPresence() });
-            sendJson(res, 200, { ok: true });
             return;
           }
           sendJson(res, 400, { ok: false, error: `Unknown relay action: ${action}` });
@@ -1724,10 +1870,21 @@ export async function startCollabServer({
     onConnection(ws, _req, ctx) {
       const { room, role, user, tabId, deviceId, hostKey, origin } = ctx;
       const engine = getOrCreateEngine(room);
-      if (tabId) {
-        for (const evictedCid of engine.evictClientsByTabId(tabId)) {
-          relayClients.delete(evictedCid);
-        }
+      const { evictedIds, wsProbeClients } = engine.evictStaleClientsOnReconnect({
+        tabId,
+        deviceId,
+        hostKey,
+        user,
+        role,
+        staleRelayMs: STALE_RELAY_EVICT_MS,
+        staleHiddenRelayMs: STALE_HIDDEN_RELAY_EVICT_MS,
+        relayLookup: relayClients,
+      });
+      for (const evictedCid of evictedIds) {
+        relayClients.delete(evictedCid);
+      }
+      for (const cand of wsProbeClients) {
+        probeWsClientLiveness(engine, cand, { deferSyncBroadcast: true });
       }
       const clientId = `cli_${randomBytes(6).toString('hex')}`;
       const client = engine.addClient({ clientId, user, role, ws, tabId, deviceId, hostKey });
@@ -1815,6 +1972,7 @@ export async function startCollabServer({
       host,
       port: actualPort,
       sandboxMode,
+      serverCodeHash: SERVER_CODE_HASH,
       adminToken,
       primaryIp,
       lanIps,
@@ -1869,10 +2027,16 @@ export async function startCollabServer({
       parentWatchTimer = null;
     }
     clearInterval(relayReaper);
+    for (const t of wsProbeTimers.values()) clearTimeout(t);
+    wsProbeTimers.clear();
     relayClients.clear();
     for (const eng of engines.values()) eng.flushAll();
     wss.closeAll();
-    await new Promise((r) => httpServer.close(() => r()));
+    const closeP = new Promise((r) => httpServer.close(() => r()));
+    if (typeof httpServer.closeAllConnections === 'function') {
+      try { httpServer.closeAllConnections(); } catch {}
+    }
+    await closeP;
     worker.close();
   }
 
@@ -1884,6 +2048,7 @@ export async function startCollabServer({
     primaryIp,
     lanIps,
     adminToken,
+    serverCodeHash: SERVER_CODE_HASH,
     registry,
     engines,
     relayClients,

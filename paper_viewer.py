@@ -18311,6 +18311,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           loadZh(true);
         }
         rescueCollabConnectionNow();
+      } else if (
+        typeof collabState !== 'undefined'
+        && collabState
+        && collabState.connected
+        && collabState.transport === 'relay'
+        && typeof collabState.relayWakePoll === 'function'
+      ) {
+        // Immediately notify server of hidden=true transition before entering 20s background keepalive
+        collabState.relayWakePoll();
       }
     });
     window.addEventListener('online', () => {
@@ -18514,71 +18523,161 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function dedupeCollabMembers(rawMembers) {
       const members = Array.isArray(rawMembers) ? rawMembers : [];
-      const groups = new Map();
       const myNormUser = String(collabState.user || '').trim().toLowerCase();
       const myHostKey = String(collabState.hostKey || '').trim();
       const myRole = String(collabState.role || '').trim().toLowerCase();
+      const roleRank = (r) => ({ owner: 4, editor: 3, commenter: 2, viewer: 1 }[String(r || '').trim().toLowerCase()] || 0);
+
+      // Identity-based clustering (Union-Find via alias map):
+      // - Named users merge by username regardless of role/tabs.
+      // - Generic nicknames on the host machine (role=owner OR hostKey=host-local) collapse into 1 local owner chip.
+      // - Generic remote teammates merge whenever they share EITHER deviceId OR hostKey (handles WiFi/Tailscale/IPv6 switches and multi-role tabs without merging distinct LAN teammates).
+      const groups = [];
+      const aliasToGroup = new Map();
+      let seqIdx = 0;
+
+      const pickBetterCursor = (target, cand, candIsDirectMe, candSeq) => {
+        const candAct = Number(cand._bestActivityAt !== undefined ? cand._bestActivityAt : cand.lastActivityAt) || 0;
+        const curAct = Number(target._bestActivityAt) || 0;
+        const candHasFile = Boolean(cand.file);
+        const curHasFile = Boolean(target.file);
+        const curIsDirectMe = Boolean(target._isDirectMe);
+
+        // Always keep direct self's live metadata when it has a file (or target has none)
+        if (candIsDirectMe && (candHasFile || !curHasFile)) {
+          return true;
+        }
+        if (curIsDirectMe && curHasFile && !candIsDirectMe) {
+          return false;
+        }
+        if (!curHasFile && candHasFile) return true;
+        if (curHasFile && !candHasFile) return false;
+        // Both have files (or neither): prefer the most recently active window!
+        if (candAct !== curAct) return candAct > curAct;
+        // Same timestamp (e.g. older server without lastActivityAt): prefer same-file or newer connection
+        if (collabState.file && target.file !== collabState.file && cand.file === collabState.file) return true;
+        if (collabState.file && target.file === collabState.file && cand.file !== collabState.file) return false;
+        return candSeq >= (target._bestSeq || 0);
+      };
+
+      const mergeGroupInto = (dst, src) => {
+        if (dst === src || src._merged) return dst;
+        src._merged = true;
+        dst.connections += src.connections;
+        for (const f of src.files) {
+          if (f && !dst.files.includes(f)) dst.files.push(f);
+        }
+        if (src.isMe) dst.isMe = true;
+        if (roleRank(src.role) > roleRank(dst.role)) dst.role = src.role;
+        const srcAct = Number(src._bestActivityAt !== undefined ? src._bestActivityAt : src.lastActivityAt) || 0;
+        const srcSeq = src._bestSeq || 0;
+        if (pickBetterCursor(dst, src, Boolean(src._isDirectMe), srcSeq)) {
+          dst.clientId = src.clientId;
+          dst.file = src.file || dst.file;
+          dst.line = src.line || dst.line;
+          dst.mode = src.mode || dst.mode;
+          dst.color = src.color || dst.color;
+          dst.lastActivityAt = srcAct;
+          dst._bestActivityAt = srcAct;
+          dst._bestSeq = srcSeq;
+          dst._isDirectMe = Boolean(src._isDirectMe);
+        }
+        for (const [k, g] of aliasToGroup.entries()) {
+          if (g === src) aliasToGroup.set(k, dst);
+        }
+        return dst;
+      };
+
       for (const m of members) {
         if (!m || typeof m !== 'object') continue;
+        seqIdx += 1;
         const userName = String(m.user || 'User').trim() || 'User';
         const normUser = userName.toLowerCase();
         const devId = String(m.deviceId || '').trim();
         const hostKey = String(m.hostKey || '').trim();
         const role = String(m.role || '').trim().toLowerCase();
         const generic = isGenericCollabNick(userName);
-        let key;
-        if (!generic) {
-          key = `u:${normUser}|r:${role}`;
-        } else if (role === 'owner') {
-          // A room has a single host owner; collapse Sidecar + sandboxed MCP App iframes + local browser into 1 owner chip
-          key = `owner|u:${normUser}`;
-        } else if (hostKey) {
-          // Same machine with default nickname collapses into 1 chip; distinct LAN teammates stay separate
-          key = `host:${hostKey}|r:${role}|u:${normUser}`;
-        } else if (devId) {
-          key = `dev:${devId}|r:${role}|u:${normUser}`;
-        } else {
-          key = `cid:${m.clientId || Math.random()}`;
-        }
+
         const isDirectMe = Boolean(collabState.clientId && m.clientId === collabState.clientId);
+        const isLocalHostEntry = Boolean(role === 'owner' || hostKey === 'host-local');
         const isSameOwnerMe = Boolean(
-          generic && role === 'owner' && myRole === 'owner' && (!myNormUser || normUser === myNormUser)
+          generic && isLocalHostEntry && (myRole === 'owner' || myHostKey === 'host-local') && (!myNormUser || normUser === myNormUser)
         );
         const isSameHostMe = Boolean(
-          hostKey && myHostKey && hostKey === myHostKey && role === myRole && (!myNormUser || normUser === myNormUser)
+          hostKey && myHostKey && hostKey === myHostKey && (!myNormUser || normUser === myNormUser)
         );
         const isSameDeviceMe = Boolean(
           devId && devId === COLLAB_DEVICE_ID && (!myNormUser || normUser === myNormUser)
         );
-        const existing = groups.get(key);
-        if (!existing) {
-          groups.set(key, {
-            ...m,
-            user: userName,
-            isMe: isDirectMe || isSameOwnerMe || isSameHostMe || isSameDeviceMe,
-            connections: 1,
-            files: m.file ? [m.file] : [],
-          });
+        const isMe = isDirectMe || isSameOwnerMe || isSameHostMe || isSameDeviceMe;
+
+        const keys = [];
+        if (!generic) {
+          keys.push(`u:${normUser}`);
+        } else if (isLocalHostEntry || (isMe && myRole === 'owner')) {
+          keys.push(`local-owner|u:${normUser}`);
         } else {
-          existing.connections += 1;
-          if (m.file && !existing.files.includes(m.file)) existing.files.push(m.file);
-          if (isDirectMe || isSameOwnerMe || isSameHostMe || isSameDeviceMe) existing.isMe = true;
-          // Prefer the active window's own metadata, or an entry viewing the same file
-          if (
-            isDirectMe ||
-            (!existing.file && m.file) ||
-            (collabState.file && existing.file !== collabState.file && m.file === collabState.file && !existing.isMe)
-          ) {
-            existing.clientId = m.clientId;
-            existing.file = m.file || existing.file;
-            existing.line = m.line || existing.line;
-            existing.mode = m.mode || existing.mode;
-            existing.color = m.color || existing.color;
+          if (hostKey) keys.push(`host:${hostKey}|u:${normUser}`);
+          if (devId) keys.push(`dev:${devId}|u:${normUser}`);
+          if (!keys.length) keys.push(`cid:${m.clientId || Math.random()}`);
+        }
+
+        let target = null;
+        for (const k of keys) {
+          const hit = aliasToGroup.get(k);
+          if (hit && !hit._merged) {
+            if (!target) target = hit;
+            else if (target !== hit) target = mergeGroupInto(target, hit);
           }
         }
+
+        if (!target) {
+          target = {
+            ...m,
+            user: userName,
+            role: role || m.role,
+            isMe,
+            connections: 1,
+            files: m.file ? [m.file] : [],
+            _bestActivityAt: Number(m.lastActivityAt) || 0,
+            _bestSeq: seqIdx,
+            _isDirectMe: isDirectMe,
+            _merged: false,
+          };
+          groups.push(target);
+        } else {
+          target.connections += 1;
+          if (m.file && !target.files.includes(m.file)) target.files.push(m.file);
+          if (isMe) target.isMe = true;
+          if (roleRank(role) > roleRank(target.role)) target.role = role || target.role;
+          if (pickBetterCursor(target, m, isDirectMe, seqIdx)) {
+            const mAct = Number(m.lastActivityAt) || 0;
+            target.clientId = m.clientId;
+            target.file = m.file || target.file;
+            target.line = m.line || target.line;
+            target.mode = m.mode || target.mode;
+            target.color = m.color || target.color;
+            target.lastActivityAt = mAct;
+            target._bestActivityAt = mAct;
+            target._bestSeq = seqIdx;
+            target._isDirectMe = Boolean(isDirectMe);
+          }
+        }
+        for (const k of keys) {
+          aliasToGroup.set(k, target);
+        }
       }
+
+      const active = groups.filter((g) => !g._merged).map((g) => {
+        const clean = { ...g };
+        delete clean._bestActivityAt;
+        delete clean._bestSeq;
+        delete clean._isDirectMe;
+        delete clean._merged;
+        return clean;
+      });
       // Put self first so UI order stays stable
-      return Array.from(groups.values()).sort((a, b) => (b.isMe ? 1 : 0) - (a.isMe ? 1 : 0));
+      return active.sort((a, b) => (b.isMe ? 1 : 0) - (a.isMe ? 1 : 0));
     }
 
     const COLLAB_SESSION_STORAGE_KEY = 'paper_collab_session';
@@ -19023,7 +19122,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabState.relaySending = true;
       collabProxyRequest(collabState.apiBase + '/relay', {
         method: 'POST',
-        payload: { action: 'send', clientId: collabState.clientId, messages: batch },
+        payload: { action: 'send', clientId: collabState.clientId, messages: batch, hidden: Boolean(document.hidden) },
         timeout: 15,
       })
         .then((res) => {
@@ -19179,6 +19278,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             : '个人草稿模式：可随时保存草稿或独立编译预览 PDF');
       }
 
+      // Compute stable display labels once over all uniqueMembers so popover and editor strip keep identical #1/#2 numbering
+      const totalUnnamedRemotes = uniqueMembers.filter((m) => !m.isMe && isGenericCollabNick(m.user)).length;
+      const memberDisplayNames = new Map();
+      const unnamedRemoteMembers = new Set();
+      let globalUnnamedSeq = 0;
+      for (const m of uniqueMembers) {
+        let label = m.user || 'User';
+        if (!m.isMe && isGenericCollabNick(label)) {
+          unnamedRemoteMembers.add(m);
+          globalUnnamedSeq += 1;
+          if (totalUnnamedRemotes > 1) {
+            label = `${label} #${globalUnnamedSeq}`;
+          }
+        }
+        memberDisplayNames.set(m, label);
+      }
+
       // Render deduplicated online collaborator chips in both popover and editor strip
       const renderChipsInto = (container, filterSameFile) => {
         if (!container) return;
@@ -19213,16 +19329,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           swatch.className = 'collab-member-swatch';
           swatch.style.background = m.color || '#6aa1ff';
           chip.appendChild(swatch);
+          const displayName = memberDisplayNames.get(m) || m.user || 'User';
+          const isUnnamedRemote = unnamedRemoteMembers.has(m);
           const loc = m.file ? ` · ${m.file.split('/').pop()}:L${m.line || 1}` : '';
           const modeTag = m.mode === 'draft' ? ' [草稿]' : '';
-          const winTag = (m.connections && m.connections > 1) ? ` ×${m.connections}` : '';
           const txt = document.createElement('span');
-          txt.textContent = `${m.user || 'User'}${isMe ? ' (我)' : ''}${winTag}${loc}${modeTag}`;
+          txt.textContent = `${displayName}${isMe ? ' (我)' : ''}${loc}${modeTag}`;
           chip.appendChild(txt);
-          if (isMe && m.connections > 1) {
-            chip.title = `你当前在 ${m.connections} 个窗口/面板中打开了本协同房间（已自动合并显示）`;
-          } else if (!isMe && m.file) {
-            chip.title = `点击跳转到 ${m.user} 正在编辑的 ${m.file} 第 ${m.line || 1} 行` + (m.connections > 1 ? `（共 ${m.connections} 个窗口在线）` : '');
+          const winHint = (m.connections && m.connections > 1) ? `（共 ${m.connections} 个窗口在线，已自动合并）` : '';
+          const nickHint = isUnnamedRemote ? '（未设置昵称的远端协作者，可在面板底部修改昵称）' : '';
+          if (isMe) {
+            chip.title = winHint ? `你当前在 ${m.connections} 个窗口/面板中打开了本协同房间（已自动合并显示）` : '当前窗口';
+          } else if (m.file) {
+            chip.title = `点击跳转到 ${displayName} 正在编辑的 ${m.file} 第 ${m.line || 1} 行${winHint}${nickHint}`;
             chip.onclick = async () => {
               if (currentTex && currentTex.tex_rel !== m.file) {
                 if (typeof collabIsDraftMode === 'function' && collabIsDraftMode() && texDirty) {
@@ -19238,6 +19357,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               }
               if (collabPopover) collabPopover.classList.remove('open');
             };
+          } else if (winHint || nickHint) {
+            chip.title = `${displayName}${winHint}${nickHint}`;
           }
           container.appendChild(chip);
         }
@@ -20168,6 +20289,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       const reqApiBase = collabState.apiBase;
       const wasReconnecting = (collabState.relayReconnectAttempt || 0) > 0;
+      const initialConnectHidden = Boolean(document.hidden);
       collabState.transport = 'relay';
       collabState.relayOutbox = [];
       collabState.relaySending = false;
@@ -20179,6 +20301,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             user: collabState.user,
             tabId: COLLAB_TAB_ID,
             deviceId: COLLAB_DEVICE_ID,
+            hidden: initialConnectHidden,
           },
           timeout: 12,
         });
@@ -20242,6 +20365,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
         let consecutiveFails = 0;
         let lastRelayPollAt = Date.now();
+        let lastReportedHidden = initialConnectHidden;
         const HIDDEN_KEEPALIVE_MS = 20000;
         const scheduleRelayPoll = (delayMs) => {
           if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
@@ -20253,7 +20377,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             collabState.relayPollTimer = null;
             if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
             const nowMs = Date.now();
-            if (document.hidden && (nowMs - lastRelayPollAt) < HIDDEN_KEEPALIVE_MS) {
+            const isHiddenNow = Boolean(document.hidden);
+            if (isHiddenNow && lastReportedHidden && (nowMs - lastRelayPollAt) < HIDDEN_KEEPALIVE_MS) {
               scheduleRelayPoll(Math.min(5000, Math.max(1200, HIDDEN_KEEPALIVE_MS - (nowMs - lastRelayPollAt))));
               return;
             }
@@ -20262,7 +20387,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             try {
               const p = await collabProxyRequest(collabState.apiBase + '/relay', {
                 method: 'POST',
-                payload: { action: 'poll', clientId: collabState.clientId },
+                payload: { action: 'poll', clientId: collabState.clientId, hidden: isHiddenNow },
                 timeout: 12,
               });
               if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
@@ -20288,6 +20413,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
                 consecutiveFails += 1;
               } else {
                 consecutiveFails = 0;
+                lastReportedHidden = isHiddenNow;
                 if (p && Array.isArray(p.messages)) {
                   for (const m of p.messages) collabHandleServerMsg(m);
                 }
@@ -20504,6 +20630,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           showToast('房主已重置协同链接，请向房主重新获取最新邀请链接');
           return;
         }
+        if (ev && ev.code === 4000 && closeReason.includes('replaced')) {
+          collabState.connecting = false;
+          collabState.wsSilentReconnect = false;
+          collabUpdateUi();
+          return;
+        }
         const isDirectGuestPage = Boolean(window.__CHENGMEN_COLLAB__ && window.__CHENGMEN_COLLAB__.wsUrl);
         if (!everOpened && !isReconnect && !collabState.manualDisconnect && !isDirectGuestPage && IS_MCP_APP && MCP_BRIDGE && collabState.apiBase) {
           collabState.connecting = true;
@@ -20523,6 +20655,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function connectCollabRoom(cfg) {
       if (!cfg || !cfg.wsUrl || !cfg.token) return;
+      if (typeof collabUnloadSent !== 'undefined') collabUnloadSent = false;
       disconnectCollabRoom(false);
       const epoch = collabState.connectEpoch;
       collabState.manualDisconnect = false;
@@ -21324,7 +21457,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     // Best-effort clean disconnect on tab close / reload so relay presence disappears immediately
-    let collabUnloadSent = false;
+    var collabUnloadSent = false;
     function collabNotifyUnloadDisconnect() {
       if (collabUnloadSent) return;
       collabUnloadSent = true;
@@ -21361,6 +21494,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
     window.addEventListener('pagehide', collabNotifyUnloadDisconnect);
     window.addEventListener('beforeunload', collabNotifyUnloadDisconnect);
+    window.addEventListener('pageshow', () => { collabUnloadSent = false; });
 
     // Auto-connect immediately when served directly by collab_server/server.mjs,
     // otherwise seamlessly restore persisted host/guest collaboration sessions in Sidecar / MCP App / HTTP mode.

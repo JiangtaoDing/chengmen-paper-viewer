@@ -22,7 +22,7 @@ import {
 } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
 import { buildSandboxCommand, CompileScheduler, publishUserBuildToShared, safeUserSlug, userBuildDirFor } from './sandbox_compiler.mjs';
-import { startCollabServer } from './server.mjs';
+import { computeServerCodeHash, startCollabServer } from './server.mjs';
 import { attachWebSocketServer, connectWebSocket } from './ws_lite.mjs';
 
 function waitForWsMessage(ws, predicate, timeoutMs = 8000) {
@@ -379,7 +379,7 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '0.9.2');
+    assert.equal(health.version, '1.0.9');
     assert.ok(Array.isArray(health.lanIps));
 
     const corsResp = await fetch(`${base}/r/demo/api/draft`, {
@@ -1487,6 +1487,214 @@ test('v1.0.6 stable token vault across close/reopen, explicit token rotation wit
       await new Promise((r) => hbSrv.close(r));
     }
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden disconnect no-flash, WS liveness probe & serverCodeHash', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v109-collab-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const pdfPath = join(paperDir, 'presence_v109.pdf');
+  const texPath = join(paperDir, 'presence_v109.tex');
+  writeFileSync(texPath, '\\documentclass{article}\n\\begin{document}\nLine A\nLine B\n\\end{document}\n', 'utf-8');
+  writeFileSync(pdfPath, '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'utf-8');
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    dataDir,
+    heartbeatMs: 0,
+    relayPresenceIdleMs: 180,
+    relaySessionTtlMs: 3000,
+    relayReaperIntervalMs: 40,
+    staleRelayEvictMs: 220,
+    staleHiddenRelayEvictMs: 700,
+    wsProbeTimeoutMs: 160,
+    quiet: true,
+  });
+  let wsGhost = null;
+  let wsAliveSecond = null;
+  let wsFresh = null;
+  let wsObserver = null;
+  try {
+    // 1. /healthz exposes v1.0.9 and deterministic serverCodeHash
+    const hz = await fetch(`${srv.baseUrl}/healthz`).then((r) => r.json());
+    assert.equal(hz.ok, true);
+    assert.equal(hz.version, '1.0.9');
+    assert.match(String(hz.serverCodeHash || ''), /^[0-9a-f]{12}$/);
+    assert.equal(hz.serverCodeHash, srv.serverCodeHash);
+    assert.equal(hz.serverCodeHash, computeServerCodeHash());
+
+    const room = srv.initialRooms[0];
+    const rlyUrl = `${srv.baseUrl}/r/${room.roomId}/api/relay`;
+    const rlyHeaders = { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor };
+    const wsBase = srv.baseUrl.replace(/^http:/, 'ws:');
+
+    // Observer WS to verify zero ghost-flash on hidden relay disconnect
+    // Attach message listener immediately after welcome so ws_lite._earlyMessages never buffers historical presence frames
+    wsObserver = await connectWebSocket(`${wsBase}/r/${room.roomId}/ws?token=${room.tokens.owner}&user=OwnerObs&tabId=tab_obs&deviceId=dev_obs`);
+    await waitForWsMessage(wsObserver, (m) => m.type === 'welcome');
+    const observedWhileHiddenDisconnect = [];
+    const onObsMsg = (raw) => {
+      try { observedWhileHiddenDisconnect.push(JSON.parse(raw)); } catch {}
+    };
+    wsObserver.on('message', onObsMsg);
+    const eng = srv.engines.get(room.roomId);
+
+    // 2. Two-tier relay presence: idle > 180ms hides from presence, session stays alive (< 3000ms) and wakes on poll!
+    const c1 = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Sleeper', tabId: 'tab_sleep_1', deviceId: 'dev_sleep', hidden: true }),
+    }).then((r) => r.json());
+    assert.equal(c1.ok, true);
+    assert.equal(eng.listPresence().filter((m) => m.user === 'Sleeper').length, 1);
+    assert.ok(eng.listPresence().find((m) => m.user === 'Sleeper').lastActivityAt > 0, 'Presence must include lastActivityAt');
+
+    await new Promise((r) => setTimeout(r, 280));
+    assert.equal(eng.listPresence().filter((m) => m.user === 'Sleeper').length, 0, 'Silent relay client must vanish from presence after relayPresenceIdleMs');
+    assert.equal(srv.relayClients.has(c1.clientId), true, 'Sleeping relay session must remain resumable within TTL');
+
+    // Disconnecting an already-hidden relay session must NOT flash it back online or emit spurious presence broadcasts
+    observedWhileHiddenDisconnect.length = 0;
+    await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'disconnect', clientId: c1.clientId }),
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    wsObserver.off('message', onObsMsg);
+    const presenceFlashes = observedWhileHiddenDisconnect.filter((m) => m.type === 'presence');
+    assert.equal(presenceFlashes.length, 0, 'Disconnecting already-hidden relay session must not ghost-flash presence');
+
+    // Also verify waking a hidden relay session via poll brings it right back online without 404
+    const cWake = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Waker', tabId: 'tab_wake_1', deviceId: 'dev_wake', hidden: true }),
+    }).then((r) => r.json());
+    await new Promise((r) => setTimeout(r, 280));
+    assert.equal(eng.listPresence().filter((m) => m.user === 'Waker').length, 0);
+    const wake = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'poll', clientId: cWake.clientId, hidden: false }),
+    }).then((r) => r.json());
+    assert.equal(wake.ok, true, 'Sleeping relay tab must resume without 404 expired');
+    assert.equal(eng.listPresence().filter((m) => m.user === 'Waker').length, 1, 'Woken relay tab must re-appear in presence');
+    await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'disconnect', clientId: cWake.clientId }),
+    });
+
+    // 3. Reloading same device with a new tabId:
+    //    - evicts stale foreground ghost (`hidden: false`, >220ms)
+    //    - keeps healthy background tab (`hidden: true`, <700ms) AND legacy tab (`hidden` omitted, <700ms)
+    //    - keeps actively polling foreground tab (<220ms)
+    //    (Temporarily keep relayPresenceIdleMs well above test sleep by refreshing or using custom connect timestamps)
+    const rFgStale = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Collaborator', tabId: 'tab_fg_stale', deviceId: 'dev_reloader', hidden: false }),
+    }).then((r) => r.json());
+    const rBgHealthy = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Collaborator', tabId: 'tab_bg_ok', deviceId: 'dev_reloader', hidden: true }),
+    }).then((r) => r.json());
+    const rLegacy = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Collaborator', tabId: 'tab_legacy', deviceId: 'dev_reloader' }),
+    }).then((r) => r.json());
+    const rFgLive = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Collaborator', tabId: 'tab_fg_live', deviceId: 'dev_reloader', hidden: false }),
+    }).then((r) => r.json());
+
+    // Simulate 320ms elapsed on rFgStale, rBgHealthy, rLegacy (above fg 220ms, below bg 700ms) while keeping presenceHidden=false
+    const backdate = Date.now() - 320;
+    for (const cid of [rFgStale.clientId, rBgHealthy.clientId, rLegacy.clientId]) {
+      const ent = srv.relayClients.get(cid);
+      ent.lastSeen = backdate;
+      ent.client.lastSeenAt = backdate;
+      ent.client.presenceHidden = false;
+    }
+    const rNew = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'Collaborator', tabId: 'tab_new_3', deviceId: 'dev_reloader', hidden: false }),
+    }).then((r) => r.json());
+    assert.equal(rNew.ok, true);
+    assert.equal(srv.relayClients.has(rFgStale.clientId), false, 'Stale foreground relay ghost must be evicted immediately');
+    assert.equal(srv.relayClients.has(rBgHealthy.clientId), true, 'Healthy background relay tab (<bgThreshold) must NOT be falsely evicted');
+    assert.equal(srv.relayClients.has(rLegacy.clientId), true, 'Legacy relay tab without hidden flag (<bgThreshold) must NOT be falsely evicted');
+    assert.equal(srv.relayClients.has(rFgLive.clientId), true, 'Actively polling foreground second tab must NOT be falsely evicted');
+    assert.equal(srv.relayClients.has(rNew.clientId), true);
+
+    // Verify cursor update bumps lastActivityAt monotonically
+    const beforeAct = eng.listPresence().find((m) => m.clientId === rNew.clientId)?.lastActivityAt || 0;
+    await new Promise((r) => setTimeout(r, 25));
+    await fetch(rlyUrl, {
+      method: 'POST',
+      headers: rlyHeaders,
+      body: JSON.stringify({
+        action: 'send',
+        clientId: rNew.clientId,
+        hidden: false,
+        messages: [{ type: 'cursor', file: 'presence_v109.tex', line: 4, col: 1 }],
+      }),
+    });
+    const afterAct = eng.listPresence().find((m) => m.clientId === rNew.clientId)?.lastActivityAt || 0;
+    assert.ok(afterAct > beforeAct, 'Cursor update must advance lastActivityAt');
+
+    // Clean up relay tabs before WS probe test
+    for (const cid of [rBgHealthy.clientId, rLegacy.clientId, rFgLive.clientId, rNew.clientId]) {
+      await fetch(rlyUrl, {
+        method: 'POST',
+        headers: rlyHeaders,
+        body: JSON.stringify({ action: 'disconnect', clientId: cid }),
+      });
+    }
+
+    // 4. Half-open silent WS ghost from same deviceId is rapidly probed & terminated,
+    //    while a live second WS tab responding to pong survives!
+    wsGhost = await connectWebSocket(`${wsBase}/r/${room.roomId}/ws?token=${room.tokens.editor}&user=Collaborator&tabId=tab_ws_old&deviceId=dev_ws_same`);
+    await waitForWsMessage(wsGhost, (m) => m.type === 'welcome');
+    wsGhost.pong = () => true; // Simulate frozen/half-open TCP socket
+
+    wsAliveSecond = await connectWebSocket(`${wsBase}/r/${room.roomId}/ws?token=${room.tokens.editor}&user=Collaborator&tabId=tab_ws_alive&deviceId=dev_ws_same`);
+    await waitForWsMessage(wsAliveSecond, (m) => m.type === 'welcome');
+    let aliveSecondClosed = false;
+    wsAliveSecond.on('close', () => { aliveSecondClosed = true; });
+
+    const ghostClosedP = new Promise((resolve) => wsGhost.once('close', () => resolve(true)));
+
+    wsFresh = await connectWebSocket(`${wsBase}/r/${room.roomId}/ws?token=${room.tokens.editor}&user=Collaborator&tabId=tab_ws_new&deviceId=dev_ws_same`);
+    await waitForWsMessage(wsFresh, (m) => m.type === 'welcome');
+
+    const ghostReapedFast = await Promise.race([
+      ghostClosedP,
+      new Promise((resolve) => setTimeout(() => resolve(false), 600)),
+    ]);
+    assert.equal(ghostReapedFast, true, 'Silent dead WS from same deviceId must be reaped rapidly by liveness probe');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(aliveSecondClosed, false, 'Live second WS tab responding to pong must survive liveness probe');
+    const finalTabs = eng.listPresence().map((m) => m.tabId);
+    assert.equal(finalTabs.includes('tab_ws_old'), false, 'Evicted WS ghost must be removed from presence');
+    assert.equal(finalTabs.includes('tab_ws_alive'), true, 'Live second WS tab must stay in presence');
+    assert.equal(finalTabs.includes('tab_ws_new'), true);
+  } finally {
+    try { wsGhost?.close(); } catch {}
+    try { wsAliveSecond?.close(); } catch {}
+    try { wsFresh?.close(); } catch {}
+    try { wsObserver?.close(); } catch {}
+    await srv.close();
     rmSync(tmp, { recursive: true, force: true });
   }
 });

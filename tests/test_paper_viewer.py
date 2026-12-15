@@ -4410,6 +4410,219 @@ console.log('V108_TRI_COL_DRAG_OK');
             self.assertEqual(res.returncode, 0, f"v1.0.8 tri-col drag harness failed:\n{res.stderr}\n{res.stdout}")
             self.assertIn("V108_TRI_COL_DRAG_OK", res.stdout)
 
+    def test_v109_collab_identity_dedup_freshest_cursor_chip_ux_and_hot_upgrade(self):
+        """v1.0.9: identity-union dedup, freshest cursor selection, clean chip labels, 4000 stop-reconnect, and serverCodeHash hot-upgrade."""
+        import paper_collab
+
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        # 1. Verify UI removes scary `×N` tag from chip label, uses globally consistent unnamed remote disambiguator, handles WS 4000 replaced & pageshow reset
+        self.assertNotIn("const winTag = (m.connections && m.connections > 1) ? ` ×${m.connections}` : '';", html)
+        for marker in (
+            "const totalUnnamedRemotes = uniqueMembers.filter((m) => !m.isMe && isGenericCollabNick(m.user)).length;",
+            "label = `${label} #${globalUnnamedSeq}`;",
+            "const displayName = memberDisplayNames.get(m) || m.user || 'User';",
+            "if (ev && ev.code === 4000 && closeReason.includes('replaced'))",
+            "window.addEventListener('pageshow', () => { collabUnloadSent = false; });",
+            "var collabUnloadSent = false;",
+        ):
+            self.assertIn(marker, html, f"Missing expected v1.0.9 marker: {marker}")
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            # 2. JS syntax check across all inline script blocks
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+            self.assertTrue(scripts)
+            with tempfile.TemporaryDirectory() as tmp:
+                for idx, js_src in enumerate(scripts):
+                    js_file = Path(tmp) / f"v109_check_{idx}.js"
+                    js_file.write_text(js_src, encoding="utf-8")
+                    chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(chk.returncode, 0, f"JS syntax error:\n{chk.stderr}")
+
+            # 3. Verify Python & Node compute_collab_server_code_hash match byte-for-byte
+            py_hash = paper_collab.compute_collab_server_code_hash()
+            self.assertRegex(py_hash, r"^[0-9a-f]{12}$")
+            node_hash_res = subprocess.run(
+                [
+                    node_bin,
+                    "--input-type=module",
+                    "-e",
+                    f"import {{ computeServerCodeHash }} from {json.dumps((ROOT_DIR / 'collab_server' / 'server.mjs').as_uri())}; console.log(computeServerCodeHash());",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(node_hash_res.returncode, 0, node_hash_res.stderr)
+            self.assertEqual(node_hash_res.stdout.strip(), py_hash)
+
+            # 4. Run extracted dedupeCollabMembers in real Node across all v1.0.9 edge cases
+            def extract_fn(header: str) -> str:
+                s = html.index(header)
+                b = html.index(") {", s) + 2
+                d = 0
+                e = b
+                for idx in range(b, len(html)):
+                    if html[idx] == "{":
+                        d += 1
+                    elif html[idx] == "}":
+                        d -= 1
+                        if d == 0:
+                            e = idx + 1
+                            break
+                return html[s:e]
+
+            fn_gen = extract_fn("function isGenericCollabNick(")
+            fn_dedupe = extract_fn("function dedupeCollabMembers(")
+            harness = f"""
+const COLLAB_DEVICE_ID = 'dev_host_main';
+const collabState = {{ clientId: 'rly_owner', user: 'Collaborator', role: 'owner', hostKey: 'host-local', file: '1-INTRODUCTION.tex' }};
+{fn_gen}
+{fn_dedupe}
+
+// Case A: Host owner + host local browser opened via Editor link (host-local) collapse into 1 'Collaborator (我)' with role=owner
+const outA = dedupeCollabMembers([
+  {{ clientId: 'rly_owner', deviceId: 'dev_host_main', hostKey: 'host-local', user: 'Collaborator', role: 'owner', file: '', lastActivityAt: 100 }},
+  {{ clientId: 'cli_local_ed', deviceId: 'dev_chrome_local', hostKey: 'host-local', user: 'Collaborator', role: 'editor', file: '1-INTRODUCTION.tex', line: 50, lastActivityAt: 200 }},
+]);
+if (outA.length !== 1 || !outA[0].isMe || outA[0].role !== 'owner' || outA[0].connections !== 2) {{
+  throw new Error('Case A failed: ' + JSON.stringify(outA));
+}}
+if (outA[0].file !== '1-INTRODUCTION.tex' || outA[0].line !== 50) {{
+  throw new Error('Case A should keep active file when direct self has no file: ' + JSON.stringify(outA));
+}}
+
+// Case B: Remote teammate across WiFi + Tailscale (same deviceId, different hostKey) + 3rd browser tab on WiFi (viewer)
+// collapses into 1 chip, keeps highest role 'editor', and picks FRESHEST cursor L106 (ts=2000) over stale zombie L104 (ts=1000)!
+const outB = dedupeCollabMembers([
+  {{ clientId: 'rly_owner', deviceId: 'dev_host_main', hostKey: 'host-local', user: 'Collaborator', role: 'owner', file: 'main.tex', line: 10, lastActivityAt: 3000 }},
+  {{ clientId: 'rly_b_old', deviceId: 'dev_bob', hostKey: 'net_bob_wifi', user: 'Collaborator', role: 'editor', file: '1-INTRODUCTION.tex', line: 104, lastActivityAt: 1000 }},
+  {{ clientId: 'rly_b_ts', deviceId: 'dev_bob', hostKey: 'net_bob_ts', user: 'Collaborator', role: 'editor', file: '1-INTRODUCTION.tex', line: 106, lastActivityAt: 2000 }},
+  {{ clientId: 'rly_b_vwr', deviceId: 'dev_bob_chrome', hostKey: 'net_bob_wifi', user: 'Collaborator', role: 'viewer', file: '1-INTRODUCTION.tex', line: 99, lastActivityAt: 1500 }},
+  {{ clientId: 'rly_carol', deviceId: 'dev_carol', hostKey: 'net_carol', user: 'Collaborator', role: 'editor', file: '2-DIAGNOSIS.tex', line: 12, lastActivityAt: 1800 }},
+  {{ clientId: 'rly_yyl_v', deviceId: 'dev_yyl_1', hostKey: 'host-local', user: 'yyl', role: 'viewer', file: '3-METHOD.tex', line: 5, lastActivityAt: 1100 }},
+  {{ clientId: 'rly_yyl_e', deviceId: 'dev_yyl_2', hostKey: 'net_yyl', user: 'yyl', role: 'editor', file: '3-METHOD.tex', line: 42, lastActivityAt: 2500 }},
+]);
+if (outB.length !== 4) {{
+  throw new Error('Case B expected 4 distinct people (owner, bob, carol, yyl), got ' + outB.length + ': ' + JSON.stringify(outB));
+}}
+const bob = outB.find(m => m.deviceId === 'dev_bob' || m.hostKey === 'net_bob_wifi' || m.hostKey === 'net_bob_ts');
+if (!bob || bob.connections !== 3 || bob.role !== 'editor' || bob.line !== 106) {{
+  throw new Error('Case B Bob merge/freshest cursor failed: ' + JSON.stringify(bob));
+}}
+const yyl = outB.find(m => m.user === 'yyl');
+if (!yyl || yyl.isMe || yyl.connections !== 2 || yyl.role !== 'editor' || yyl.line !== 42) {{
+  throw new Error('Case B yyl merge failed: ' + JSON.stringify(yyl));
+}}
+
+// Case C (Gate 1 regression #4a): transitive mergeGroupInto must preserve freshest _bestActivityAt (L99, ts=900)
+const outC = dedupeCollabMembers([
+  {{ clientId: 'm1', deviceId: 'D1', hostKey: 'H1', user: 'Collaborator', role: 'editor', file: 'a.tex', line: 10, lastActivityAt: 500 }},
+  {{ clientId: 'm2', deviceId: 'D2', hostKey: 'H2', user: 'Collaborator', role: 'editor', file: 'a.tex', line: 20, lastActivityAt: 200 }},
+  {{ clientId: 'm3', deviceId: 'D3', hostKey: 'H2', user: 'Collaborator', role: 'editor', file: 'a.tex', line: 99, lastActivityAt: 900 }},
+  {{ clientId: 'm4', deviceId: 'D2', hostKey: 'H1', user: 'Collaborator', role: 'editor', file: 'a.tex', line: 30, lastActivityAt: 300 }},
+]);
+if (outC.length !== 1 || outC[0].line !== 99 || outC[0].lastActivityAt !== 900) {{
+  throw new Error('Case C transitive merge dropped freshest cursor: ' + JSON.stringify(outC));
+}}
+
+// Case D (Gate 1 regression #4b): fileless direct-me must NOT lock _isDirectMe=true onto an older non-direct tab
+const outD = dedupeCollabMembers([
+  {{ clientId: 'rly_owner', deviceId: 'dev_host_main', hostKey: 'host-local', user: 'Collaborator', role: 'owner', file: '', lastActivityAt: 100 }},
+  {{ clientId: 't2', deviceId: 'dev_c1', hostKey: 'host-local', user: 'Collaborator', role: 'editor', file: 'old.tex', line: 50, lastActivityAt: 200 }},
+  {{ clientId: 't3', deviceId: 'dev_c2', hostKey: 'host-local', user: 'Collaborator', role: 'editor', file: 'new.tex', line: 88, lastActivityAt: 9999 }},
+]);
+if (outD.length !== 1 || !outD[0].isMe || outD[0].file !== 'new.tex' || outD[0].line !== 88) {{
+  throw new Error('Case D fileless direct-me locked out fresher tab: ' + JSON.stringify(outD));
+}}
+
+// Case E (Gate 1 regression #5): Popover & same-file editor strip must assign identical #1/#2/#3 to unnamed remotes
+const outE = dedupeCollabMembers([
+  {{ clientId: 'rly_owner', deviceId: 'dev_host_main', hostKey: 'host-local', user: 'Collaborator', role: 'owner', file: '1-INTRODUCTION.tex', line: 1 }},
+  {{ clientId: 'bob', deviceId: 'd_bob', hostKey: 'net_bob', user: 'Collaborator', role: 'editor', file: '2-DIAGNOSIS.tex', line: 10 }},
+  {{ clientId: 'carol', deviceId: 'd_carol', hostKey: 'net_carol', user: 'Collaborator', role: 'editor', file: '1-INTRODUCTION.tex', line: 20 }},
+  {{ clientId: 'dave', deviceId: 'd_dave', hostKey: 'net_dave', user: 'Collaborator', role: 'editor', file: '1-INTRODUCTION.tex', line: 30 }},
+]);
+const totalUnnamedRemotes = outE.filter((m) => !m.isMe && isGenericCollabNick(m.user)).length;
+const labelMap = new Map();
+let gSeq = 0;
+for (const m of outE) {{
+  let lbl = m.user;
+  if (!m.isMe && isGenericCollabNick(lbl)) {{
+    gSeq += 1;
+    if (totalUnnamedRemotes > 1) lbl = `${{lbl}} #${{gSeq}}`;
+  }}
+  labelMap.set(m, lbl);
+}}
+const carol = outE.find(m => m.clientId === 'carol');
+const sameFileSubset = outE.filter(m => !m.isMe && m.file === '1-INTRODUCTION.tex');
+if (labelMap.get(carol) !== 'Collaborator #2' || labelMap.get(sameFileSubset[0]) !== 'Collaborator #2') {{
+  throw new Error('Case E popover/strip numbering drifted: ' + labelMap.get(carol));
+}}
+console.log('V109_DEDUP_OK');
+"""
+            res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"v1.0.9 dedup harness failed:\n{res.stderr}\n{res.stdout}")
+            self.assertIn("V109_DEDUP_OK", res.stdout)
+
+            # 5. LanRoomManager multi-room hot-upgrade preserves port, BOTH rooms, and pre-vault tokens,
+            #    exposes server_code_hash on unshared status, and reports offline cleanly if restart fails
+            with tempfile.TemporaryDirectory() as tmp:
+                tp = Path(tmp)
+                pdf_a = tp / "hot_upgrade_a.pdf"
+                pdf_b = tp / "hot_upgrade_b.pdf"
+                pdf_c = tp / "unshared_c.pdf"
+                for p in (pdf_a, pdf_b, pdf_c):
+                    p.write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+                store_dir = tp / "lan_store"
+                mgr = paper_collab.LanRoomManager()
+                try:
+                    st1_a = mgr.start(pdf_a, port=0, host="127.0.0.1", data_dir=store_dir)
+                    st1_b = mgr.start(pdf_b, port=st1_a["port"], host="127.0.0.1", data_dir=store_dir)
+                    self.assertTrue(st1_a.get("running") and st1_b.get("running"))
+                    orig_port = st1_a["port"]
+                    orig_tok_a = st1_a["owner_token"]
+                    orig_tok_b = st1_b["owner_token"]
+                    orig_pid = mgr._proc.pid if mgr._proc is not None else 0
+                    self.assertEqual(st1_a.get("server_code_hash"), py_hash)
+
+                    # Simulate pre-v1.0.6 upgrade where only collab_rooms.json existed (remove vault before hot-upgrade)
+                    vault_file = store_dir / "room_tokens_vault.json"
+                    if vault_file.is_file():
+                        vault_file.unlink()
+
+                    mgr._server_code_hash = "000000000000"
+                    mgr._last_upgrade_restart_at = 0.0
+                    st2_a = mgr.status(pdf_a, data_dir=store_dir)
+                    st2_b = mgr.status(pdf_b, data_dir=store_dir)
+                    st2_c = mgr.status(pdf_c, data_dir=store_dir)
+                    self.assertTrue(st2_a.get("running") and st2_b.get("running"))
+                    self.assertEqual(st2_a["port"], orig_port, "Hot-upgrade must reclaim exact same port")
+                    self.assertEqual(st2_a["owner_token"], orig_tok_a, "Hot-upgrade must preserve Room A token")
+                    self.assertEqual(st2_b["owner_token"], orig_tok_b, "Hot-upgrade must preserve Room B pre-vault token")
+                    self.assertEqual(st2_c.get("server_running"), True)
+                    self.assertEqual(st2_c.get("current_pdf_shared"), False)
+                    self.assertEqual(st2_c.get("server_code_hash"), py_hash)
+                    new_pid = mgr._proc.pid if mgr._proc is not None else 0
+                    self.assertNotEqual(new_pid, orig_pid, "Hot-upgrade must replace outdated server process")
+
+                    # Simulate failed hot-upgrade: status() must NEVER lie with running=True, port=0
+                    mgr._server_code_hash = "000000000000"
+                    mgr._last_upgrade_restart_at = 0.0
+                    orig_start = mgr.start
+                    try:
+                        mgr.start = lambda *a, **kw: {"ok": False, "running": False, "error": "simulated fail"}
+                        st_fail_pdf = mgr.status(pdf_a, data_dir=store_dir)
+                        st_fail_none = mgr.status(None, data_dir=store_dir)
+                        self.assertEqual(st_fail_pdf.get("running"), False)
+                        self.assertEqual(st_fail_pdf.get("server_running"), False)
+                        self.assertEqual(st_fail_none.get("running"), False)
+                        self.assertEqual(st_fail_none.get("server_running"), False)
+                    finally:
+                        mgr.start = orig_start
+                finally:
+                    mgr.stop(data_dir=store_dir)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

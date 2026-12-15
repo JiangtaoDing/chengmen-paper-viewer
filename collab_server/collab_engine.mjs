@@ -1096,6 +1096,7 @@ export class RoomCollabEngine {
     const cleanDeviceId = String(deviceId || '').trim().slice(0, 64);
     const cleanHostKey = String(hostKey || '').trim().slice(0, 64);
     const color = this.getColorForUser(cleanUser);
+    const nowMs = Date.now();
     const info = {
       clientId,
       tabId: cleanTabId,
@@ -1111,11 +1112,36 @@ export class RoomCollabEngine {
       selStart: 0,
       selEnd: 0,
       mode: 'live',
-      connectedAt: new Date().toISOString(),
+      connectedAt: new Date(nowMs).toISOString(),
+      lastSeenAt: nowMs,
+      lastActivityAt: nowMs,
+      presenceHidden: false,
       ws,
     };
     this.clients.set(clientId, info);
     return info;
+  }
+
+  touchClientSeen(clientId, { active = false } = {}) {
+    const c = this.clients.get(clientId);
+    if (!c) return false;
+    const nowMs = Date.now();
+    c.lastSeenAt = nowMs;
+    if (active) c.lastActivityAt = nowMs;
+    if (c.presenceHidden) {
+      c.presenceHidden = false;
+      return true;
+    }
+    return false;
+  }
+
+  setClientPresenceHidden(clientId, hidden) {
+    const c = this.clients.get(clientId);
+    if (!c) return false;
+    const next = Boolean(hidden);
+    if (c.presenceHidden === next) return false;
+    c.presenceHidden = next;
+    return true;
   }
 
   evictClientsByTabId(tabId, exceptClientId = '') {
@@ -1137,6 +1163,58 @@ export class RoomCollabEngine {
     return evicted;
   }
 
+  evictStaleClientsOnReconnect({
+    tabId = '',
+    deviceId = '',
+    hostKey = '',
+    user = '',
+    role = '',
+    staleRelayMs = 8000,
+    staleHiddenRelayMs = 28000,
+    relayLookup = null,
+    exceptClientId = '',
+    now = Date.now(),
+  } = {}) {
+    const evictedIds = this.evictClientsByTabId(tabId, exceptClientId);
+    const evictedSet = new Set(evictedIds);
+    const wsProbeClients = [];
+    const cleanDev = String(deviceId || '').trim().slice(0, 64);
+    const cleanHost = String(hostKey || '').trim().slice(0, 64);
+    const cleanUserLow = String(user || '').trim().toLowerCase();
+    const cleanRoleLow = String(role || '').trim().toLowerCase();
+    const fgThreshold = Number.isFinite(Number(staleRelayMs)) ? Math.max(0, Number(staleRelayMs)) : 8000;
+    const bgThreshold = Number.isFinite(Number(staleHiddenRelayMs))
+      ? Math.max(fgThreshold, Number(staleHiddenRelayMs))
+      : Math.max(fgThreshold, 28000);
+
+    for (const [cid, c] of Array.from(this.clients.entries())) {
+      if (cid === exceptClientId || evictedSet.has(cid)) continue;
+      const sameDevice = Boolean(cleanDev && c.deviceId && c.deviceId === cleanDev);
+      const sameHostUser = Boolean(
+        cleanHost && c.hostKey && c.hostKey === cleanHost
+        && (!cleanUserLow || String(c.user || '').trim().toLowerCase() === cleanUserLow)
+        && (!cleanRoleLow || String(c.role || '').trim().toLowerCase() === cleanRoleLow || cleanHost === 'host-local'),
+      );
+      if (!sameDevice && !sameHostUser) continue;
+
+      const relayEntry = relayLookup && typeof relayLookup.get === 'function' ? relayLookup.get(cid) : null;
+      if (relayEntry) {
+        const lastSeen = Number(relayEntry.lastSeen || c.lastSeenAt || 0);
+        // Only apply fast foreground stale eviction when the client explicitly reported visible foreground polling (`hidden === false`);
+        // hidden background tabs (20s keepalive) and legacy clients without `hidden` use the higher bgThreshold to prevent false evictions.
+        const effThreshold = relayEntry.hidden === false ? fgThreshold : bgThreshold;
+        if (c.presenceHidden || (now - lastSeen) >= effThreshold) {
+          this.clients.delete(cid);
+          evictedIds.push(cid);
+          evictedSet.add(cid);
+        }
+      } else if (c.ws && typeof c.ws.ping === 'function') {
+        wsProbeClients.push(c);
+      }
+    }
+    return { evictedIds, wsProbeClients };
+  }
+
   removeClient(clientId) {
     this.clients.delete(clientId);
   }
@@ -1144,6 +1222,10 @@ export class RoomCollabEngine {
   updatePresence(clientId, patch = {}) {
     const c = this.clients.get(clientId);
     if (!c) return null;
+    const nowMs = Date.now();
+    c.lastSeenAt = nowMs;
+    c.lastActivityAt = nowMs;
+    c.presenceHidden = false;
     if (typeof patch.user === 'string' && patch.user.trim()) {
       const nextUser = patch.user.trim().slice(0, 40);
       if (nextUser !== c.user) {
@@ -1162,21 +1244,24 @@ export class RoomCollabEngine {
   }
 
   listPresence() {
-    return Array.from(this.clients.values()).map((c) => ({
-      clientId: c.clientId,
-      tabId: c.tabId || '',
-      deviceId: c.deviceId || '',
-      hostKey: c.hostKey || '',
-      user: c.user,
-      role: c.role,
-      color: c.color,
-      file: c.file,
-      line: c.line,
-      col: c.col,
-      selStart: c.selStart,
-      selEnd: c.selEnd,
-      mode: c.mode,
-    }));
+    return Array.from(this.clients.values())
+      .filter((c) => !c.presenceHidden)
+      .map((c) => ({
+        clientId: c.clientId,
+        tabId: c.tabId || '',
+        deviceId: c.deviceId || '',
+        hostKey: c.hostKey || '',
+        user: c.user,
+        role: c.role,
+        color: c.color,
+        file: c.file,
+        line: c.line,
+        col: c.col,
+        selStart: c.selStart,
+        selEnd: c.selEnd,
+        mode: c.mode,
+        lastActivityAt: c.lastActivityAt || 0,
+      }));
   }
 
   broadcast(payload, excludeClientId = null) {

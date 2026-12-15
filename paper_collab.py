@@ -9,6 +9,7 @@ Provides zero-extra-dependency (Python 3.9+ stdlib + PyMuPDF):
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -1643,6 +1644,31 @@ def _get_sidecar_parent_pid() -> int:
     return 0
 
 
+_COLLAB_SERVER_HASH_FILES = (
+    "server.mjs",
+    "collab_engine.mjs",
+    "ws_lite.mjs",
+    "rooms.mjs",
+    "sandbox_compiler.mjs",
+)
+
+
+def compute_collab_server_code_hash(collab_dir: Path | str | None = None) -> str:
+    """Compute deterministic 12-char SHA-256 fingerprint matching collab_server/server.mjs."""
+    base = Path(collab_dir).resolve() if collab_dir else (Path(__file__).resolve().parent / "collab_server")
+    h = hashlib.sha256()
+    for fn in _COLLAB_SERVER_HASH_FILES:
+        h.update(fn.encode("utf-8"))
+        h.update(b"\x00")
+        fp = base / fn
+        try:
+            h.update(fp.read_bytes())
+        except OSError:
+            h.update(b"missing")
+        h.update(b"\x00")
+    return h.hexdigest()[:12]
+
+
 class LanRoomManager:
     """Thread-safe lifecycle manager for a local one-click LAN collab_server instance.
 
@@ -1663,6 +1689,8 @@ class LanRoomManager:
         self._primary_ip: str = "127.0.0.1"
         self._lan_ips: list[dict[str, Any]] = []
         self._sandbox_mode: str = "local"
+        self._server_code_hash: str = ""
+        self._last_upgrade_restart_at: float = 0.0
         self._rooms: dict[str, dict[str, Any]] = {}  # abs_pdf_str -> room info
         self._active_pdf: str = ""
 
@@ -1722,6 +1750,25 @@ class LanRoomManager:
         except Exception:
             pass
 
+    @classmethod
+    def _terminate_and_wait_pid(cls, pid: int, timeout_s: float = 3.0) -> None:
+        if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+            return
+        cls._terminate_pid(pid)
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        while time.monotonic() < deadline:
+            if not _is_pid_alive(pid):
+                return
+            time.sleep(0.05)
+        if os.name != "nt" and _is_pid_alive(pid):
+            try:
+                os.kill(pid, 9)
+            except Exception:
+                pass
+            end_k = time.monotonic() + 0.5
+            while time.monotonic() < end_k and _is_pid_alive(pid):
+                time.sleep(0.05)
+
     def _is_alive_locked(self) -> bool:
         if self._proc is not None:
             return self._proc.poll() is None
@@ -1735,6 +1782,7 @@ class LanRoomManager:
                 self._lan_ips = list(health["lanIps"])
             if health.get("primaryIp"):
                 self._primary_ip = str(health["primaryIp"])
+            self._server_code_hash = str(health.get("serverCodeHash") or "")
             return True
         return False
 
@@ -1744,6 +1792,7 @@ class LanRoomManager:
         self._parent_pid = 0
         self._port = 0
         self._admin_token = ""
+        self._server_code_hash = ""
         self._rooms.clear()
         self._active_pdf = ""
 
@@ -1761,6 +1810,7 @@ class LanRoomManager:
                 "port": self._port,
                 "admin_token": self._admin_token,
                 "sandbox_mode": self._sandbox_mode,
+                "server_code_hash": self._server_code_hash,
                 "primary_ip": self._primary_ip,
                 "lan_ips": list(self._lan_ips),
                 "rooms": dict(self._rooms),
@@ -1820,6 +1870,7 @@ class LanRoomManager:
         self._port = port
         self._admin_token = admin_token
         self._sandbox_mode = str(health.get("sandboxMode") or raw.get("sandbox_mode") or "local")
+        self._server_code_hash = str(health.get("serverCodeHash") or "")
         self._primary_ip = str(health.get("primaryIp") or raw.get("primary_ip") or "127.0.0.1")
         self._lan_ips = list(health.get("lanIps") or raw.get("lan_ips") or [])
         rooms = raw.get("rooms")
@@ -1900,8 +1951,102 @@ class LanRoomManager:
             "owner_token": owner_tok,
             "role": "owner",
             "firewall_cmd": _firewall_hint_for(self._port),
+            "server_code_hash": self._server_code_hash,
             "shared_rooms": self._list_shared_rooms_locked(),
         }
+
+    def _maybe_hot_upgrade_server_locked(
+        self,
+        store_dir: Path,
+        preferred_pdf: Path | str | None = None,
+    ) -> bool:
+        """Seamlessly restart an outdated collab_server process while preserving port, rooms, and tokens."""
+        expected_hash = compute_collab_server_code_hash()
+        if not expected_hash or self._server_code_hash == expected_hash:
+            return False
+        now_m = time.monotonic()
+        if self._last_upgrade_restart_at > 0 and (now_m - self._last_upgrade_restart_at) < 30.0:
+            return False
+        server_mjs = Path(__file__).resolve().parent / "collab_server" / "server.mjs"
+        if not server_mjs.is_file() or not shutil.which("node"):
+            return False
+
+        # Collect live shared PDFs (preferred/active first) so all active rooms survive upgrade
+        ordered_pdfs: list[Path] = []
+        seen_keys: set[str] = set()
+        candidates: list[str] = []
+        if preferred_pdf:
+            candidates.append(str(preferred_pdf))
+        if self._active_pdf:
+            candidates.append(self._active_pdf)
+        for k, r in self._rooms.items():
+            rp = str((r or {}).get("pdfPath") or k)
+            if rp:
+                candidates.append(rp)
+        for raw_p in candidates:
+            try:
+                p = Path(raw_p).resolve()
+            except OSError:
+                continue
+            if not p.is_file():
+                continue
+            nk = norm_path_key(p)
+            if nk in seen_keys:
+                continue
+            # Only preserve PDFs that were already shared (or the explicitly preferred_pdf if already shared)
+            matched_k, matched_room = self._find_room_key_locked(p)
+            if matched_room is not None:
+                seen_keys.add(nk)
+                ordered_pdfs.append(p)
+        if not ordered_pdfs:
+            return False
+
+        prev_port = self._port if self._port > 0 else 8790
+        prev_host = self._host or "0.0.0.0"
+        prev_active = self._active_pdf
+        prev_pid = self._proc.pid if self._proc is not None else self._detached_pid
+        self._last_upgrade_restart_at = now_m
+
+        # Terminate outdated server without clearing room_tokens_vault.json or losing extra rooms in collab_rooms.json
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2)
+                except Exception:
+                    pass
+        elif prev_pid > 0:
+            self._terminate_and_wait_pid(prev_pid, timeout_s=3.0)
+        self._clear_runtime_manifest_files(store_dir)
+        self._reset_locked()
+
+        primary_pdf = ordered_pdfs[0]
+        try:
+            boot_res = self.start(
+                primary_pdf,
+                port=prev_port,
+                host=prev_host,
+                data_dir=store_dir,
+                preserve_pdfs=ordered_pdfs,
+            )
+        except Exception:
+            return False
+        if not boot_res or not boot_res.get("running"):
+            return False
+        for extra_pdf in ordered_pdfs[1:]:
+            try:
+                self._register_room_on_running_locked(extra_pdf)
+            except Exception:
+                pass
+        if prev_active:
+            mk, mr = self._find_room_key_locked(prev_active)
+            if mr is not None:
+                self._active_pdf = mk
+                self._save_runtime_manifest_locked(store_dir)
+        return True
 
     def _sync_rooms_from_manifest_and_server_locked(
         self,
@@ -1982,6 +2127,20 @@ class LanRoomManager:
                     }
             else:
                 self._sync_rooms_from_manifest_and_server_locked(data_dir, query_server=False)
+            store_dir = self._resolve_store_dir(data_dir)
+            self._maybe_hot_upgrade_server_locked(store_dir, preferred_pdf=pdf_path)
+            if not self._is_alive_locked():
+                self._reset_locked()
+                return {
+                    "ok": True,
+                    "running": False,
+                    "server_running": False,
+                    "current_pdf_shared": False,
+                    "port": 8790,
+                    "primary_ip": "",
+                    "lan_ips": [],
+                    "shared_rooms": [],
+                }
             if pdf_path:
                 matched_key, room = self._find_room_key_locked(pdf_path)
                 if not room:
@@ -1995,6 +2154,7 @@ class LanRoomManager:
                         "primary_ip": self._primary_ip,
                         "lan_ips": list(self._lan_ips),
                         "firewall_cmd": _firewall_hint_for(self._port),
+                        "server_code_hash": self._server_code_hash,
                         "shared_rooms": self._list_shared_rooms_locked(),
                     }
                 return self._format_room_payload_locked(matched_key)
@@ -2062,6 +2222,7 @@ class LanRoomManager:
         port: int = 8790,
         host: str = "0.0.0.0",
         data_dir: Path | str | None = None,
+        preserve_pdfs: list[Path | str] | None = None,
     ) -> dict[str, Any]:
         abs_pdf = Path(pdf_path).resolve()
         if not abs_pdf.is_file():
@@ -2085,6 +2246,8 @@ class LanRoomManager:
 
             if self._is_alive_locked():
                 self._sync_rooms_from_manifest_and_server_locked(store_dir, query_server=False)
+                self._maybe_hot_upgrade_server_locked(store_dir, preferred_pdf=abs_pdf)
+            if self._is_alive_locked():
                 matched_key, existing_room = self._find_room_key_locked(abs_pdf)
                 if existing_room is not None:
                     self._active_pdf = matched_key
@@ -2116,13 +2279,15 @@ class LanRoomManager:
                     pass
             if stale_pids:
                 for spid in stale_pids:
-                    self._terminate_pid(spid)
-                time.sleep(0.35)
+                    self._terminate_and_wait_pid(spid, timeout_s=3.0)
                 self._clear_runtime_manifest_files(store_dir)
 
             # Prune unshared zombie rooms from collab_rooms.json before fresh boot while
-            # preserving stable tokens for the target PDF being opened right now.
-            self._prune_persisted_rooms_store_locked(store_dir, keep_pdf=abs_pdf)
+            # preserving stable tokens for the target PDF (and all active rooms during hot-upgrade).
+            keep_list = list(preserve_pdfs) if preserve_pdfs else [abs_pdf]
+            if abs_pdf not in keep_list:
+                keep_list.append(abs_pdf)
+            self._prune_persisted_rooms_store_locked(store_dir, keep_pdfs=keep_list)
 
             sidecar_pid = _get_sidecar_parent_pid()
             parent_pid_for_server = sidecar_pid if sidecar_pid > 0 else os.getpid()
@@ -2221,6 +2386,7 @@ class LanRoomManager:
             self._primary_ip = str(ready_data.get("primaryIp") or "127.0.0.1")
             self._lan_ips = list(ready_data.get("lanIps") or [])
             self._sandbox_mode = str(ready_data.get("sandboxMode") or "local")
+            self._server_code_hash = str(ready_data.get("serverCodeHash") or compute_collab_server_code_hash())
             room_obj = ready_data.get("room")
             if isinstance(room_obj, dict):
                 pdf_key = str(abs_pdf)
@@ -2234,6 +2400,7 @@ class LanRoomManager:
         store_dir: Path,
         *,
         keep_pdf: Path | str | None = None,
+        keep_pdfs: list[Path | str] | None = None,
         remove_pdf: Path | str | None = None,
         clear_all: bool = False,
     ) -> None:
@@ -2244,7 +2411,12 @@ class LanRoomManager:
             raw = json.loads(rooms_file.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("rooms"), list):
                 return
-            keep_key = os.path.normcase(str(Path(keep_pdf).resolve())) if keep_pdf else ""
+            keep_keys: set[str] = set()
+            if keep_pdf:
+                keep_keys.add(os.path.normcase(str(Path(keep_pdf).resolve())))
+            for kp in (keep_pdfs or []):
+                if kp:
+                    keep_keys.add(os.path.normcase(str(Path(kp).resolve())))
             rem_key = os.path.normcase(str(Path(remove_pdf).resolve())) if remove_pdf else ""
             next_rooms: list[dict[str, Any]] = []
             if not clear_all:
@@ -2252,7 +2424,7 @@ class LanRoomManager:
                     if not isinstance(r, dict) or not r.get("pdfPath"):
                         continue
                     rkey = os.path.normcase(str(Path(str(r["pdfPath"])).resolve()))
-                    if keep_key and rkey != keep_key:
+                    if keep_keys and rkey not in keep_keys:
                         continue
                     if rem_key and rkey == rem_key:
                         continue
