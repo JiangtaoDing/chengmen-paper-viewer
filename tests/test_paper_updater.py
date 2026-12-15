@@ -647,6 +647,181 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
             self.assertTrue(rb["ok"])
             self.assertTrue(rb["collab_server_changed"])
 
+    def test_stale_ui_version_and_hash_detection(self) -> None:
+        # 1. Exact parity between paper_viewer load-time metadata and paper_updater on-disk status
+        local_ver = paper_updater.get_local_version(REPO_ROOT)
+        local_hash = paper_updater.get_local_ui_hash(REPO_ROOT)
+        self.assertEqual(paper_viewer._VIEWER_UI_VERSION, local_ver)
+        self.assertEqual(paper_viewer._VIEWER_UI_HASH, local_hash)
+        self.assertEqual(len(local_hash), 12)
+        self.assertTrue(all(ch in "0123456789abcdef" for ch in local_hash))
+
+        # 2. get_local_ui_hash normalizes CRLF vs LF and updates immediately on disk content changes
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plug = root / "plug"
+            data = root / "data"
+            _make_minimal_plugin_tree(plug, "1.0.9")
+            (plug / "paper_viewer.py").write_bytes(b"print('hello')\r\n")
+            h_crlf = paper_updater.get_local_ui_hash(plug)
+            (plug / "paper_viewer.py").write_bytes(b"print('hello')\n")
+            h_lf = paper_updater.get_local_ui_hash(plug)
+            self.assertEqual(h_crlf, h_lf)
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=data)
+            st1 = upd.get_status()
+            self.assertEqual(st1["disk_ui_hash"], h_lf)
+            (plug / "paper_viewer.py").write_bytes(b"print('updated')\n")
+            st2 = upd.get_status()
+            self.assertNotEqual(st2["disk_ui_hash"], h_lf)
+
+        # 3. Rendered HTML embeds VIEWER_UI_VERSION / VIEWER_UI_HASH and stale-UI controls
+        html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")
+        self.assertIn(f'const VIEWER_UI_VERSION = "{local_ver}";', html)
+        self.assertIn(f'const VIEWER_UI_HASH = "{local_hash}";', html)
+        for marker in (
+            'id="updReloadUiBtn"',
+            ".upd-btn.stale-ui",
+            "function computeUiStaleState(",
+            "pendingReloadConfirm",
+            "visibilitychange",
+        ):
+            self.assertIn(marker, html)
+        p3_idx = html.index("Phase 3: Multi-User Live OT")
+        self.assertNotIn(".innerHTML", html[p3_idx:])
+
+        # 4. Sidecar server.mjs uses composite mtime+size+version fingerprint + viewer content hash
+        #    with !== so pinned zip timestamps (2026-01-01) from install.ps1 never cause a reload loop
+        srv_mjs = (REPO_ROOT / "sidecars" / "paper_viewer" / "server.mjs").read_text(encoding="utf-8")
+        self.assertIn("PAPER_UPDATER_PY, PLUGIN_JSON, SIDECAR_BRIDGE_JS", srv_mjs)
+        self.assertIn("getWorkerCodeFingerprint", srv_mjs)
+        self.assertIn("getViewerContentHash", srv_mjs)
+        self.assertIn("curFp !== pyProcCodeFingerprint", srv_mjs)
+
+        # 5. Real Node.js behavioral test of computeUiStaleState & renderUpdaterUi across all states
+        node_bin = shutil.which("node")
+        if node_bin:
+            start_idx = html.index("function computeUiStaleState(")
+            end_idx = html.index("async function runUpdaterApply(")
+            js_snippet = html[start_idx:end_idx]
+            harness = f"""
+function makeEl() {{
+  const classes = new Set();
+  return {{
+    textContent: '',
+    title: '',
+    value: '',
+    disabled: false,
+    style: {{}},
+    classList: {{
+      add(c) {{ classes.add(c); }},
+      remove(c) {{ classes.delete(c); }},
+      toggle(c, force) {{
+        if (force === undefined) {{ if (classes.has(c)) classes.delete(c); else classes.add(c); return classes.has(c); }}
+        if (force) classes.add(c); else classes.delete(c);
+        return Boolean(force);
+      }},
+      contains(c) {{ return classes.has(c); }},
+    }},
+  }};
+}}
+function runCase(pageVer, pageHash, rpcToken, data, isMcpApp = true, stateOverrides = {{}}) {{
+  const updMenuBtn = makeEl(), updBtnLabel = makeEl(), updVersionTitle = makeEl(),
+        updInstallBadge = makeEl(), updStatusLine = makeEl(), updHostNoticeBox = makeEl(),
+        updHostNoticeText = makeEl(), updNotesBox = makeEl(), updReloadUiBtn = makeEl(),
+        updApplyBtn = makeEl(), updCheckBtn = makeEl(), updSkipBtn = makeEl(),
+        updRollbackBtn = makeEl(), updPolicySelect = makeEl(), updChannelSelect = makeEl(),
+        updMirrorInput = makeEl(), updMetaFooter = makeEl();
+  const updaterUiState = Object.assign({{
+    data: null, busy: false, hostNoticeToasted: false, lastActionError: '',
+    pendingApplyConfirm: false, pendingRollbackConfirm: false,
+    pendingReloadConfirm: false, pendingReloadWarnText: '',
+  }}, stateOverrides || {{}});
+  const window = {{ __CHENGMEN_RPC_TOKEN__: rpcToken }};
+  const document = {{ activeElement: null }};
+  const showToast = () => {{}};
+  const IS_MCP_APP = isMcpApp;
+  const VIEWER_UI_VERSION = pageVer;
+  const VIEWER_UI_HASH = pageHash;
+  {js_snippet}
+  renderUpdaterUi(data);
+  return {{
+    label: updBtnLabel.textContent,
+    btnTitle: updMenuBtn.title,
+    title: updVersionTitle.textContent,
+    status: updStatusLine.textContent,
+    staleClass: updMenuBtn.classList.contains('stale-ui'),
+    hasUpdClass: updMenuBtn.classList.contains('has-update'),
+    reloadDisp: updReloadUiBtn.style.display,
+    reloadText: updReloadUiBtn.textContent,
+    applyDisp: updApplyBtn.style.display,
+  }};
+}}
+const out = {{
+  fresh: runCase('1.0.9', 'aaaaaaaaaaaa', 'tok', {{ current_version: '1.0.9', disk_ui_hash: 'aaaaaaaaaaaa', update_available: false }}),
+  staleVerSidecar: runCase('1.0.8', 'aaaaaaaaaaaa', 'tok', {{ current_version: '1.0.9', disk_ui_hash: 'bbbbbbbbbbbb', update_available: false }}),
+  staleVerPureMcp: runCase('1.0.8', 'aaaaaaaaaaaa', '', {{ current_version: '1.0.9', disk_ui_hash: 'bbbbbbbbbbbb', update_available: false }}),
+  staleHashSameVer: runCase('1.0.9', 'aaaaaaaaaaaa', 'tok', {{ current_version: '1.0.9', disk_ui_hash: 'bbbbbbbbbbbb', update_available: false }}),
+  staleHttp: runCase('1.0.8', 'aaaaaaaaaaaa', '', {{ current_version: '1.0.9', disk_ui_hash: 'bbbbbbbbbbbb', update_available: false }}, false),
+  standaloneNoManifest: runCase('', 'aaaaaaaaaaaa', '', {{ current_version: '0.0.0', disk_ui_hash: 'bbbbbbbbbbbb', update_available: false }}, false),
+  staleAndOnline: runCase('1.0.8', 'aaaaaaaaaaaa', 'tok', {{ current_version: '1.0.9', disk_ui_hash: 'bbbbbbbbbbbb', update_available: true, latest_version: '1.0.10', manifest: {{ notes_zh: 'Release notes' }} }}),
+  pendingReload: runCase('1.0.8', 'aaaaaaaaaaaa', 'tok', {{ current_version: '1.0.9', disk_ui_hash: 'bbbbbbbbbbbb', update_available: false }}, true, {{ pendingReloadConfirm: true, pendingReloadWarnText: '⚠ 检测到有未保存的 LaTeX 修改，请在 8 秒内再次点击确认刷新。' }}),
+  onlineUpdate: runCase('1.0.9', 'aaaaaaaaaaaa', 'tok', {{ current_version: '1.0.9', disk_ui_hash: 'aaaaaaaaaaaa', update_available: true, latest_version: '1.0.10' }}),
+  emptyFallback: runCase('1.0.9', 'aaaaaaaaaaaa', 'tok', {{}}),
+}};
+console.log(JSON.stringify(out));
+"""
+            proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, f"Node test failed:\n{proc.stderr}")
+            res = json.loads(proc.stdout)
+
+            self.assertEqual(res["fresh"]["label"], "v1.0.9")
+            self.assertFalse(res["fresh"]["staleClass"])
+            self.assertEqual(res["fresh"]["reloadDisp"], "none")
+
+            self.assertEqual(res["staleVerSidecar"]["label"], "↻ 刷新 v1.0.9")
+            self.assertEqual(res["staleVerSidecar"]["title"], "页面 v1.0.8 → 已装 v1.0.9")
+            self.assertTrue(res["staleVerSidecar"]["staleClass"])
+            self.assertFalse(res["staleVerSidecar"]["hasUpdClass"])
+            self.assertEqual(res["staleVerSidecar"]["reloadDisp"], "inline-flex")
+            self.assertEqual(res["staleVerSidecar"]["reloadText"], "🔄 刷新至 v1.0.9")
+            self.assertIn("「🔄 刷新至 v1.0.9」", res["staleVerSidecar"]["status"])
+
+            self.assertEqual(res["staleVerPureMcp"]["label"], "⚠ 旧版 v1.0.8")
+            self.assertTrue(res["staleVerPureMcp"]["staleClass"])
+            self.assertEqual(res["staleVerPureMcp"]["reloadDisp"], "none")
+            self.assertIn("关闭此旧标签", res["staleVerPureMcp"]["status"])
+            self.assertIn("关闭此旧标签", res["staleVerPureMcp"]["btnTitle"])
+
+            self.assertEqual(res["staleHashSameVer"]["label"], "↻ 刷新页面")
+            self.assertTrue(res["staleHashSameVer"]["staleClass"])
+            self.assertEqual(res["staleHashSameVer"]["reloadDisp"], "inline-flex")
+            self.assertEqual(res["staleHashSameVer"]["reloadText"], "🔄 刷新加载新版界面")
+
+            self.assertEqual(res["staleHttp"]["label"], "↻ 刷新 v1.0.9")
+            self.assertEqual(res["staleHttp"]["reloadDisp"], "inline-flex")
+
+            self.assertEqual(res["standaloneNoManifest"]["label"], "↻ 刷新页面")
+            self.assertTrue(res["standaloneNoManifest"]["staleClass"])
+            self.assertEqual(res["standaloneNoManifest"]["reloadDisp"], "inline-flex")
+
+            self.assertEqual(res["staleAndOnline"]["label"], "↻ 刷新 v1.0.9")
+            self.assertTrue(res["staleAndOnline"]["staleClass"])
+            self.assertFalse(res["staleAndOnline"]["hasUpdClass"])
+            self.assertEqual(res["staleAndOnline"]["reloadDisp"], "inline-flex")
+            self.assertEqual(res["staleAndOnline"]["applyDisp"], "inline-flex")
+
+            self.assertEqual(res["pendingReload"]["reloadText"], "⚠ 再次点击确认刷新")
+            self.assertIn("未保存的 LaTeX 修改", res["pendingReload"]["status"])
+
+            self.assertEqual(res["onlineUpdate"]["label"], "⬆ v1.0.10")
+            self.assertTrue(res["onlineUpdate"]["hasUpdClass"])
+            self.assertFalse(res["onlineUpdate"]["staleClass"])
+            self.assertEqual(res["onlineUpdate"]["reloadDisp"], "none")
+            self.assertEqual(res["onlineUpdate"]["applyDisp"], "inline-flex")
+
+            self.assertEqual(res["emptyFallback"]["label"], "v1.0.9")
+            self.assertFalse(res["emptyFallback"]["staleClass"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

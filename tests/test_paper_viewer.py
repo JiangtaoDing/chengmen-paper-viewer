@@ -4144,10 +4144,15 @@ console.log('V105_DEDUPE_OK');
         if node_bin:
             fn_idle = extract_fn("function isEditorIdleForAutoUpdate(")
             fn_clear = extract_fn("function clearUpdaterConfirmState(")
+            fn_stale = extract_fn("function computeUiStaleState(")
             fn_render = extract_fn("function renderUpdaterUi(")
             fn_apply = extract_fn("async function runUpdaterApply(")
             harness = f"""
+const window = {{ __CHENGMEN_RPC_TOKEN__: 'tok' }};
 const document = {{ hidden: false, activeElement: null }};
+const IS_MCP_APP = true;
+const VIEWER_UI_VERSION = '1.0.6';
+const VIEWER_UI_HASH = 'aaaaaaaaaaaa';
 let texDirty = false;
 let texCompiling = false;
 const collabState = {{ connected: true, connecting: false }};
@@ -4156,6 +4161,7 @@ const updaterUiState = {{
   data: null, busy: false, idleRetryTimer: null, idleRetryCount: 0, hostNoticeToasted: false,
   lastActionError: '', pendingApplyConfirm: false, pendingApplyConfirmTimer: null,
   pendingApplyWarnText: '', pendingRollbackConfirm: false, pendingRollbackConfirmTimer: null,
+  pendingReloadConfirm: false, pendingReloadConfirmTimer: null, pendingReloadWarnText: '',
 }};
 const makeEl = () => ({{
   textContent: '', value: '', title: '', disabled: false,
@@ -4163,10 +4169,10 @@ const makeEl = () => ({{
 }});
 const updMenuBtn = makeEl(), updBtnLabel = makeEl(), updVersionTitle = makeEl(),
       updInstallBadge = makeEl(), updStatusLine = makeEl(), updHostNoticeBox = makeEl(),
-      updHostNoticeText = makeEl(), updNotesBox = makeEl(), updApplyBtn = makeEl(),
-      updCheckBtn = makeEl(), updSkipBtn = makeEl(), updRollbackBtn = makeEl(),
-      updPolicySelect = makeEl(), updChannelSelect = makeEl(), updMirrorInput = makeEl(),
-      updMetaFooter = makeEl();
+      updHostNoticeText = makeEl(), updNotesBox = makeEl(), updReloadUiBtn = makeEl(),
+      updApplyBtn = makeEl(), updCheckBtn = makeEl(), updSkipBtn = makeEl(),
+      updRollbackBtn = makeEl(), updPolicySelect = makeEl(), updChannelSelect = makeEl(),
+      updMirrorInput = makeEl(), updMetaFooter = makeEl();
 const toasts = [];
 function showToast(m) {{ toasts.push(String(m)); }}
 let applyCalls = 0;
@@ -4183,6 +4189,7 @@ async function triggerPostUpdateReload() {{ reloadCalls += 1; }}
 
 {fn_idle}
 {fn_clear}
+{fn_stale}
 {fn_render}
 {fn_apply}
 

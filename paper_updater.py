@@ -182,6 +182,18 @@ def get_local_version(plugin_root: Path | None = None) -> str:
     return ver or "0.0.0"
 
 
+def get_local_ui_hash(plugin_root: Path | None = None) -> str:
+    """Return the normalized 12-char SHA-256 prefix of paper_viewer.py on disk."""
+    root = Path(plugin_root).resolve() if plugin_root else PLUGIN_ROOT
+    pv = root / "paper_viewer.py"
+    if not pv.is_file():
+        return ""
+    try:
+        return sha256_text_normalized(pv)[:12]
+    except Exception:
+        return ""
+
+
 def parse_semver(ver: str) -> tuple[int, int, int, int, tuple[tuple[int, Any], ...]]:
     """Parse SemVer into a sortable tuple where release > prerelease."""
     m = _SEMVER_RE.match(str(ver or ""))
@@ -920,6 +932,7 @@ class PaperUpdater:
         return {
             "ok": True,
             "current_version": local_ver,
+            "disk_ui_hash": get_local_ui_hash(self.plugin_root),
             "latest_version": latest_ver,
             "update_available": update_available,
             "is_skipped": is_skipped,

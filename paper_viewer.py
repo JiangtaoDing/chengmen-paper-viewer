@@ -14,6 +14,7 @@ import argparse
 import base64
 from collections import OrderedDict
 import gzip
+import hashlib
 import http.server
 import inspect
 import json
@@ -3864,6 +3865,34 @@ def collab_http_proxy_for(
     )
 
 
+def _read_viewer_ui_build_meta() -> tuple[str, str]:
+    """Capture the plugin version and normalized paper_viewer.py SHA-256 prefix at module load time."""
+    here = Path(__file__).resolve()
+    ver = ""
+    try:
+        pjson = here.parent / "plugin.json"
+        if pjson.is_file():
+            raw = pjson.read_text(encoding="utf-8-sig")
+            cleaned = re.sub(r",(\s*[}\]])", r"\1", raw)
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                ver = str(obj.get("version") or "").strip()
+    except Exception:
+        ver = ""
+    ui_hash = ""
+    try:
+        raw_bytes = here.read_bytes()
+        if b"\x00" not in raw_bytes:
+            raw_bytes = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        ui_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    except Exception:
+        ui_hash = ""
+    return ver, ui_hash
+
+
+_VIEWER_UI_VERSION, _VIEWER_UI_HASH = _read_viewer_ui_build_meta()
+
+
 def render_viewer_html(
     *,
     mode: str = "http",
@@ -3895,6 +3924,8 @@ def render_viewer_html(
         .replace("__SCRIPT_NONCE_ATTR__", nonce_attr)
         .replace("__VIEWER_MODE__", mode_json)
         .replace("__VIEWER_SESSION_TOKEN__", token_json)
+        .replace("__VIEWER_UI_VERSION__", json.dumps(_VIEWER_UI_VERSION).replace("<", "\\u003c"))
+        .replace("__VIEWER_UI_HASH__", json.dumps(_VIEWER_UI_HASH).replace("<", "\\u003c"))
     )
 
 
@@ -6347,6 +6378,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border-color: rgba(21, 128, 61, 0.45);
       background: rgba(34, 197, 94, 0.12);
     }
+    .upd-btn.stale-ui {
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.6);
+      background: rgba(245, 158, 11, 0.16);
+      font-weight: 600;
+    }
+    [data-theme="light"] .upd-btn.stale-ui {
+      color: #b45309;
+      border-color: rgba(180, 83, 9, 0.45);
+      background: rgba(245, 158, 11, 0.14);
+    }
     .upd-dot {
       width: 6px;
       height: 6px;
@@ -6357,6 +6399,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.24);
     }
     .upd-btn.has-update .upd-dot { display: inline-block; }
+    .upd-btn.stale-ui .upd-dot {
+      display: inline-block;
+      background: #f59e0b;
+      box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.28);
+    }
     .upd-popover {
       display: none;
       position: fixed;
@@ -7460,6 +7507,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
             <div id="updNotesBox" class="upd-notes-box"></div>
             <div class="upd-actions-row">
+              <button id="updReloadUiBtn" type="button" class="tex-compile-btn" style="display:none;">🔄 刷新加载新版界面</button>
               <button id="updApplyBtn" type="button" class="tex-compile-btn" style="display:none;">⬇ 立即更新</button>
               <button id="updCheckBtn" type="button">↻ 检查更新</button>
               <button id="updSkipBtn" type="button" style="display:none;">跳过此版</button>
@@ -7969,6 +8017,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const VIEWER_MODE = __VIEWER_MODE__;
     const VIEWER_TOKEN = __VIEWER_SESSION_TOKEN__;
+    const VIEWER_UI_VERSION = __VIEWER_UI_VERSION__;
+    const VIEWER_UI_HASH = __VIEWER_UI_HASH__;
     const IS_MCP_APP = (VIEWER_MODE === 'mcp-app') || (window.__CHENGMEN_MODE__ === 'mcp-app');
     const MCP_BRIDGE = IS_MCP_APP ? (window.__CHENGMEN_MCP_BRIDGE__ || null) : null;
     if (IS_MCP_APP && document.body) {
@@ -21519,6 +21569,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const updHostNoticeText = document.getElementById('updHostNoticeText');
     const updDismissNoticeBtn = document.getElementById('updDismissNoticeBtn');
     const updNotesBox = document.getElementById('updNotesBox');
+    const updReloadUiBtn = document.getElementById('updReloadUiBtn');
     const updApplyBtn = document.getElementById('updApplyBtn');
     const updCheckBtn = document.getElementById('updCheckBtn');
     const updSkipBtn = document.getElementById('updSkipBtn');
@@ -21528,6 +21579,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const updMirrorInput = document.getElementById('updMirrorInput');
     const updSaveMirrorBtn = document.getElementById('updSaveMirrorBtn');
     const updMetaFooter = document.getElementById('updMetaFooter');
+
+    if (updBtnLabel && VIEWER_UI_VERSION) {
+      updBtnLabel.textContent = `v${VIEWER_UI_VERSION}`;
+    }
 
     const updaterUiState = {
       data: null,
@@ -21541,7 +21596,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       pendingApplyWarnText: '',
       pendingRollbackConfirm: false,
       pendingRollbackConfirmTimer: null,
+      pendingReloadConfirm: false,
+      pendingReloadConfirmTimer: null,
+      pendingReloadWarnText: '',
+      lastLocalStatusPollAt: 0,
     };
+
+    function hasPendingUpdaterConfirm() {
+      return Boolean(
+        updaterUiState.pendingApplyConfirm
+        || updaterUiState.pendingRollbackConfirm
+        || updaterUiState.pendingReloadConfirm
+      );
+    }
 
     function clearUpdaterConfirmState() {
       updaterUiState.pendingApplyConfirm = false;
@@ -21554,6 +21621,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (updaterUiState.pendingRollbackConfirmTimer) {
         clearTimeout(updaterUiState.pendingRollbackConfirmTimer);
         updaterUiState.pendingRollbackConfirmTimer = null;
+      }
+      updaterUiState.pendingReloadConfirm = false;
+      updaterUiState.pendingReloadWarnText = '';
+      if (updaterUiState.pendingReloadConfirmTimer) {
+        clearTimeout(updaterUiState.pendingReloadConfirmTimer);
+        updaterUiState.pendingReloadConfirmTimer = null;
       }
     }
 
@@ -21678,29 +21751,73 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       window.location.reload();
     }
 
+    function computeUiStaleState(data) {
+      const curVer = String((data && data.current_version) || '0.0.0').trim() || '0.0.0';
+      const pageVer = String(VIEWER_UI_VERSION || '').trim();
+      const pageHash = String(VIEWER_UI_HASH || '').trim();
+      const diskUiHash = String((data && data.disk_ui_hash) || '').trim();
+      const uiStaleVersion = Boolean(pageVer && curVer && curVer !== '0.0.0' && pageVer !== curVer);
+      const uiStaleBuild = Boolean(!uiStaleVersion && pageHash && diskUiHash && pageHash !== diskUiHash);
+      return {
+        curVer,
+        pageVer,
+        displayVer: (curVer && curVer !== '0.0.0') ? curVer : (pageVer || '0.0.0'),
+        uiStaleVersion,
+        uiStaleBuild,
+        uiNeedsReload: uiStaleVersion || uiStaleBuild,
+      };
+    }
+
     function renderUpdaterUi(data) {
       if (!data || typeof data !== 'object') return;
       updaterUiState.data = data;
-      const curVer = String(data.current_version || '0.0.0');
+      const stale = computeUiStaleState(data);
+      const curVer = stale.curVer;
+      const displayVer = stale.displayVer;
       const latVer = String(data.latest_version || '');
       const hasUpd = Boolean(data.update_available);
       const isSkipped = Boolean(data.is_skipped);
       const showAlert = hasUpd && !isSkipped;
+      const isPureMcpApp = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__);
+      const reloadBtnLabel = stale.uiStaleVersion ? `🔄 刷新至 v${curVer}` : '🔄 刷新加载新版界面';
       const install = (data.install && typeof data.install === 'object') ? data.install : {};
       const manifest = (data.manifest && typeof data.manifest === 'object') ? data.manifest : null;
       const backups = Array.isArray(data.backups) ? data.backups : [];
 
       if (updMenuBtn) {
-        updMenuBtn.classList.toggle('has-update', showAlert);
-        updMenuBtn.title = showAlert
-          ? `发现新版本 v${latVer}（当前 v${curVer}），点击查看更新并一键热升级`
-          : `Chengmen Paper Viewer v${curVer}（点击检查更新与配置自动更新）`;
+        updMenuBtn.classList.toggle('stale-ui', stale.uiNeedsReload);
+        updMenuBtn.classList.toggle('has-update', !stale.uiNeedsReload && showAlert);
+        if (stale.uiStaleVersion) {
+          updMenuBtn.title = isPureMcpApp
+            ? `当前旧版 MCP App 标签页仍在运行 v${stale.pageVer}（本机已安装 v${curVer}），请关闭此旧标签并改用原生侧栏「Chengmen 论文双语阅读器」`
+            : `当前标签页仍在运行旧版 v${stale.pageVer}，本机已安装 v${curVer}，点击刷新以加载新版界面`;
+        } else if (stale.uiStaleBuild) {
+          updMenuBtn.title = isPureMcpApp
+            ? `本机插件界面已更新（v${displayVer}），当前旧版 MCP App 标签页无法原地重载，请关闭此旧标签并改用原生侧栏「Chengmen 论文双语阅读器」`
+            : `本机插件界面已更新（v${displayVer}），当前标签页仍为旧缓存，点击刷新以生效`;
+        } else if (showAlert) {
+          updMenuBtn.title = `发现新版本 v${latVer}（当前 v${displayVer}），点击查看更新并一键热升级`;
+        } else {
+          updMenuBtn.title = `Chengmen Paper Viewer v${displayVer}（点击检查更新与配置自动更新）`;
+        }
       }
       if (updBtnLabel) {
-        updBtnLabel.textContent = showAlert ? `⬆ v${latVer}` : `v${curVer}`;
+        if (stale.uiStaleVersion) {
+          updBtnLabel.textContent = isPureMcpApp ? `⚠ 旧版 v${stale.pageVer}` : `↻ 刷新 v${curVer}`;
+        } else if (stale.uiStaleBuild) {
+          updBtnLabel.textContent = isPureMcpApp ? '⚠ 界面已过期' : '↻ 刷新页面';
+        } else {
+          updBtnLabel.textContent = showAlert ? `⬆ v${latVer}` : `v${displayVer}`;
+        }
       }
       if (updVersionTitle) {
-        updVersionTitle.textContent = hasUpd ? `v${curVer} → v${latVer}` : `当前版本 v${curVer}`;
+        if (stale.uiStaleVersion) {
+          updVersionTitle.textContent = `页面 v${stale.pageVer} → 已装 v${curVer}`;
+        } else if (stale.uiStaleBuild) {
+          updVersionTitle.textContent = `页面待刷新 (v${displayVer})`;
+        } else {
+          updVersionTitle.textContent = hasUpd ? `v${displayVer} → v${latVer}` : `当前版本 v${displayVer}`;
+        }
       }
       if (updInstallBadge) {
         if (install.dev_protected) {
@@ -21716,6 +21833,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (updaterUiState.busy) {
           updStatusLine.textContent = '⏳ 正在执行更新/校验操作，请勿关闭窗口...';
           updStatusLine.style.color = '';
+        } else if (updaterUiState.pendingReloadConfirm) {
+          updStatusLine.textContent = updaterUiState.pendingReloadWarnText || '⚠ 刷新页面将重新加载界面，请在 8 秒内再次点击确认刷新。';
+          updStatusLine.style.color = 'var(--todo, #f6b73c)';
         } else if (updaterUiState.pendingApplyConfirm) {
           updStatusLine.textContent = updaterUiState.pendingApplyWarnText || '⚠ 更新后将刷新页面，请在 8 秒内再次点击按钮确认立即更新。';
           updStatusLine.style.color = 'var(--todo, #f6b73c)';
@@ -21725,6 +21845,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         } else if (updaterUiState.lastActionError) {
           updStatusLine.textContent = `❌ ${updaterUiState.lastActionError}`;
           updStatusLine.style.color = '#f87171';
+        } else if (stale.uiNeedsReload) {
+          const oldDesc = stale.uiStaleVersion ? `旧版前端 v${stale.pageVer}` : '旧版缓存页面';
+          updStatusLine.textContent = isPureMcpApp
+            ? `⚠ 当前旧版 MCP App 标签页仍停留在${oldDesc}（本机已安装 v${displayVer}），请关闭此旧标签并打开侧栏「Chengmen 论文双语阅读器」。`
+            : `⚠ 当前标签页仍在运行${oldDesc}（本机已安装 v${displayVer}），点击下方「${reloadBtnLabel}」即可生效。`;
+          updStatusLine.style.color = 'var(--todo, #f6b73c)';
         } else if (install.dev_protected && hasUpd) {
           updStatusLine.textContent = `🔒 发现新版本 v${latVer}（${install.reason || '当前目录处于开发保护状态，已禁止自动覆写'}）`;
           updStatusLine.style.color = 'var(--todo, #f6b73c)';
@@ -21737,10 +21863,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           updStatusLine.textContent = `发现新版本 v${latVer}${skipTag}${brkTag}`;
           updStatusLine.style.color = '';
         } else if (data.last_checked_iso) {
-          updStatusLine.textContent = `已是最新版本 v${curVer}`;
+          updStatusLine.textContent = `已是最新版本 v${displayVer}`;
           updStatusLine.style.color = '';
         } else {
-          updStatusLine.textContent = `当前运行 v${curVer}，点击「检查更新」获取最新 Release`;
+          updStatusLine.textContent = `当前运行 v${displayVer}，点击「检查更新」获取最新 Release`;
           updStatusLine.style.color = '';
         }
       }
@@ -21764,6 +21890,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           updNotesBox.textContent = '';
           updNotesBox.classList.remove('open');
         }
+      }
+
+      if (updReloadUiBtn) {
+        updReloadUiBtn.style.display = (stale.uiNeedsReload && !isPureMcpApp) ? 'inline-flex' : 'none';
+        updReloadUiBtn.disabled = updaterUiState.busy;
+        updReloadUiBtn.textContent = updaterUiState.pendingReloadConfirm
+          ? '⚠ 再次点击确认刷新'
+          : reloadBtnLabel;
+        updReloadUiBtn.title = stale.uiStaleVersion
+          ? `重载当前标签页以从 v${stale.pageVer} 切换至已安装的 v${curVer}`
+          : '重载当前标签页以加载最新同步的插件界面';
       }
 
       if (updApplyBtn) {
@@ -21889,8 +22026,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function refreshUpdaterStatus(doCheck = false, forceCheck = false) {
       if (_IS_REMOTE_GUEST_PAGE) return;
+      if (!forceCheck && (updaterUiState.busy || hasPendingUpdaterConfirm())) return;
+      updaterUiState.lastLocalStatusPollAt = Date.now();
       try {
         const res = await callUpdaterApi(doCheck ? 'check' : 'status', { force: forceCheck });
+        if (!forceCheck && (updaterUiState.busy || hasPendingUpdaterConfirm())) return;
         if (res) {
           renderUpdaterUi(res);
           if (doCheck && res.should_auto_apply) {
@@ -21935,6 +22075,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (updaterUiState.busy) return;
         clearUpdaterConfirmState();
         updaterUiState.lastActionError = '';
+        updaterUiState.lastLocalStatusPollAt = Date.now();
         updaterUiState.busy = true;
         renderUpdaterUi(updaterUiState.data || {});
         try {
@@ -21947,7 +22088,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (res && res.update_available) {
             showToast(`发现新版本 v${res.latest_version}！`);
           } else if (res && res.ok) {
-            showToast(`当前已是最新版本 v${res.current_version}`);
+            const staleNow = computeUiStaleState(res);
+            const isPureMcpNow = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__);
+            const btnTxt = staleNow.uiStaleVersion ? `🔄 刷新至 v${staleNow.curVer}` : '🔄 刷新加载新版界面';
+            showToast(
+              staleNow.uiNeedsReload
+                ? (isPureMcpNow
+                  ? `本机已安装最新 v${res.current_version}，请关闭此旧标签页并改用侧栏「Chengmen 论文双语阅读器」`
+                  : `本机已安装最新 v${res.current_version}，当前标签页仍在运行旧界面，请点击「${btnTxt}」生效`)
+                : `当前已是最新版本 v${res.current_version}`
+            );
           } else {
             showToast('检查更新失败：' + String((res && res.error) || '请检查网络或配置国内镜像'));
           }
@@ -21957,6 +22107,76 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
           showToast(updaterUiState.lastActionError);
         }
+      };
+    }
+
+    if (updReloadUiBtn) {
+      updReloadUiBtn.onclick = async () => {
+        if (updaterUiState.busy) return;
+        const isPureMcpApp = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__);
+        if (isPureMcpApp) {
+          const cur = (updaterUiState.data && updaterUiState.data.current_version) || '';
+          showToast(`请关闭此旧标签页，并改用原生侧栏「Chengmen 论文双语阅读器」以加载最新${cur ? ' v' + cur : '界面'}。`);
+          return;
+        }
+        const reloadWarn = [];
+        if (typeof texDirty !== 'undefined' && texDirty) reloadWarn.push('有未保存的 LaTeX 修改（刷新将丢弃）');
+        if (typeof texCompiling !== 'undefined' && texCompiling) reloadWarn.push('正在编译 LaTeX');
+        if (!IS_MCP_APP && typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running) {
+          reloadWarn.push('局域网协同房间正在运行（重启服务会断开）');
+        } else if (typeof collabState !== 'undefined' && collabState && collabState.connected) {
+          reloadWarn.push('当前正在多人协同房间中');
+        }
+        if (reloadWarn.length && !updaterUiState.pendingReloadConfirm) {
+          clearUpdaterConfirmState();
+          updaterUiState.lastActionError = '';
+          updaterUiState.pendingReloadConfirm = true;
+          updaterUiState.pendingReloadWarnText = `⚠ 检测到${reloadWarn.join('、')}，请在 8 秒内再次点击确认刷新。`;
+          updaterUiState.pendingReloadConfirmTimer = setTimeout(() => {
+            updaterUiState.pendingReloadConfirm = false;
+            updaterUiState.pendingReloadWarnText = '';
+            updaterUiState.pendingReloadConfirmTimer = null;
+            if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          }, 8000);
+          renderUpdaterUi(updaterUiState.data || {});
+          showToast(updaterUiState.pendingReloadWarnText);
+          return;
+        }
+        clearUpdaterConfirmState();
+        updaterUiState.lastActionError = '';
+        updaterUiState.busy = true;
+        renderUpdaterUi(updaterUiState.data || {});
+        if (IS_MCP_APP) {
+          showToast('🔄 正在刷新加载新版界面...');
+          setTimeout(() => { window.location.reload(); }, 120);
+          return;
+        }
+        // Standalone HTTP mode: restart local Python server so the refreshed page serves updated disk code
+        const rawVer = String((updaterUiState.data && updaterUiState.data.current_version) || '').trim();
+        const targetVer = (rawVer && rawVer !== '0.0.0') ? rawVer : '';
+        showToast(`🔄 正在重启本地服务并加载新版界面${targetVer ? ' (v' + targetVer + ')' : ''}...`);
+        let oldInstanceId = '';
+        try {
+          const rResp = await fetch('/api/restart', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Viewer-Token': VIEWER_TOKEN,
+            },
+            body: '{}',
+          });
+          const rData = await rResp.json().catch(() => null);
+          if (!rResp.ok && rResp.status === 400) {
+            updaterUiState.busy = false;
+            updaterUiState.lastActionError = (rData && rData.error) || '当前为嵌入式服务，请由宿主程序重启以加载新版界面';
+            renderUpdaterUi(updaterUiState.data || {});
+            showToast('❌ ' + updaterUiState.lastActionError);
+            return;
+          }
+          if (rData && rData.instanceId) oldInstanceId = String(rData.instanceId);
+          await waitForServerVersionReady('/api/healthz', targetVer, oldInstanceId, 24);
+        } catch (_) {}
+        window.location.reload();
       };
     }
 
@@ -22094,6 +22314,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           await refreshUpdaterStatus(true, false);
         }
       }, 4500);
+      // Lightweight local-only status re-check on tab focus (0 network calls) so stale tabs
+      // immediately switch their badge to "↻ 刷新" after an upgrade in another tab / CLI.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible' || _IS_REMOTE_GUEST_PAGE) return;
+        if (updaterUiState.busy || hasPendingUpdaterConfirm()) return;
+        const now = Date.now();
+        if (now - (updaterUiState.lastLocalStatusPollAt || 0) < 15000) return;
+        refreshUpdaterStatus(false, false);
+      });
     }
   </script>
 </body>

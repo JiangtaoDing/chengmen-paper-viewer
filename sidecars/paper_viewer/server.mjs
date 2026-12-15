@@ -10,7 +10,7 @@
  */
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -189,7 +189,8 @@ const HEAD_SHIELD_INJECT = `<script src="/preload.js"></script>
 // ---- Persistent stdio bridge to mcp_server.py ----
 
 let pyProc = null;
-let pyProcCodeMtime = 0;
+let pyProcCodeFingerprint = '';
+let pyProcViewerHash = '';
 let workerNeedsRestart = false;
 let nextRpcId = 1;
 const pendingRpc = new Map();
@@ -206,21 +207,39 @@ function recyclePythonWorkerIfIdle() {
   workerNeedsRestart = false;
 }
 
-function getWorkerCodeMtime() {
-  let m = 0;
-  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY, PAPER_UPDATER_PY, SIDECAR_BRIDGE_JS]) {
+function getWorkerCodeFingerprint() {
+  const parts = [`ver:${readPluginVersion()}`];
+  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY, PAPER_UPDATER_PY, PLUGIN_JSON, SIDECAR_BRIDGE_JS]) {
     try {
-      m = Math.max(m, statSync(p).mtimeMs);
+      const st = statSync(p);
+      parts.push(`${st.mtimeMs}:${st.size}`);
     } catch {
-      // ignore missing
+      parts.push('missing');
     }
   }
-  return m;
+  return parts.join('|');
+}
+
+function getViewerContentHash() {
+  try {
+    const raw = readFileSync(PAPER_VIEWER_PY);
+    const hasNull = raw.includes(0);
+    const norm = hasNull
+      ? raw
+      : Buffer.from(raw.toString('binary').replace(/\r\n/g, '\n').replace(/\r/g, '\n'), 'binary');
+    return createHash('sha256').update(norm).digest('hex').slice(0, 12);
+  } catch {
+    return '';
+  }
 }
 
 function ensurePythonWorker({ forceIfStale = false } = {}) {
-  const curMtime = getWorkerCodeMtime();
-  const isStale = workerNeedsRestart || curMtime > pyProcCodeMtime;
+  const curFp = getWorkerCodeFingerprint();
+  const viewerHashComputed = forceIfStale || !pyProc || pyProc.killed || pyProc.exitCode !== null;
+  const curViewerHash = viewerHashComputed ? getViewerContentHash() : pyProcViewerHash;
+  const isStale = workerNeedsRestart
+    || (curFp !== pyProcCodeFingerprint)
+    || (forceIfStale && Boolean(curViewerHash) && curViewerHash !== pyProcViewerHash);
   if (pyProc && !pyProc.killed && pyProc.exitCode === null) {
     if (!isStale || (!forceIfStale && pendingRpc.size > 0)) {
       return pyProc;
@@ -233,7 +252,8 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
     pyProc = null;
   }
   workerNeedsRestart = false;
-  pyProcCodeMtime = curMtime;
+  pyProcCodeFingerprint = curFp;
+  pyProcViewerHash = viewerHashComputed ? curViewerHash : getViewerContentHash();
   const child = spawn(
     PYTHON_EXE,
     ['-B', MCP_SERVER_PY, '--data-dir', DATA_DIR],
