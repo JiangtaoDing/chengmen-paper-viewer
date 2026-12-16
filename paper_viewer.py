@@ -8444,6 +8444,63 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       toastTimer = setTimeout(() => toast.classList.remove('show'), 1900);
     }
 
+    function _execCommandCopySync(text) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = String(text ?? '');
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;';
+        document.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function copyTextToClipboard(text) {
+      const str = String(text ?? '');
+      // 1. Inside Antigravity Sidecar / MCP App iframe, browser clipboard APIs are often blocked
+      //    by iframe Permissions Policy, so write directly via the local app-only RPC tool first.
+      if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+        try {
+          const res = await MCP_BRIDGE.callTool('app_copy_clipboard', { text: str });
+          if (res && res.ok) return true;
+        } catch (_) {}
+      }
+      // 2. Standard Async Clipboard API (top-level localhost / HTTPS browser)
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(str);
+          return true;
+        } catch (_) {}
+      }
+      // 3. Synchronous DOM textarea + execCommand fallback
+      if (_execCommandCopySync(str)) return true;
+      // 4. Standalone HTTP backend OS clipboard fallback
+      if (!IS_MCP_APP) {
+        try {
+          const r = await fetch('/api/clipboard', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Viewer-Token': SESSION_TOKEN || '',
+            },
+            body: JSON.stringify({ text: str }),
+          });
+          if (r.ok) {
+            const j = await r.json();
+            if (j && j.ok) return true;
+          }
+        } catch (_) {}
+      }
+      return false;
+    }
+
     function updateOpenTexButton() {
       if (!openTexBtn) return;
       const show = IS_MCP_APP && !auxPaneUnsupported && Boolean(currentTexUri);
@@ -9398,9 +9455,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           return;
         }
       }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(prompt);
+      if (await copyTextToClipboard(prompt)) {
         showToast('已复制会刊标杆补齐指令到剪贴板');
+      } else {
+        showToast('复制失败');
       }
     }
 
@@ -9498,14 +9556,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     async function copyReviewComposerPrompt() {
       const { prompt, label } = buildReviewComposerPrompt();
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(prompt);
-          showToast(`已复制 ${label} 的完整提问到剪贴板`);
-          return true;
-        }
-      } catch (e) {
-        console.error(e);
+      if (await copyTextToClipboard(prompt)) {
+        showToast(`已复制 ${label} 的完整提问到剪贴板`);
+        return true;
       }
       showToast('剪贴板不可用，请手动复制输入框内容');
       return false;
@@ -13820,8 +13873,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         MCP_BRIDGE.sendMessage(prompt).then(r => {
           showToast(r && r.ok ? `已将批注 ${thread.id} 发给 Agent 修改` : '发送给 Agent 失败');
         }).catch(() => showToast('发送给 Agent 失败'));
-      } else if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(prompt).then(() => showToast('已复制批注修改指令到剪贴板')).catch(() => showToast('复制失败'));
+      } else {
+        copyTextToClipboard(prompt).then(ok => showToast(ok ? '已复制批注修改指令到剪贴板' : '复制失败'));
       }
     }
 
@@ -16161,14 +16214,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         copyBtn.className = 'copy-id-btn';
         copyBtn.textContent = '复制编号';
         copyBtn.title = `复制 ${item.id} (${item.lines || 'P' + item.page})`;
-        copyBtn.onclick = (e) => {
+        copyBtn.onclick = async (e) => {
           e.stopPropagation();
           const tag = `${item.id} (${item.lines || 'P' + item.page})`;
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(tag).then(() => showToast(`已复制 ${tag}`)).catch(() => showToast(tag));
-          } else {
-            showToast(tag);
-          }
+          const ok = await copyTextToClipboard(tag);
+          showToast(ok ? `已复制 ${tag}` : `复制失败：${tag}`);
         };
         metaRow.appendChild(copyBtn);
 
@@ -17624,8 +17674,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       commentsExportMdBtn.onclick = async () => {
         try {
           const res = await callCommentsApi({ action: 'export_markdown', include_resolved: commentsFilterMode === 'all' });
-          if (res && res.markdown && navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(res.markdown);
+          if (res && res.markdown && await copyTextToClipboard(res.markdown)) {
             showToast('已复制批注 Markdown 清单到剪贴板');
           } else {
             showToast('导出完成（当前环境不支持剪贴板）');
@@ -17817,11 +17866,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (texAssetCopyBtn) {
       texAssetCopyBtn.onclick = () => {
         if (!currentAssetSnippet) return;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(currentAssetSnippet).then(() => showToast('已复制 \\includegraphics 代码')).catch(() => showToast(currentAssetSnippet));
-        } else {
-          showToast(currentAssetSnippet);
-        }
+        copyTextToClipboard(currentAssetSnippet).then(ok => showToast(ok ? '已复制 \\includegraphics 代码' : currentAssetSnippet));
       };
     }
     if (texAssetInsertBtn) {
@@ -19436,13 +19481,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             btn.textContent = labels[rk] || rk;
             btn.title = link;
             btn.onclick = async () => {
-              try {
-                if (navigator.clipboard && navigator.clipboard.writeText) {
-                  await navigator.clipboard.writeText(link);
-                  showToast(`已复制 ${rk} 权限邀请链接`);
-                  return;
-                }
-              } catch (_) {}
+              if (await copyTextToClipboard(link)) {
+                showToast(`已复制 ${rk} 权限邀请链接`);
+                return;
+              }
               showToast(`邀请链接: ${link}`);
             };
             collabInviteBtns.appendChild(btn);
@@ -21354,13 +21396,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     if (collabLanFwBtn) {
       collabLanFwBtn.onclick = async () => {
         const cmd = lanRoomState.firewallCmd || `netsh advfirewall firewall add rule name="Chengmen Collab ${lanRoomState.port}" dir=in action=allow protocol=TCP localport=${lanRoomState.port}`;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(cmd);
-            showToast('已复制防火墙放行命令（在管理员 PowerShell 中粘贴运行即可）');
-            return;
-          }
-        } catch (_) {}
+        if (await copyTextToClipboard(cmd)) {
+          showToast('已复制防火墙放行命令（在管理员 PowerShell 中粘贴运行即可）');
+          return;
+        }
         showToast(cmd);
       };
     }
@@ -22601,7 +22640,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room", "/api/venue_refs", "/api/venue_refs/search", "/api/venue_refs/download", "/api/update", "/api/restart"):
+        if parsed.path not in ("/api/locks", "/api/tex", "/api/compile", "/api/files", "/api/git", "/api/comments", "/api/history", "/api/diff_pdf", "/api/edits", "/api/projects", "/api/lan_room", "/api/venue_refs", "/api/venue_refs/search", "/api/venue_refs/download", "/api/update", "/api/restart", "/api/clipboard"):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -22653,6 +22692,15 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             file_param = payload.get("file")
             if file_param is not None and not isinstance(file_param, str):
                 self._send_json(400, {"error": "'file' must be a string"})
+                return
+
+            if parsed.path == "/api/clipboard":
+                txt = payload.get("text")
+                if not isinstance(txt, str):
+                    self._send_json(400, {"error": "'text' must be a string"})
+                    return
+                res = copy_text_to_os_clipboard(txt)
+                self._send_json(200 if res.get("ok") else 500, res)
                 return
 
             if parsed.path == "/api/tex":
@@ -23020,6 +23068,97 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": str(e)})
         except Exception:
             self._send_json(500, {"error": "Internal server error while updating locks"})
+
+
+def copy_text_to_os_clipboard(text: str) -> dict:
+    """Write UTF-8 text directly to the local OS clipboard (fallback for sandboxed iframes)."""
+    if not isinstance(text, str):
+        raise ValueError("'text' must be a string")
+    if len(text) > 512 * 1024:
+        raise ValueError("Clipboard text exceeds 512 KB limit")
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            user32.OpenClipboard.argtypes = [wintypes.HWND]
+            user32.OpenClipboard.restype = wintypes.BOOL
+            user32.EmptyClipboard.argtypes = []
+            user32.EmptyClipboard.restype = wintypes.BOOL
+            user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+            user32.SetClipboardData.restype = wintypes.HANDLE
+            user32.CloseClipboard.argtypes = []
+            user32.CloseClipboard.restype = wintypes.BOOL
+            kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalLock.restype = wintypes.LPVOID
+            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalUnlock.restype = wintypes.BOOL
+            kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+            buf = text.encode("utf-16-le") + b"\x00\x00"
+            h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(buf))
+            if not h_mem:
+                raise OSError("GlobalAlloc failed")
+            ptr = kernel32.GlobalLock(h_mem)
+            if not ptr:
+                kernel32.GlobalFree(h_mem)
+                raise OSError("GlobalLock failed")
+            ctypes.memmove(ptr, buf, len(buf))
+            kernel32.GlobalUnlock(h_mem)
+
+            opened = False
+            for _ in range(5):
+                if user32.OpenClipboard(None):
+                    opened = True
+                    break
+                time.sleep(0.02)
+            if not opened:
+                kernel32.GlobalFree(h_mem)
+                raise OSError("OpenClipboard failed")
+            try:
+                user32.EmptyClipboard()
+                if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                    kernel32.GlobalFree(h_mem)
+                    raise OSError("SetClipboardData failed")
+            finally:
+                user32.CloseClipboard()
+            return {"ok": True, "method": "win32"}
+        except Exception as exc:
+            try:
+                subprocess.run(
+                    ["clip.exe"],
+                    input=text.encode("utf-16-le"),
+                    check=True,
+                    timeout=5,
+                )
+                return {"ok": True, "method": "clip.exe"}
+            except Exception:
+                return {"ok": False, "error": f"Windows clipboard error: {exc}"}
+
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=5)
+            return {"ok": True, "method": "pbcopy"}
+        except Exception as exc:
+            return {"ok": False, "error": f"macOS clipboard error: {exc}"}
+
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
+                return {"ok": True, "method": cmd[0]}
+            except Exception:
+                continue
+    return {"ok": False, "error": "No system clipboard utility available"}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
