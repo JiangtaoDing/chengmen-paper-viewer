@@ -182,21 +182,31 @@ function initChengmenMcpBridge() {
     }
   }
 
-  const ready = (async () => {
-    try {
-      await app.connect();
-      connected = true;
-      const ctx = app.getHostContext();
-      if (ctx) {
-        lastHostContext = { ...(lastHostContext || {}), ...ctx };
-        applyHostContextToDocument(lastHostContext);
-      }
-      return bridge;
-    } catch (err) {
-      connectError = err;
-      throw err;
+  let readyPromise = null;
+  function ensureReady() {
+    if (connected) return Promise.resolve(bridge);
+    if (!readyPromise) {
+      readyPromise = (async () => {
+        try {
+          await app.connect();
+          connected = true;
+          connectError = null;
+          const ctx = app.getHostContext();
+          if (ctx) {
+            lastHostContext = { ...(lastHostContext || {}), ...ctx };
+            applyHostContextToDocument(lastHostContext);
+          }
+          return bridge;
+        } catch (err) {
+          connectError = err;
+          readyPromise = null;
+          throw err;
+        }
+      })();
     }
-  })();
+    return readyPromise;
+  }
+  const ready = ensureReady();
 
   function getCapabilities() {
     const raw = connected ? (app.getHostCapabilities() || {}) : {};
@@ -223,27 +233,41 @@ function initChengmenMcpBridge() {
       return Promise.reject(makeAbortError());
     }
 
-    return ready.then(
+    return ensureReady().then(
       () =>
         new Promise((resolve, reject) => {
           if (signal && signal.aborted) {
             reject(makeAbortError());
             return;
           }
+          let onAbort = null;
+          const cleanupSignal = () => {
+            if (signal && onAbort) {
+              try { signal.removeEventListener('abort', onAbort); } catch (_) {}
+              onAbort = null;
+            }
+          };
           const job = {
             name: String(name),
             args: args && typeof args === 'object' ? stripUndefinedDeep(args) : {},
             priority,
             signal,
             seq: nextSeq++,
-            resolve,
-            reject,
+            resolve: (val) => {
+              cleanupSignal();
+              resolve(val);
+            },
+            reject: (err) => {
+              cleanupSignal();
+              reject(err);
+            },
           };
           if (signal) {
-            const onAbort = () => {
+            onAbort = () => {
               const idx = pendingQueue.indexOf(job);
               if (idx !== -1) {
                 pendingQueue.splice(idx, 1);
+                cleanupSignal();
                 reject(makeAbortError());
               }
             };
@@ -256,7 +280,7 @@ function initChengmenMcpBridge() {
   }
 
   async function sendMessage(text, opts = {}) {
-    await ready;
+    await ensureReady();
     if (!getCapabilities().message) {
       return { ok: false, isError: true, unsupported: true };
     }
@@ -272,7 +296,7 @@ function initChengmenMcpBridge() {
   }
 
   async function updateModelContext(input, structuredContent) {
-    await ready;
+    await ensureReady();
     if (!getCapabilities().updateModelContext) {
       return { ok: false, isError: true, unsupported: true };
     }
@@ -294,7 +318,7 @@ function initChengmenMcpBridge() {
   }
 
   async function openLink(urlOrParams) {
-    await ready;
+    await ensureReady();
     const url = typeof urlOrParams === 'string' ? urlOrParams : urlOrParams?.url;
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
       return { ok: false, isError: true, error: 'Only http/https links are supported' };
@@ -307,7 +331,7 @@ function initChengmenMcpBridge() {
   }
 
   async function openFileInAuxPane(fileUri) {
-    await ready;
+    await ensureReady();
     if (typeof fileUri !== 'string' || !fileUri.startsWith('file://')) {
       return { ok: false, isError: true, error: 'Invalid file:// URI' };
     }

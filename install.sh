@@ -75,8 +75,12 @@ fi
 
 # 2-5. Use Python stdlib for mirror fallback, strict HTTPS allowlist & SHA-256 verification, safe extraction & backup
 "$PYTHON_BIN" - "$MANIFEST_URL" "$MIRROR" "$TARGET" "$INSTALL_DIR" "$CHANNEL" "$PYTHON_BIN" <<'PY'
-import hashlib, json, os, re, shutil, stat, sys, tempfile, time, urllib.parse, urllib.request, zipfile
+import hashlib, json, os, re, shutil, stat, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
+
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 
 manifest_url, mirror, target, explicit_install_dir, channel, python_bin = sys.argv[1:7]
 home = Path.home()
@@ -108,41 +112,83 @@ def assert_allowed_asset_url(url: str) -> None:
     if parsed.scheme != "https" or host not in allowed_hosts:
         raise ValueError(f"Refused untrusted asset URL in manifest.json: {url}")
 
-def candidates(url: str) -> list[str]:
+def assert_url_allowed(url: str, hosts: set[str]) -> None:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and is_local_test and host in ("127.0.0.1", "localhost"):
+        return
+    if parsed.scheme == "https" and is_local_test and host in ("127.0.0.1", "localhost"):
+        return
+    if parsed.scheme != "https" or host not in hosts:
+        raise ValueError(f"Refused untrusted URL: {url}")
+
+def candidates(url: str) -> list[tuple[str, set[str]]]:
     parsed = urllib.parse.urlparse(url)
     is_gh = parsed.scheme == "https" and (parsed.hostname or "").lower() in allowed_hosts
-    out = []
+    out: list[tuple[str, set[str]]] = []
+    seen: set[str] = set()
     if mirror and is_gh:
         m = mirror.strip()
         if not m.startswith("https://"):
             raise SystemExit("Mirror URL must start with https://")
-        out.append(m.rstrip("/") + "/" + url)
-    out.append(url)
+        m_host = (urllib.parse.urlparse(m).hostname or "").lower()
+        c_url = m.replace("{url}", url) if "{url}" in m else (m.rstrip("/") + "/" + url)
+        if c_url not in seen:
+            seen.add(c_url)
+            out.append((c_url, allowed_hosts | ({m_host} if m_host else set())))
+    if url not in seen:
+        seen.add(url)
+        out.append((url, set(allowed_hosts)))
     if is_gh:
         for fb in fallbacks:
-            c = fb.rstrip("/") + "/" + url
-            if c not in out:
-                out.append(c)
+            fb_host = (urllib.parse.urlparse(fb).hostname or "").lower()
+            c_url = fb.rstrip("/") + "/" + url
+            if c_url not in seen:
+                seen.add(c_url)
+                out.append((c_url, allowed_hosts | ({fb_host} if fb_host else set())))
     return out
 
-def fetch(url: str, timeout: float = 30.0) -> bytes:
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "http" and is_local_test and host in ("127.0.0.1", "localhost"):
-        pass
-    elif parsed.scheme != "https":
-        raise ValueError(f"Refused non-HTTPS download URL: {url}")
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hosts: set[str]) -> None:
+        super().__init__()
+        self._hosts = hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            assert_url_allowed(resolved, self._hosts)
+        except ValueError as exc:
+            raise urllib.error.URLError(str(exc)) from exc
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+def fetch(url: str, hosts: set[str], *, timeout: float = 30.0, max_bytes: int = MAX_ARCHIVE_BYTES) -> bytes:
+    assert_url_allowed(url, hosts)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(hosts))
     req = urllib.request.Request(url, headers={"User-Agent": "chengmen-installer/1.1"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    with opener.open(req, timeout=timeout) as r:
+        assert_url_allowed(r.geturl(), hosts)
+        cl = r.headers.get("Content-Length")
+        if cl and cl.isdigit() and int(cl) > max_bytes:
+            raise ValueError(f"Remote asset exceeds size limit ({int(cl)} > {max_bytes} bytes)")
+        chunks = []
+        total = 0
+        while True:
+            buf = r.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"Download exceeded size cap ({max_bytes} bytes)")
+            chunks.append(buf)
+        return b"".join(chunks)
 
 print("[2/5] Fetching release manifest...")
 manifest = None
 last_err = ""
-for u in candidates(manifest_url):
+for u, cand_hosts in candidates(manifest_url):
     try:
         print(f"  -> {u}")
-        obj = json.loads(fetch(u, timeout=15.0).decode("utf-8-sig"))
+        obj = json.loads(fetch(u, cand_hosts, timeout=15.0, max_bytes=MAX_MANIFEST_BYTES).decode("utf-8-sig"))
         if not isinstance(obj, dict) or not obj.get("version") or not isinstance(obj.get("asset"), dict):
             raise ValueError("Malformed manifest.json")
         ver_str = str(obj.get("version") or "").strip()
@@ -171,10 +217,10 @@ tmp_root = Path(tempfile.mkdtemp(prefix="chengmen_install_"))
 try:
     zip_path = tmp_root / f"chengmen-paper-viewer-v{ver}.zip"
     downloaded_from = ""
-    for u in candidates(asset_url):
+    for u, cand_hosts in candidates(asset_url):
         try:
             print(f"  -> {u}")
-            raw = fetch(u, timeout=60.0)
+            raw = fetch(u, cand_hosts, timeout=60.0, max_bytes=MAX_ARCHIVE_BYTES)
             actual = hashlib.sha256(raw).hexdigest().lower()
             if actual != expected_sha:
                 print(f"  ! SHA-256 mismatch from {u}, trying next source...", file=sys.stderr)
@@ -191,13 +237,17 @@ try:
     unpacked = tmp_root / "unpacked"
     unpacked.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
+        total_uncompressed = 0
         for info in zf.infolist():
             mode = (info.external_attr >> 16) & 0o170000
             if mode == stat.S_IFLNK:
                 raise SystemExit(f"Refused symlink in archive: {info.filename}")
             rel = info.filename.replace("\\", "/").strip("/")
-            if not rel:
+            if not rel or rel == ".":
                 continue
+            total_uncompressed += int(info.file_size or 0)
+            if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                raise SystemExit("Archive exceeds maximum uncompressed size limit (200 MiB)")
             target_p = (unpacked / rel).resolve()
             if target_p != unpacked.resolve() and unpacked.resolve() not in target_p.parents:
                 raise SystemExit(f"Unsafe zip path: {info.filename}")
@@ -223,7 +273,7 @@ try:
     )
     new_rel_set = set(new_rels)
 
-    def install_into(install_dir: Path, data_dir: Path, configure_codex: bool) -> None:
+    def install_into(install_dir: Path, data_dir: Path, configure_codex: bool, target_tag: str = "default") -> None:
         install_dir = install_dir.expanduser().resolve()
         data_dir = data_dir.expanduser().resolve()
         if (install_dir / ".git").exists() or (install_dir / ".chengmen_dev_lock").exists():
@@ -251,7 +301,12 @@ try:
 
         print(f"      Installing to {install_dir} ...")
         if install_dir.exists() and old_ver:
-            backup_id = f"v{old_ver}_{time.strftime('%Y%m%d_%H%M%S')}"
+            base_backup_id = f"v{old_ver}_{time.strftime('%Y%m%d_%H%M%S')}_{target_tag}"
+            backup_id = base_backup_id
+            bk_idx = 1
+            while (data_dir / "updates" / "backups" / backup_id).exists():
+                backup_id = f"{base_backup_id}_{bk_idx}"
+                bk_idx += 1
             bdir = data_dir / "updates" / "backups" / backup_id
             bfiles = bdir / "files"
             bfiles.mkdir(parents=True, exist_ok=True)
@@ -301,7 +356,7 @@ try:
                             "--data-dir",
                             str(data_dir),
                             "--host-mode",
-                            "agent",
+                            "auto",
                         ],
                     }
                 }
@@ -358,18 +413,20 @@ try:
     print(f"[4/5] Installing release files (target={target})...")
     installed_dirs = []
     if explicit_install_dir:
+        if target == "all":
+            raise SystemExit("Cannot combine --install-dir with --target all. Use --target antigravity or --target codex.")
         is_codex = (target == "codex")
         p_dst = Path(explicit_install_dir).expanduser().resolve()
-        install_into(p_dst, codex_data_dir if is_codex else agy_data_dir, is_codex)
+        install_into(p_dst, codex_data_dir if is_codex else agy_data_dir, is_codex, "codex" if is_codex else "antigravity")
         installed_dirs.append(p_dst)
     else:
         if target in ("antigravity", "all"):
             p_agy = (home / ".gemini" / "config" / "plugins" / "chengmen-paper-viewer").resolve()
-            install_into(p_agy, agy_data_dir, False)
+            install_into(p_agy, agy_data_dir, False, "antigravity")
             installed_dirs.append(p_agy)
         if target in ("codex", "all"):
             p_cdx = (home / ".agents" / "plugins" / "chengmen-paper-viewer").resolve()
-            install_into(p_cdx, codex_data_dir, True)
+            install_into(p_cdx, codex_data_dir, True, "codex")
             installed_dirs.append(p_cdx)
 
     print(f"[5/5] Done! Installed Chengmen Paper Viewer v{ver}.")

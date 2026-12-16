@@ -26,8 +26,8 @@ import {
   updateLineAttributionForOp,
 } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, RoomRegistry } from './rooms.mjs';
-import { buildSandboxCommand, CompileScheduler, publishUserBuildToShared, safeUserSlug, userBuildDirFor } from './sandbox_compiler.mjs';
-import { computeServerCodeHash, startCollabServer } from './server.mjs';
+import { buildSandboxCommand, compileSharedInSandbox, CompileScheduler, publishUserBuildToShared, safeUserSlug, syncWorkspaceIncremental, userBuildDirFor } from './sandbox_compiler.mjs';
+import { computeServerCodeHash, startCollabServer, syncPostSaveToEngine } from './server.mjs';
 import { attachWebSocketServer, connectWebSocket } from './ws_lite.mjs';
 
 function waitForWsMessage(ws, predicate, timeoutMs = 8000) {
@@ -282,7 +282,8 @@ test('rooms & sandbox_compiler: enforces strict RBAC, path confinement, and sand
 
     // Commenter can add comments & build diff pdf, but NOT save/compile tex
     assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_comments', { action: 'create_thread' }).ok, true);
-    assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_build_diff_pdf', {}).ok, true);
+    assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_build_diff_pdf', {}).ok, false);
+    assert.equal(authorizeAndScopeToolCall(room, 'editor', 'app_build_diff_pdf', {}).ok, true);
     assert.equal(authorizeAndScopeToolCall(room, 'commenter', 'app_compile_tex', {}).ok, false);
 
     // Editor can save/compile tex, but NOT git push or restore history or toggle locks
@@ -1833,6 +1834,258 @@ test('v1.1.0 security & stability: malformed URI 400 (H5), relay session hijack 
     assert.equal(peakRunning, 1, 'CompileScheduler must never exceed maxConcurrent=1');
   } finally {
     await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1 security & resilience: RBAC open_browser/diff/venue confinement, ext/BOM/case OT guards, ws_lite RFC6455, sandbox stale-pdf, relay overflow & sidecar DNS-rebinding', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v111-'));
+  try {
+    const paperDir = join(tmp, 'paper');
+    mkdirSync(paperDir, { recursive: true });
+    const pdfPath = join(paperDir, 'paper.pdf');
+    const texPath = join(paperDir, 'paper.tex');
+    writeFileSync(pdfPath, '%PDF-1.4\n% minimal\n', 'utf-8');
+    // Write with UTF-8 BOM to verify BOM stripping (MED #11)
+    writeFileSync(texPath, '\uFEFF\\documentclass{article}\n\\begin{document}\nLine A\nLine B\n\\end{document}\n', 'utf-8');
+
+    const reg = new RoomRegistry(join(tmp, 'data'));
+    const room = reg.createOrGetRoom({ pdfPath, roomId: 'v111' });
+
+    // 1. HIGH #3 & #9: open_browser stripped on open_paper; venue_refs confined to paperDir
+    const opScope = authorizeAndScopeToolCall(room, 'viewer', 'open_paper', { open_browser: true });
+    assert.equal(opScope.ok, true);
+    assert.equal(opScope.scopedArgs.open_browser, undefined, 'open_browser must be stripped in collab rooms');
+    const vrScope = authorizeAndScopeToolCall(room, 'viewer', 'app_get_venue_refs', {});
+    assert.equal(vrScope.ok, true);
+    assert.equal(vrScope.scopedArgs._restrict_to_paper_dir, true);
+    const vrsScope = authorizeAndScopeToolCall(room, 'editor', 'app_save_venue_refs', { target_venue: 'ICML' });
+    assert.equal(vrsScope.ok, true);
+    assert.equal(vrsScope.scopedArgs._restrict_to_paper_dir, true);
+
+    // 2. HIGH #8: resolveSafeRelPath blocks non-manuscript extensions, locks, companions, hidden dirs
+    const eng = new RoomCollabEngine({ roomId: 'v111', paperDir, pdfPath });
+    for (const badRel of ['paper.locks.json', 'paper_zh.json', '.env', 'script.sh', '.venv/a.tex', 'node_modules/a.tex']) {
+      assert.throws(() => eng.resolveSafeRelPath(badRel), `Must reject ${badRel}`);
+    }
+
+    // 3. MED #11 (BOM strip + rapid external edit) & MED #9 (case-insensitive map on win32/darwin)
+    const doc = eng.openDoc('paper.tex');
+    assert.equal(doc.content.startsWith('\uFEFF'), false, 'UTF-8 BOM must be stripped on openDoc');
+    if (process.platform === 'win32' || process.platform === 'darwin') {
+      const sameDoc = eng.openDoc('PAPER.tex');
+      assert.strictEqual(sameDoc, doc, 'Case variants must map to the same doc on case-insensitive FS');
+    }
+    // Equal-length rapid external disk edit must be detected immediately
+    writeFileSync(texPath, '\\documentclass{article}\n\\begin{document}\nLine X\nLine B\n\\end{document}\n', 'utf-8');
+    const refreshed = eng.openDoc('paper.tex');
+    assert.ok(refreshed.content.includes('Line X'), 'Equal-length rapid external disk edit must be detected');
+    assert.equal(refreshed.rev, 1);
+
+    // 4. MED #13: commitDraft with mergedContent and omitted expectedRev must NOT silently clobber concurrent live OT
+    const rev1Content = refreshed.content;
+    eng.saveDraft('Alice', 'paper.tex', rev1Content.replace('Line X', 'Alice Draft'));
+    // Bob pushes a live OT edit while Alice holds draft -> rev 2
+    const bobOp = computeMinimalOp(rev1Content, rev1Content.replace('Line X', 'Bob Live Edit'));
+    const bobRes = eng.applyClientOp('paper.tex', refreshed.rev, bobOp, { clientId: 'bob1', user: 'Bob' });
+    assert.equal(bobRes.ok, true);
+    assert.equal(refreshed.rev, 2);
+    // Alice submits mergedContent WITHOUT expectedRev -> must merge/conflict against baseRev (1), NOT silently overwrite Bob!
+    const noExpRes = eng.commitDraft('Alice', 'paper.tex', {
+      mergedContent: rev1Content.replace('Line X', 'Alice Unchecked Overwrite'),
+      user: 'Alice',
+    });
+    assert.equal(noExpRes.ok, false, 'Omitted expectedRev with stale draft base must reject conflict instead of clobbering Bob');
+    assert.equal(noExpRes.hasConflicts, true);
+    assert.ok(refreshed.content.includes('Bob Live Edit'), 'Bob live edit must remain intact');
+
+    // 5. LOW #15: Cross-host same-role deviceId spoof must NOT evict victim
+    eng.addClient({ clientId: 'victim', user: 'Alice', role: 'editor', ws: { send() {}, close() {} }, deviceId: 'dev_shared', hostKey: 'net_victim' });
+    const fakeRelayMap = new Map([['victim', { lastSeen: Date.now() - 60000, hidden: false }]]);
+    const spoofRes = eng.evictStaleClientsOnReconnect({
+      deviceId: 'dev_shared',
+      hostKey: 'net_attacker',
+      role: 'editor',
+      staleRelayMs: 1000,
+      relayLookup: fakeRelayMap,
+    });
+    assert.equal(spoofRes.evictedIds.length, 0, 'Different hostKey must not evict client by spoofed deviceId');
+    assert.equal(eng.clients.has('victim'), true);
+
+    // 6. HIGH #12: syncWorkspaceIncremental replaces equal-length discarded draft overlay in buildDir
+    const buildDir = join(tmp, 'build');
+    const draftOverlay = new Map([['paper.tex', refreshed.content.replace('Line B', 'Line Z')]]);
+    syncWorkspaceIncremental(paperDir, buildDir, 'paper', draftOverlay);
+    assert.ok(readFileSync(join(buildDir, 'paper.tex'), 'utf-8').includes('Line Z'));
+    // Now discard draft (empty overlay) — same byte length, buildDir mtime >= src mtime -> must still restore Line B!
+    syncWorkspaceIncremental(paperDir, buildDir, 'paper', new Map());
+    assert.ok(readFileSync(join(buildDir, 'paper.tex'), 'utf-8').includes('Line B'), 'Discarded equal-length draft must be overwritten by shared source');
+
+    // 7. HIGH #12: sandbox_compiler must NOT return ok:true on failing compiler with pre-existing stale PDF & log
+    const staleDir = join(tmp, 'stale_build');
+    mkdirSync(staleDir, { recursive: true });
+    writeFileSync(join(staleDir, 'paper.tex'), '\\documentclass{article}\\begin{document}Hi\\end{document}\n', 'utf-8');
+    writeFileSync(join(staleDir, 'paper.pdf'), '%PDF-1.4\n% stale\n', 'utf-8');
+    writeFileSync(join(staleDir, 'paper.log'), 'Output written on paper.pdf (1 page).\n', 'utf-8');
+    const badDocker = await compileSharedInSandbox({
+      paperDir: staleDir,
+      rootTexName: 'paper.tex',
+      engine: 'pdflatex',
+      sandboxMode: 'docker',
+      dockerImage: 'nonexistent-chengmen-image-for-test:0',
+      timeoutMs: 5000,
+    });
+    assert.equal(badDocker.ok, false, 'Failing sandbox build must not report ok:true from stale PDF/log');
+
+    // 8. HIGH #10: ws_lite RFC 6455 control frame & UTF-8 close reason validation
+    const wsSrv = createServer();
+    let lastCloseCode = null;
+    attachWebSocketServer(wsSrv, {
+      heartbeatMs: 0,
+      onUpgrade: () => ({ ok: true, context: {} }),
+      onConnection: (ws) => {
+        ws.on('close', (code) => { lastCloseCode = code; });
+      },
+    });
+    await new Promise((r) => wsSrv.listen(0, '127.0.0.1', r));
+    const wsPort = wsSrv.address().port;
+    try {
+      const cli = await connectWebSocket(`ws://127.0.0.1:${wsPort}/`);
+      // Send fragmented ping control frame (fin=0, opcode=0x9, masked, 0-byte payload) -> server MUST close 1002
+      const badPing = Buffer.from([0x09, 0x80, 0x01, 0x02, 0x03, 0x04]);
+      const closedP = new Promise((r) => cli.once('close', (code) => r(code)));
+      cli.socket.write(badPing);
+      const cliCode = await closedP;
+      assert.equal(cliCode, 1002, 'Fragmented control frame must trigger RFC 6455 protocol error 1002');
+      assert.equal(lastCloseCode, 1002);
+
+      // CJK close reason > 123 UTF-8 bytes must truncate safely without corrupting frame
+      const cli2 = await connectWebSocket(`ws://127.0.0.1:${wsPort}/`);
+      const longCjk = '协同连接测试关闭原因'.repeat(10); // 300 UTF-8 bytes
+      const closed2 = new Promise((r) => cli2.once('close', (code, reason) => r({ code, reason })));
+      cli2.close(1000, longCjk);
+      const res2 = await closed2;
+      assert.equal(res2.code, 1000);
+    } finally {
+      await new Promise((r) => wsSrv.close(r));
+    }
+
+    // 9. CRIT #1 & HIGH #3: Sidecar server.mjs DNS rebinding guard, fail-closed auth & graceful worker retire
+    const scSrc = readFileSync(new URL('../sidecars/paper_viewer/server.mjs', import.meta.url), 'utf-8');
+    assert.ok(scSrc.includes('isValidLoopbackHost'), 'Sidecar must enforce Host header loopback validation');
+    assert.ok(scSrc.includes('isSidecarOriginAllowed'), 'Sidecar must enforce fail-closed Origin/Token auth');
+    assert.ok(scSrc.includes('retirePythonWorker'), 'Sidecar must gracefully retire Python workers via stdin EOF');
+    assert.ok(scSrc.includes('_orphanedIds'), 'Sidecar must track timed-out RPC IDs in a Set');
+    assert.ok(scSrc.includes('415'), 'Sidecar must enforce application/json Content-Type on /_sidecar/*');
+
+    // 10. HIGH #14 (Gate 1 fix): syncPostSaveToEngine MUST consume app_save_tex disk write into lastDisk*
+    //     so engine.flushDoc() never double-merges, injects spurious conflicts, or wipes concurrent OT edits.
+    {
+      const otDir = join(tmp, 'sync_post_save');
+      mkdirSync(otDir, { recursive: true });
+      const bMsgs = [];
+      const engOt = new RoomCollabEngine({ roomId: 'ot_sync', paperDir: otDir, pdfPath: join(otDir, 'm.pdf') });
+      engOt.addClient({
+        clientId: 'watcher',
+        user: 'Watcher',
+        role: 'editor',
+        ws: { send(m) { bMsgs.push(typeof m === 'string' ? JSON.parse(m) : m); }, close() {} },
+      });
+
+      // Case A: Bob's concurrent OT flushed to disk BEFORE Alice's stale app_save_tex wrote baseText
+      const fA = join(otDir, 'case_a.tex');
+      writeFileSync(fA, 'Line 1\nLine 2\n', 'utf-8');
+      const dA = engOt.openDoc('case_a.tex');
+      const preRevA = dA.rev;
+      const preContentA = dA.content;
+      const opBobA = computeMinimalOp(preContentA, 'Line 1\nLine 2 Bob\n');
+      engOt.applyClientOp('case_a.tex', preRevA, opBobA, { clientId: 'bob', user: 'Bob' });
+      engOt.flushDoc('case_a.tex');
+      // Alice's stale save overwrites disk with baseText
+      writeFileSync(fA, preContentA, 'utf-8');
+      const resA = syncPostSaveToEngine(engOt, 'case_a.tex', {
+        user: 'Alice',
+        preSaveRev: preRevA,
+        preSaveContent: preContentA,
+      });
+      assert.equal(resA.preservedConcurrentOt, true);
+      assert.equal(engOt.getDoc('case_a.tex').content, 'Line 1\nLine 2 Bob\n', 'Bob OT must NOT be wiped by stale save');
+      assert.equal(readFileSync(fA, 'utf-8'), 'Line 1\nLine 2 Bob\n');
+
+      // Case B: Non-overlapping edits — Alice saves Line 1 while Bob edits Line 2 via OT and flushes first
+      const fB = join(otDir, 'case_b.tex');
+      writeFileSync(fB, 'Line 1\nLine 2\n', 'utf-8');
+      const dB = engOt.openDoc('case_b.tex');
+      const preRevB = dB.rev;
+      const preContentB = dB.content;
+      const opBobB = computeMinimalOp(preContentB, 'Line 1\nLine 2 Bob\n');
+      engOt.applyClientOp('case_b.tex', preRevB, opBobB, { clientId: 'bob', user: 'Bob' });
+      engOt.flushDoc('case_b.tex');
+      writeFileSync(fB, 'Line 1 Alice\nLine 2\n', 'utf-8');
+      bMsgs.length = 0;
+      const resB = syncPostSaveToEngine(engOt, 'case_b.tex', {
+        user: 'Alice',
+        preSaveRev: preRevB,
+        preSaveContent: preContentB,
+      });
+      assert.equal(resB.preservedConcurrentOt, true);
+      assert.equal(engOt.getDoc('case_b.tex').content, 'Line 1 Alice\nLine 2 Bob\n', 'Clean non-overlapping merge must have ZERO spurious conflict markers');
+      assert.equal(readFileSync(fB, 'utf-8'), 'Line 1 Alice\nLine 2 Bob\n');
+      assert.equal(bMsgs.filter((m) => m.type === 'doc_sync').length, 1, 'Must emit exactly 1 doc_sync');
+
+      // Case C: Overlapping edits — Alice & Bob edit same line (Bob unflushed) -> single conflict block, NOT nested
+      const fC = join(otDir, 'case_c.tex');
+      writeFileSync(fC, 'Alpha\nBeta\n', 'utf-8');
+      const dC = engOt.openDoc('case_c.tex');
+      const preRevC = dC.rev;
+      const preContentC = dC.content;
+      const opBobC = computeMinimalOp(preContentC, 'Alpha Bob\nBeta\n');
+      engOt.applyClientOp('case_c.tex', preRevC, opBobC, { clientId: 'bob', user: 'Bob' });
+      writeFileSync(fC, 'Alpha Alice\nBeta\n', 'utf-8');
+      bMsgs.length = 0;
+      syncPostSaveToEngine(engOt, 'case_c.tex', {
+        user: 'Alice',
+        preSaveRev: preRevC,
+        preSaveContent: preContentC,
+      });
+      const finalC = readFileSync(fC, 'utf-8');
+      assert.equal((finalC.match(/<<<<<<</g) || []).length, 1, `Must have single conflict marker, not nested:\n${finalC}`);
+      assert.equal(bMsgs.filter((m) => m.type === 'doc_sync').length, 1, 'Must emit exactly 1 doc_sync for overlapping merge');
+      engOt.flushAll();
+    }
+
+    // 11. MED #12: Relay queue coalesces presence and emits resync_required on op overflow
+    const srv = await startCollabServer({
+      host: '127.0.0.1',
+      port: 0,
+      pdfPath,
+      roomId: 'rly_v111',
+      dataDir: join(tmp, 'srv_data'),
+      quiet: true,
+    });
+    try {
+      const rlyUrl = `${srv.baseUrl}/r/rly_v111/api/relay`;
+      const rObj = srv.registry.getRoom('rly_v111');
+      const hdrs = { 'Content-Type': 'application/json', 'X-Collab-Token': rObj.tokens.editor };
+      const cResp = await fetch(rlyUrl, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ action: 'connect', user: 'FloodVictim', tabId: 'tv1' }),
+      });
+      const cJson = await cResp.json();
+      assert.equal(cJson.ok, true);
+      const rEntry = srv.relayClients.get(cJson.clientId);
+      assert.ok(rEntry);
+      // Push 50 presence updates -> must coalesce to 1
+      for (let i = 0; i < 50; i++) rEntry.ws.send({ type: 'presence', members: [{ n: i }] });
+      assert.equal(rEntry.queue.filter((m) => m.type === 'presence').length, 1);
+      // Overflow queue with >520 ops -> must emit resync_required
+      for (let i = 0; i < 530; i++) rEntry.ws.send({ type: 'op', file: 'paper.tex', rev: i + 1, op: [1] });
+      assert.ok(rEntry.queue.some((m) => m.type === 'resync_required' && m.file === 'paper.tex'), 'Overflowed relay queue must emit resync_required');
+    } finally {
+      await srv.close();
+    }
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

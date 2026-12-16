@@ -234,6 +234,11 @@ async function runMultiPassBuild({
     }
   };
 
+  const logFile = join(workDir, `${stem}.log`);
+  try {
+    if (existsSync(logFile)) unlinkSync(logFile);
+  } catch {}
+
   const pass1 = await runCommandSafe(
     buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
     timeoutMs,
@@ -291,13 +296,27 @@ async function runMultiPassBuild({
         anyTimedOut = anyTimedOut || Boolean(pass3.timedOut);
       }
     }
+  } else if (!anyTimedOut && lastPass.ok && existsSync(logFile)) {
+    try {
+      const p1Log = readFileSync(logFile, 'utf-8');
+      if (/Rerun to get|Label\(s\) may have changed/i.test(p1Log)) {
+        const pass2 = await runCommandSafe(
+          buildSandboxCommand({ workDir, rootTexName, engine: safeEngine, sandboxMode, dockerImage, runKind: 'latex' }),
+          timeoutMs,
+        );
+        combinedLog += `\n--- pass 2 ---\n${pass2.stdout}`;
+        lastPass = pass2;
+        anyTimedOut = anyTimedOut || Boolean(pass2.timedOut);
+      }
+    } catch {}
   }
 
-  const logFile = join(workDir, `${stem}.log`);
-  const fullLog = existsSync(logFile) ? readFileSync(logFile, 'utf-8') : combinedLog;
+  const logExists = existsSync(logFile);
+  const fullLog = logExists ? readFileSync(logFile, 'utf-8') : combinedLog;
   const errors = parseLatexLogErrors(fullLog, basename(rootTexName));
   const pdfExists = existsSync(outPdf);
-  const ok = pdfExists && !anyTimedOut && (lastPass.ok || errors.length === 0);
+  const hasOutputWritten = logExists && /Output written on/i.test(fullLog);
+  const ok = pdfExists && !anyTimedOut && (lastPass.ok || (hasOutputWritten && errors.length === 0));
   const elapsedMs = Date.now() - t0;
 
   return {
@@ -422,7 +441,13 @@ export function syncWorkspaceIncremental(srcDir, dstDir, rootStem, overlayMap = 
             const sst = statSync(sp);
             const dst = statSync(dp);
             if (sst.size === dst.size && sst.mtimeMs <= dst.mtimeMs + 1) {
-              needCopy = false;
+              // Compare bytes for editable source files so equal-length discarded draft overlays never linger
+              const isTextSource = sst.size <= 2 * 1024 * 1024 && ['.tex', '.bib', '.cls', '.sty', '.bst', '.md', '.txt'].includes(ext);
+              if (isTextSource) {
+                needCopy = Buffer.compare(readFileSync(sp), readFileSync(dp)) !== 0;
+              } else {
+                needCopy = false;
+              }
             }
           } catch {
             needCopy = true;

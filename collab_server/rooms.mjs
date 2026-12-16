@@ -319,7 +319,7 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     app_get_state: 'viewer',
     app_save_state: 'viewer',
 
-    app_build_diff_pdf: 'commenter',
+    app_build_diff_pdf: 'editor',
 
     app_save_tex: 'editor',
     app_compile_tex: 'editor',
@@ -373,6 +373,7 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     delete args.paper_dir;
     delete args.file;
     delete args.zh_path;
+    delete args.open_browser;
   } else if (toolName === 'app_select_paper') {
     // Rooms are pinned to a single manuscript PDF; reject switching to an unrelated PDF
     // so subsequent room-scoped RPCs never mix metadata of another file with room.pdfPath.
@@ -394,6 +395,14 @@ export function authorizeAndScopeToolCall(room, role, toolName, rawArgs = {}) {
     delete args.paper_dir;
     delete args.file;
     delete args.zh_path;
+    if (
+      toolName === 'app_get_venue_refs'
+      || toolName === 'app_save_venue_refs'
+      || toolName === 'app_search_venue_refs'
+      || toolName === 'app_download_venue_ref'
+    ) {
+      args._restrict_to_paper_dir = true;
+    }
   }
 
   return { ok: true, scopedArgs: args };

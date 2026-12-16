@@ -6,7 +6,7 @@
         "-B",
         "mcp_server.py",
         "--host-mode",
-        "agent"
+        "auto"
       ]
     }
   }

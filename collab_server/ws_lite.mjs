@@ -9,6 +9,17 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_FRAG_CHUNKS = 256;
+
+function truncateUtf8Bytes(raw, maxBytes = 123) {
+  const buf = Buffer.from(String(raw || ''), 'utf-8');
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end);
+}
 
 export const WS_STATE = {
   OPEN: 1,
@@ -150,7 +161,7 @@ export class WebSocketConnection extends EventEmitter {
     const wasOpen = this.readyState === WS_STATE.OPEN;
     this.readyState = WS_STATE.CLOSING;
     if (wasOpen && !this.socket.destroyed) {
-      const reasonBuf = Buffer.from(String(reason || '').slice(0, 120), 'utf-8');
+      const reasonBuf = truncateUtf8Bytes(reason, 123);
       const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
       payload.writeUInt16BE(code & 0xffff, 0);
       reasonBuf.copy(payload, 2);
@@ -246,6 +257,13 @@ export class WebSocketConnection extends EventEmitter {
   }
 
   _handleFrame(fin, opcode, payload) {
+    // Control frames (0x8..0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes (RFC 6455 §5.5)
+    if (opcode >= 0x08) {
+      if (!fin || payload.length > 125) {
+        this.close(1002, 'Invalid control frame');
+        return;
+      }
+    }
     // Control frames (0x8..0xF) may arrive between fragmented data frames
     if (opcode === 0x08) {
       let code = 1000;
@@ -273,6 +291,10 @@ export class WebSocketConnection extends EventEmitter {
     if (opcode === 0x01 || opcode === 0x02) {
       this.isAlive = true;
       this.missedHeartbeats = 0;
+      if (this._fragOpcode !== null) {
+        this.close(1002, 'Interleaved data frame during fragmented message');
+        return;
+      }
       if (fin) {
         this._emitMessage(opcode === 0x01 ? payload.toString('utf-8') : payload);
       } else {
@@ -288,6 +310,10 @@ export class WebSocketConnection extends EventEmitter {
       this.missedHeartbeats = 0;
       if (this._fragOpcode === null) {
         this.close(1002, 'Unexpected continuation frame');
+        return;
+      }
+      if (this._fragChunks.length >= MAX_FRAG_CHUNKS) {
+        this.close(1009, 'Too many message fragments');
         return;
       }
       this._fragTotal += payload.length;
@@ -374,6 +400,8 @@ export function attachWebSocketServer(
   }
 
   httpServer.on('upgrade', async (req, socket, head) => {
+    const onPreError = () => {};
+    socket.on('error', onPreError);
     try {
       const upgradeHdr = String(req.headers.upgrade || '').toLowerCase();
       const wsKey = req.headers['sec-websocket-key'];
@@ -385,12 +413,14 @@ export function attachWebSocketServer(
       let context = {};
       if (typeof onUpgrade === 'function') {
         const res = await onUpgrade(req);
+        if (socket.destroyed) return;
         if (!res || res.ok === false) {
           rejectUpgrade(socket, res?.status || 403, res?.error || 'Forbidden');
           return;
         }
         context = res.context || res;
       }
+      if (socket.destroyed) return;
 
       const accept = computeAcceptKey(wsKey);
       socket.write(
@@ -400,6 +430,7 @@ export function attachWebSocketServer(
         `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
       );
 
+      socket.removeListener('error', onPreError);
       const ws = new WebSocketConnection(socket, {
         isServer: true,
         maxPayloadBytes,

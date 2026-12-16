@@ -1998,14 +1998,16 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 tex_path=root_tex,
             )
 
-            # 1. H8: --host-mode agent hides all app_* tools from tools/list and blocks them in tools/call
+            # 1. H8 / v1.1.1 HIGH #4: --host-mode agent hides app_* tools, strips UI _meta, and exposes no UI resources
             srv_agent = mcp_server.ChengmenMcpServer(root / "data_agent", host_mode="agent")
             tlist = srv_agent.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             names = [t["name"] for t in tlist["result"]["tools"]]
             self.assertEqual(names, ["open_paper", "list_paper_locks", "sync_paper_companion"])
             op_def = tlist["result"]["tools"][0]
-            self.assertEqual(op_def["_meta"]["openai/outputTemplate"], mcp_server.APP_RESOURCE_URI)
+            self.assertNotIn("_meta", op_def)
             self.assertIn("open_browser", op_def["inputSchema"]["properties"])
+            rlist_agent = srv_agent.handle_message({"jsonrpc": "2.0", "id": 101, "method": "resources/list"})
+            self.assertEqual(rlist_agent["result"]["resources"], [])
 
             blocked = srv_agent.handle_message({
                 "jsonrpc": "2.0",
@@ -2130,6 +2132,141 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             sb_src = (REPO_ROOT / "sidecars" / "paper_viewer" / "sidecar_bridge.js").read_text(encoding="utf-8")
             self.assertIn("hasZhField", sb_src)
             self.assertIn("zhPath: hasZh", sb_src)
+
+    def test_v111_host_mode_auto_cwd_resolve_corrupt_lock_and_svg_chunk_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dir_a = root / "paper_a"
+            dir_b = root / "paper_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            pdf_a = dir_a / "a.pdf"
+            pdf_b = dir_b / "rel.pdf"
+            for p, txt in ((pdf_a, "Paper A body text."), (pdf_b, "Paper B body text.")):
+                doc = pymupdf.open()
+                pg = doc.new_page()
+                pg.insert_text((72, 72), txt)
+                doc.save(str(p))
+                doc.close()
+            (dir_a / "a.tex").write_text("\\documentclass{article}\\begin{document}A\\end{document}\n", encoding="utf-8")
+            zh_custom = dir_a / "custom_a_zh.json"
+            zh_custom.write_text(
+                json.dumps({"file": "a.pdf", "tex": "a.tex", "title_zh": "论文A", "items": []}),
+                encoding="utf-8",
+            )
+
+            # 1. HIGH #4: host_mode='auto' with io.modelcontextprotocol/ui keeps full app mode (_meta + resources)
+            srv_ui = mcp_server.ChengmenMcpServer(root / "data_ui", host_mode="auto")
+            srv_ui.handle_message({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "chatgpt-desktop", "version": "1.0"},
+                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                },
+            })
+            ui_tools = srv_ui.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+            self.assertIn("app_get_page_svg", [t["name"] for t in ui_tools])
+            self.assertEqual(ui_tools[0]["_meta"]["openai/outputTemplate"], mcp_server.APP_RESOURCE_URI)
+            ui_res = srv_ui.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})["result"]["resources"]
+            self.assertEqual(len(ui_res), 1)
+            self.assertEqual(ui_res[0]["uri"], mcp_server.APP_RESOURCE_URI)
+
+            # Without UI extension -> agent mode strips _meta and resources
+            srv_codex = mcp_server.ChengmenMcpServer(root / "data_codex", host_mode="auto")
+            srv_codex.handle_message({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "codex-cli", "version": "1.0"},
+                    "capabilities": {},
+                },
+            })
+            codex_tools = srv_codex.handle_message({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})["result"]["tools"]
+            self.assertEqual([t["name"] for t in codex_tools], ["open_paper", "list_paper_locks", "sync_paper_companion"])
+            self.assertNotIn("_meta", codex_tools[0])
+            self.assertEqual(
+                srv_codex.handle_message({"jsonrpc": "2.0", "id": 6, "method": "resources/list"})["result"]["resources"],
+                [],
+            )
+
+            # 2. HIGH #6 & LOW #23: CWD relative pdf_path takes precedence over stale last_paper_dir,
+            #    and workspace restore preserves explicit zh_path
+            ws_uri = dir_a.resolve().as_uri()
+            op_a = srv_ui.handle_message({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_paper",
+                    "arguments": {"pdf_path": str(pdf_a), "zh_path": str(zh_custom), "workspace_uris": [ws_uri]},
+                },
+            })
+            self.assertEqual(Path(op_a["result"]["structuredContent"]["zh_path"]).resolve(), zh_custom.resolve())
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(dir_b)
+                op_rel = srv_ui.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "open_paper", "arguments": {"pdf_path": "rel.pdf"}},
+                })
+                self.assertEqual(Path(op_rel["result"]["structuredContent"]["pdf_path"]).resolve(), pdf_b.resolve())
+            finally:
+                os.chdir(orig_cwd)
+
+            # Restoring Workspace A via workspace_uris brings back explicit zh_custom
+            op_restore = srv_ui.handle_message({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"workspace_uris": [ws_uri]}},
+            })
+            self.assertEqual(Path(op_restore["result"]["structuredContent"]["zh_path"]).resolve(), zh_custom.resolve())
+
+            # 3. MED #12: corrupted .locks.json MUST surface corrupted=True and warnings in list_paper_locks
+            pv_dir = dir_a / ".paper_viewer"
+            pv_dir.mkdir(exist_ok=True)
+            (pv_dir / "a.locks.json").write_text("{corrupt json", encoding="utf-8")
+            lk_res = srv_ui.handle_message({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "list_paper_locks", "arguments": {"pdf_path": str(pdf_a)}},
+            })
+            lk_sc = lk_res["result"]["structuredContent"]
+            self.assertTrue(lk_sc.get("corrupted"), f"Expected corrupted=True, got: {lk_sc}")
+            self.assertTrue(lk_sc.get("warnings"), f"Expected warnings for corrupted lock file, got: {lk_sc}")
+
+            # 4. MED #13: app_get_page_svg_chunk rejects stale chunk_id mismatch instead of serving mismatched bytes
+            big_svg = "<svg>" + ("A" * 4000) + "</svg>"
+            with mock.patch.object(mcp_server.paper_viewer, "render_page_svg_for", return_value=big_svg):
+                chk_res = srv_ui.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "app_get_page_svg_chunk",
+                        "arguments": {"pdf_path": str(pdf_a), "page_idx": 0, "chunk_id": "stale_wrong_id", "chunk_idx": 0},
+                    },
+                })
+            self.assertTrue(
+                "error" in chk_res or chk_res.get("result", {}).get("isError"),
+                f"Expected error on chunk_id mismatch, got: {chk_res}",
+            )
+
+            # 5. MED #11: _advisory_file_lock raises TimeoutError instead of silently yielding unlocked
+            lock_p = root / "state.lock"
+            lock_p.write_text("99999:0\n", encoding="ascii")
+            with self.assertRaises(TimeoutError):
+                with mcp_server._advisory_file_lock(lock_p, timeout=0.2, stale_sec=60.0):
+                    pass
 
 
 if __name__ == "__main__":

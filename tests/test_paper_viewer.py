@@ -5181,7 +5181,8 @@ console.log('V109_DEDUP_OK');
         t.start()
         try:
             # Force the public/urllib branch by mocking _is_lan_or_loopback_host -> False
-            with mock.patch.object(paper_collab, "_is_lan_or_loopback_host", return_value=False):
+            with mock.patch.object(paper_collab, "_is_lan_or_loopback_host", return_value=False), \
+                 mock.patch.object(paper_collab, "_assert_public_proxy_target", return_value=None):
                 red_res = paper_collab.collab_http_proxy(
                     f"http://127.0.0.1:{srv.server_address[1]}/r/demo/api/relay",
                     method="POST",
@@ -5216,6 +5217,212 @@ console.log('V109_DEDUP_OK');
                 list(ex.map(_save_worker, range(12)))
             final_v = venue_refs.get_venue_refs_for(pdf_p)
             self.assertEqual(final_v["target_venue"], "ICML 2027")
+
+    def test_v111_backend_proxy_venue_refs_and_frontend_guards(self) -> None:
+        from unittest import mock
+        import paper_collab
+        import venue_refs
+
+        # 1. HIGH #16: shared lock mutex between paper_viewer and paper_lock
+        self.assertIs(paper_viewer._locks_io_lock, paper_lock._LOCK_IO_MUTEX)
+
+        # 2. HIGH #9 & MED #21: venue_refs confinement (restrict_to_paper_dir) & _safe_int
+        self.assertIsNone(venue_refs._safe_int("bad-year"))
+        self.assertEqual(venue_refs._safe_int("2026"), 2026)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "paper"
+            ext_dir = root / "outside_refs"
+            pdir.mkdir()
+            ext_dir.mkdir()
+            pdf_p = pdir / "main.pdf"
+            make_test_pdf(pdf_p)
+            (pdir / "BENCH.md").write_text("# Style\n", encoding="utf-8")
+            (pdir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (pdir / "secret.py").write_text("x = 1\n", encoding="utf-8")
+            (ext_dir / "leak.md").write_text("OUTSIDE SECRET\n", encoding="utf-8")
+            # Parent .harness/project.json must NOT leak into restricted room get_venue_refs_for
+            (root / ".harness").mkdir()
+            (root / ".harness" / "project.json").write_text(json.dumps({"target_venue": "SECRET_PARENT_VENUE"}), encoding="utf-8")
+            vr_init = venue_refs.get_venue_refs_for(pdf_p, restrict_to_paper_dir=True)
+            self.assertNotEqual(vr_init.get("target_venue"), "SECRET_PARENT_VENUE")
+
+            san1 = venue_refs.save_venue_refs_for(
+                pdf_p,
+                {"target_venue": "ICML 2027", "ref_dirs": [str(ext_dir), "../outside_refs", ".hidden"]},
+                restrict_to_paper_dir=True,
+            )
+            self.assertEqual(Path(san1["project_root"]).resolve(), pdir.resolve())
+            self.assertEqual(san1["ref_dirs"], ["ref_papers"])
+
+            for bad_sg in (str(pdir / ".env"), ".env", "secret.py", "../outside_refs/leak.md"):
+                san_sg = venue_refs.save_venue_refs_for(
+                    pdf_p,
+                    {"target_venue": "ICML 2027", "style_guide_path": bad_sg},
+                    restrict_to_paper_dir=True,
+                )
+                self.assertEqual(san_sg["style_guide_path"], "ref_papers/VENUE_STYLE_BENCHMARK.md")
+                self.assertEqual(san_sg["style_guide_excerpt"], "")
+
+            # Even if venue_refs.json on disk is tampered directly, get_venue_refs_for refuses reading .env / secret.py / outside
+            cfg_p = venue_refs.resolve_venue_refs_path(pdf_p)
+            for tampered_sg in (".env", "secret.py", "../outside_refs/leak.md"):
+                cfg_p.write_text(json.dumps({"target_venue": "ICML 2027", "style_guide_path": tampered_sg}), encoding="utf-8")
+                vr_t = venue_refs.get_venue_refs_for(pdf_p, restrict_to_paper_dir=True)
+                self.assertFalse(vr_t["style_guide_exists"])
+                self.assertEqual(vr_t["style_guide_excerpt"], "")
+
+            ok_vr = venue_refs.save_venue_refs_for(
+                pdf_p,
+                {"target_venue": "ICML 2027", "style_guide_path": "BENCH.md"},
+                restrict_to_paper_dir=True,
+            )
+            self.assertEqual(ok_vr["target_venue"], "ICML 2027")
+            self.assertTrue(ok_vr["style_guide_exists"])
+            self.assertIn("# Style", ok_vr["style_guide_excerpt"])
+
+            # 3. HIGH #17: block renaming active PDF & block CJK .locks.json via git -c core.quotePath=false
+            with self.assertRaises(ValueError):
+                paper_viewer.manage_project_file_for(
+                    pdf_p,
+                    action="rename_file",
+                    rel_path="main.pdf",
+                    new_rel_path="renamed.pdf",
+                )
+
+            if shutil.which("git"):
+                repo = root / "cjk_repo"
+                sub = repo / "paper"
+                pv = sub / ".paper_viewer"
+                pv.mkdir(parents=True)
+                subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), capture_output=True, check=True)
+                subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), capture_output=True, check=True)
+                tex_p = sub / "main.tex"
+                tex_p.write_text("\\documentclass{article}\n\\begin{document}Hello\\end{document}\n", encoding="utf-8")
+                cjk_pdf = sub / "main.pdf"
+                make_test_pdf(cjk_pdf)
+                subprocess.run(["git", "add", "paper/main.tex"], cwd=str(repo), capture_output=True, check=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+                (pv / "论文锁.locks.json").write_text('{"mode":"deny","locks":{}}', encoding="utf-8")
+                push_cjk = paper_viewer.git_sync_for(cjk_pdf, action="push", message="try cjk lock")
+                self.assertFalse(push_cjk["ok"])
+                self.assertIn("已拦截", push_cjk["error"])
+                # Remove CJK lock file before testing restore_file on deleted .tex
+                (pv / "论文锁.locks.json").unlink()
+                sec_tex = sub / "sec.tex"
+                sec_tex.write_text("\\section{S}\nOriginal section.\n", encoding="utf-8")
+                subprocess.run(["git", "add", "paper/sec.tex"], cwd=str(repo), capture_output=True, check=True)
+                subprocess.run(["git", "commit", "-m", "add sec"], cwd=str(repo), capture_output=True, check=True)
+                sec_tex.unlink()
+                rest = paper_collab.git_history_for(
+                    cjk_pdf,
+                    root_tex=tex_p,
+                    action="restore_file",
+                    rev="HEAD",
+                    rel_path="sec.tex",
+                )
+                self.assertTrue(rest["ok"], f"restore_file failed on deleted .tex: {rest}")
+                self.assertTrue(sec_tex.is_file())
+                self.assertIn("Original section.", sec_tex.read_text(encoding="utf-8"))
+
+            # 4. MED #18: _normalize_synctex_input_to_rel returns "" for paths outside root_dir
+            self.assertEqual(
+                paper_viewer._normalize_synctex_input_to_rel(str(ext_dir / "leak.tex"), pdir),
+                "",
+            )
+            self.assertEqual(
+                paper_viewer._normalize_synctex_input_to_rel(str(pdir / "sections" / "a.tex"), pdir),
+                "sections/a.tex",
+            )
+
+        # 5. HIGH #15: collab_http_proxy blocks disallowed paths, cloud metadata IP, plaintext public HTTP, and DNS-rebound private IPs
+        with self.assertRaises(ValueError):
+            paper_collab.collab_http_proxy(
+                "http://169.254.169.254/latest/meta-data/",
+                method="GET",
+                timeout=2.0,
+            )
+        with self.assertRaises(ValueError):
+            paper_collab.collab_http_proxy(
+                "https://169.254.169.254/r/demo/api/relay",
+                method="POST",
+                payload={"action": "connect"},
+                timeout=2.0,
+            )
+        with self.assertRaises(ValueError) as cm_http:
+            paper_collab.collab_http_proxy(
+                "http://public.example.com/r/demo/api/relay",
+                method="POST",
+                payload={"action": "connect"},
+                timeout=2.0,
+            )
+        self.assertIn("HTTPS", str(cm_http.exception))
+
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            with self.assertRaises(ValueError) as cm_reb:
+                paper_collab.collab_http_proxy(
+                    "https://rebound.example.com/r/demo/api/relay",
+                    method="POST",
+                    payload={"action": "connect"},
+                    timeout=2.0,
+                )
+        self.assertIn("non-public IP", str(cm_reb.exception))
+
+        # CGNAT / Tailscale IP via public domain DNS rebinding must also be blocked (not is_global)
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("100.64.0.1", 443))]):
+            with self.assertRaises(ValueError) as cm_cg:
+                paper_collab.collab_http_proxy(
+                    "https://cgnat-rebound.example.com/r/demo/api/relay",
+                    method="POST",
+                    payload={"action": "connect"},
+                    timeout=2.0,
+                )
+        self.assertIn("non-public IP", str(cm_cg.exception))
+
+        # 6. HIGH #14: build_python_latex_diff ignores % \begin{document} inside comments
+        old_tex = "% \\begin{document}\n\\documentclass{article}\n\\begin{document}\nOld line.\n\\end{document}\n"
+        new_tex = "% \\begin{document}\n\\documentclass{article}\n\\begin{document}\nNew line.\n\\end{document}\n"
+        diff_tex, diff_stats = paper_collab.build_python_latex_diff(old_tex, new_tex)
+        self.assertIn("\\begin{document}", diff_tex)
+        self.assertIn("New", diff_tex)
+        self.assertGreaterEqual(diff_stats.get("added_words", 0) + diff_stats.get("deleted_words", 0), 1)
+
+        # 7. MED #19: _align_zh_en handles 1:5 unbalanced ratio cleanly via DP
+        aligned = paper_viewer._align_zh_en(
+            ["First sentence", "Second sentence"],
+            [f"Clause {i}." for i in range(10)],
+        )
+        self.assertEqual(len(aligned), 2)
+        self.assertEqual(sorted(idx for g in aligned for idx in g), list(range(10)))
+
+        # 8. MED #15 & Frontend JS v1.1.1 guards in both http and mcp-app modes
+        pv_src = (ROOT_DIR / "paper_viewer.py").read_text(encoding="utf-8")
+        # GET /api/update must not run check_for_updates() on GET
+        get_upd_idx = pv_src.find('elif parsed.path == "/api/update":')
+        self.assertGreater(get_upd_idx, 0)
+        get_upd_block = pv_src[get_upd_idx:get_upd_idx + 450]
+        self.assertNotIn("check_for_updates", get_upd_block)
+
+        for mode in ("http", "mcp-app"):
+            html_out = paper_viewer.render_viewer_html(mode=mode)
+            for marker in (
+                "handleForcedCollabEjection",
+                "forceTearDownStaleWs",
+                "__CHENGMEN_SKIP_BG_SYNC__",
+                "resync_required",
+                "stillSameEditor && noNewOt",
+                "updaterUiState.busy",
+            ):
+                self.assertIn(marker, html_out, f"Missing {marker} in {mode} HTML")
+            p3_idx = html_out.find("Phase 3: Multi-User Live OT")
+            self.assertGreater(p3_idx, 0)
+            self.assertNotIn(".innerHTML", html_out[p3_idx:], f"Unsafe .innerHTML found after Phase 3 in {mode}")
+            exec_confirm = [
+                ln for ln in html_out.splitlines()
+                if "window.confirm(" in ln and not ln.lstrip().startswith("//")
+            ]
+            self.assertEqual(exec_confirm, [], f"Forbidden executable window.confirm() found in {mode}: {exec_confirm}")
 
 
 if __name__ == "__main__":

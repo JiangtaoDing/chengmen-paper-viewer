@@ -1086,6 +1086,126 @@ class TestCliAndPowerShellLauncher(unittest.TestCase):
         segs_posix = paper_lock._split_shell_segments('python -c "x = \\"a\\"; y = \\"b\\"" ; echo done')
         self.assertEqual(segs_posix, ['python -c "x = \\"a\\"; y = \\"b\\""', 'echo done'])
 
+    def test_v111_tex_hint_confinement_dot_stem_and_shell_hook_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            secret_tex = outside / "secret.tex"
+            secret_tex.write_text("\\documentclass{article}\\begin{document}Secret\\end{document}\n", encoding="utf-8")
+
+            proj = root / "proj"
+            build = proj / "build"
+            src = proj / "src"
+            build.mkdir(parents=True)
+            src.mkdir(parents=True)
+            (src / "paper.tex").write_text("\\documentclass{article}\\begin{document}Valid\\end{document}\n", encoding="utf-8")
+            (build / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (build / "notes.txt").write_text("plain text\n", encoding="utf-8")
+            pdf_build = build / "paper.pdf"
+            pdf_build.write_bytes(b"%PDF-1.4\n")
+
+            # CRIT #2: 1-level sibling src/paper.tex works, but ../../outside, absolute external, dot-files & non-.tex are blocked
+            self.assertEqual(
+                paper_lock.tex_path_for(pdf_build, tex_hint="../src/paper.tex", base_dir=build),
+                (src / "paper.tex").resolve(),
+            )
+            default_fallback = (build / "paper.tex").resolve()
+            self.assertEqual(
+                paper_lock.tex_path_for(pdf_build, tex_hint="../../outside/secret.tex", base_dir=build),
+                default_fallback,
+            )
+            self.assertEqual(
+                paper_lock.tex_path_for(pdf_build, tex_hint=str(secret_tex), base_dir=build),
+                default_fallback,
+            )
+            self.assertEqual(
+                paper_lock.tex_path_for(pdf_build, tex_hint=".env", base_dir=build),
+                default_fallback,
+            )
+            self.assertEqual(
+                paper_lock.tex_path_for(pdf_build, tex_hint="notes.txt", base_dir=build),
+                default_fallback,
+            )
+
+            # HIGH #3 & MED #20: dotted stem \input{sections/sec2.1} + 3-level nested subfile discovery
+            paper = root / "paper"
+            sec_dir = paper / "sections"
+            deep_dir = sec_dir / "ch1" / "sub"
+            deep_dir.mkdir(parents=True)
+            (paper / ".paper_viewer").mkdir()
+            dot_tex = sec_dir / "sec2.1.tex"
+            dot_tex.write_text("\\section{Dot}\nDot stem locked paragraph text here.\n", encoding="utf-8")
+            deep_tex = deep_dir / "deep.tex"
+            deep_tex.write_text("\\subsection{Deep}\nDeeply nested locked paragraph content here.\n", encoding="utf-8")
+            main_tex = paper / "main.tex"
+            main_tex.write_text(
+                "\\documentclass{article}\n\\begin{document}\n"
+                "\\input{sections/sec2.1}\n\\input{sections/ch1/sub/deep}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            main_pdf = paper / "main.pdf"
+            main_pdf.write_bytes(b"%PDF-1.4\n")
+            items = [
+                {"id": "2.1-P1", "anchor": "Dot stem locked", "en_preview": "Dot stem locked paragraph text here.", "lines": "sections/sec2.1.tex:L2"},
+                {"id": "2.2-P1", "anchor": "Deeply nested locked", "en_preview": "Deeply nested locked paragraph content here.", "lines": "sections/ch1/sub/deep.tex:L2"},
+            ]
+            res = paper_lock.update_locks_for_pdf(main_pdf, "lock", ["2.1-P1", "2.2-P1"], "deny", items)
+            self.assertEqual(sorted(res["locked"]), ["2.1-P1", "2.2-P1"])
+            saved_locks = paper_lock.get_locks_for_pdf(main_pdf)
+            self.assertIn("sections/sec2.1.tex", saved_locks.get("subfiles", []))
+            self.assertIn("sections/ch1/sub/deep.tex", saved_locks.get("subfiles", []))
+
+            # Nested 3-level subfile edit hook fires even with empty workspacePaths & unrelated cwd
+            _, deep_out, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": str(deep_tex),
+                        "Target": "Deeply nested locked paragraph content here.",
+                        "Replacement": "Tampered",
+                    },
+                },
+                "cwd": str(outside),
+                "workspacePaths": [],
+            })
+            self.assertEqual(deep_out["decision"], "deny")
+
+            # HIGH #1 & HIGH #2: single '&' splitting, redirection preservation, PS [IO.File], sed --in-place, glob & .paper_viewer non-companion write
+            self.assertEqual(
+                paper_lock._split_shell_segments("echo hi & rm main.tex"),
+                ["echo hi", "rm main.tex"],
+            )
+            self.assertEqual(
+                paper_lock._split_shell_segments("echo hi 2>&1"),
+                ["echo hi 2>&1"],
+            )
+            must_deny = [
+                "echo ok & rm paper/main.tex",
+                "powershell -c \"[IO.File]::WriteAllText('paper/main.tex', 'x')\"",
+                "sed --in-place 's/a/b/' paper/main.tex",
+                "rm paper/*.tex",
+                "echo evil > paper/.paper_viewer/evil.txt",
+            ]
+            for cmd in must_deny:
+                _, out, _ = _run_hook({
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    "cwd": str(root),
+                    "workspacePaths": [str(root)],
+                })
+                self.assertEqual(out["decision"], "deny", f"v1.1.1 hook must DENY: {cmd}")
+
+            _, ok_out, _ = _run_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo {} > paper/.paper_viewer/main_zh.json"}},
+                "cwd": str(root),
+                "workspacePaths": [str(root)],
+            })
+            self.assertEqual(ok_out["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

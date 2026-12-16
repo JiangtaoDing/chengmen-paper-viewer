@@ -18,6 +18,7 @@ import hashlib
 import http.server
 import inspect
 import json
+import math
 import mimetypes
 import os
 import re
@@ -167,7 +168,19 @@ class _LRUCache(OrderedDict):
 
 _cache_lock = threading.Lock()
 _mupdf_lock = threading.Lock()
-_locks_io_lock = threading.Lock()
+_locks_io_lock = getattr(paper_lock, "_LOCK_IO_MUTEX", None) or threading.RLock()
+_compile_locks_guard = threading.Lock()
+_compile_locks: dict[str, threading.Lock] = {}
+
+
+def _get_compile_lock(work_dir: Path) -> threading.Lock:
+    key = os.path.normcase(str(Path(work_dir).resolve()))
+    with _compile_locks_guard:
+        lk = _compile_locks.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _compile_locks[key] = lk
+        return lk
 
 _page_cache: _LRUCache = _LRUCache(max_items=96, max_bytes=128 * 1024 * 1024, size_fn=len)
 _meta_cache: _LRUCache = _LRUCache(max_items=16)
@@ -396,11 +409,17 @@ def _align_zh_en(zh_cleans: list[str], en_texts: list[str]) -> list[list[int]]:
     back: list[list[tuple[int, int] | None]] = [[None] * (M + 1) for _ in range(K + 1)]
     dp[0][0] = 0.0
 
+    max_step = min(8, max(3, int(math.ceil(max(M / K, K / M))) + 1))
+    transitions: list[tuple[int, int]] = [(1, 1)]
+    for d in range(2, max_step + 1):
+        transitions.append((1, d))
+        transitions.append((d, 1))
+
     for i in range(K + 1):
         for j in range(M + 1):
             if dp[i][j] <= NEG / 2:
                 continue
-            for di, dj in ((1, 1), (1, 2), (1, 3), (2, 1), (3, 1)):
+            for di, dj in transitions:
                 ni, nj = i + di, j + dj
                 if ni > K or nj > M:
                     continue
@@ -910,20 +929,21 @@ def build_regions(
     zh_mtime: float,
     items: list[dict],
     pdf_cache_ver: tuple[int, int] | None = None,
+    zh_cache_ver: tuple[str, int] | None = None,
 ) -> tuple[list[dict], dict[str, dict]]:
     resolved_pdf = Path(pdf_path).resolve()
     pdf_key = str(resolved_pdf)
     if pdf_cache_ver is None:
         st = resolved_pdf.stat()
         pdf_cache_ver = (st.st_mtime_ns, st.st_size)
-    key = (pdf_key, pdf_cache_ver, zh_mtime)
+    key = (pdf_key, pdf_cache_ver, zh_mtime, zh_cache_ver)
     with _cache_lock:
         cached = _region_cache.get(key)
         if cached is not None:
             return cached
 
     pdf_bytes, _, snap_ns, snap_size, stable = _read_pdf_snapshot(resolved_pdf)
-    key = (pdf_key, (snap_ns, snap_size), zh_mtime)
+    key = (pdf_key, (snap_ns, snap_size), zh_mtime, zh_cache_ver)
 
     with _mupdf_lock:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
@@ -2028,9 +2048,15 @@ def _call_tex_path_for(pdf_path: Path, tex_hint: str | None = None, base_dir: Pa
             cand = (base_dir or pdf_path.parent) / cand
         try:
             rc = cand.resolve()
-            if rc.is_file():
-                return rc
-        except OSError:
+            is_confined = getattr(paper_lock, "_is_confined_tex_candidate", None)
+            if callable(is_confined):
+                if rc.is_file() and is_confined(rc, pdf_path.parent, allow_parent_sibling=True):
+                    return rc
+            else:
+                rc.relative_to(pdf_path.parent.resolve())
+                if rc.is_file() and rc.suffix.lower() == ".tex":
+                    return rc
+        except (OSError, ValueError):
             pass
     return paper_lock.tex_path_for(pdf_path)
 
@@ -2428,7 +2454,8 @@ def get_zh_for(
             "sentences": {},
         }
 
-    mtime = zh_path.stat().st_mtime
+    zh_st = zh_path.stat()
+    mtime = zh_st.st_mtime
     raw, err = _load_zh_json(zh_path)
     if err is not None or raw is None:
         return {
@@ -2490,6 +2517,7 @@ def get_zh_for(
         mtime,
         items,
         pdf_cache_ver=(pdf_st.st_mtime_ns, pdf_st.st_size),
+        zh_cache_ver=(str(zh_path.resolve()), zh_st.st_size),
     )
     tex_p, tex_path_str, tex_uri = _resolve_tex_metadata(path, zh_path, raw)
     primary_page: dict[str, int] = {}
@@ -2578,7 +2606,7 @@ def _render_page_png_bytes(pdf_path: Path, page_idx: int, scale: float = RENDER_
     path = Path(pdf_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"PDF not found: {path.name}")
-    clamped_scale = round(max(0.5, min(5.0, float(scale))), 3)
+    clamped_scale = round(max(0.25, min(5.0, float(scale))), 3)
     pdf_key = str(path)
     st = path.stat()
     key = (pdf_key, st.st_mtime_ns, st.st_size, page_idx, f"png@{clamped_scale}")
@@ -3039,14 +3067,17 @@ def manage_project_file_for(
             raise FileNotFoundError(f"Source file not found: {src_rel}")
         if src == root_tex.resolve():
             raise ValueError("Refusing to rename the main root TeX entry file.")
+        if src == path.resolve():
+            raise ValueError("Refusing to rename the active PDF file.")
         if dst.exists():
             raise ValueError(f"Destination already exists: {dst_rel}")
         # Protect files that hold active paragraph/section locks
         ldata = _call_load_locks(path)
+        norm_src_rel = os.path.normcase(src_rel)
         for cid, entry in (ldata.get("locks") or {}).items():
             if isinstance(entry, dict):
-                erel = str(entry.get("tex_rel") or root_tex.name).replace("\\", "/")
-                if erel == src_rel:
+                erel = os.path.normcase(str(entry.get("tex_rel") or root_tex.name).replace("\\", "/"))
+                if erel == norm_src_rel:
                     raise ValueError(f"Cannot rename {src_rel}: contains locked item '{cid}'. Unlock it first.")
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.rename(dst)
@@ -3579,99 +3610,106 @@ def compile_tex_for(
         ltxt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else (p.stdout or "")
         return p.returncode, tail, ltxt
 
-    try:
-        passes += 1
-        proc_rc, out_tail, log_txt = _run_latex_pass()
+    with _get_compile_lock(work_dir):
+        try:
+            if log_file.is_file():
+                log_file.unlink()
+        except OSError:
+            pass
+        try:
+            passes += 1
+            proc_rc, out_tail, log_txt = _run_latex_pass()
 
-        # Run bibtex automatically if bibliography data is present and stale/missing or requested
-        if proc_rc == 0:
-            need_bib = False
-            if run_bibtex is True or str(run_bibtex).lower() == "true":
-                need_bib = True
-            elif str(run_bibtex).lower() == "auto" and aux_file.is_file():
-                aux_txt = aux_file.read_text(encoding="utf-8", errors="replace")
-                if "\\bibdata{" in aux_txt:
-                    if not bbl_file.is_file() or "Citation `" in log_txt or "undefined citations" in log_txt.lower():
-                        need_bib = True
-                    else:
-                        bbl_mt = bbl_file.stat().st_mtime
-                        for bf in work_dir.glob("*.bib"):
-                            if bf.stat().st_mtime > bbl_mt:
-                                need_bib = True
-                                break
-            bibtex_bin = shutil.which("bibtex")
-            if need_bib and bibtex_bin:
-                bibtex_ran = True
-                subprocess.run(
-                    [bibtex_bin, tex_p.stem],
-                    cwd=str(work_dir),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=25,
-                )
-                # Two follow-up passes after bibtex to settle citations & cross-refs
-                for _ in range(2):
+            # Run bibtex automatically if bibliography data is present and stale/missing or requested
+            if proc_rc == 0:
+                need_bib = False
+                if run_bibtex is True or str(run_bibtex).lower() == "true":
+                    need_bib = True
+                elif str(run_bibtex).lower() == "auto" and aux_file.is_file():
+                    aux_txt = aux_file.read_text(encoding="utf-8", errors="replace")
+                    if "\\bibdata{" in aux_txt:
+                        if not bbl_file.is_file() or "Citation `" in log_txt or "undefined citations" in log_txt.lower():
+                            need_bib = True
+                        else:
+                            bbl_mt = bbl_file.stat().st_mtime
+                            for bf in work_dir.glob("*.bib"):
+                                if bf.stat().st_mtime > bbl_mt:
+                                    need_bib = True
+                                    break
+                bibtex_bin = shutil.which("bibtex")
+                if need_bib and bibtex_bin:
+                    bibtex_ran = True
+                    subprocess.run(
+                        [bibtex_bin, tex_p.stem],
+                        cwd=str(work_dir),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=25,
+                    )
+                    # Two follow-up passes after bibtex to settle citations & cross-refs
+                    for _ in range(2):
+                        passes += 1
+                        proc_rc, out_tail, log_txt = _run_latex_pass()
+                        if proc_rc != 0:
+                            break
+                elif "Rerun to get" in log_txt or "Label(s) may have changed" in log_txt:
                     passes += 1
                     proc_rc, out_tail, log_txt = _run_latex_pass()
-                    if proc_rc != 0:
-                        break
-            elif "Rerun to get" in log_txt or "Label(s) may have changed" in log_txt:
-                passes += 1
-                proc_rc, out_tail, log_txt = _run_latex_pass()
-    except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "engine": chosen,
+                "returncode": -2,
+                "elapsed_sec": round(time.monotonic() - t0, 2),
+                "errors": [{"line": None, "message": f"{chosen} 编译超时（>50s），请检查是否存在死循环宏或缺失输入提示", "file": tex_p.name}],
+                "warnings": [],
+                "diagnostics": [{"severity": "error", "category": "latex", "file": tex_p.name, "line": None, "message": f"{chosen} 编译超时（>50s）"}],
+                "synctex_available": False,
+                "bibtex_ran": bibtex_ran,
+                "log_tail": out_tail,
+                "error": f"{chosen} timed out after 50s.",
+            }
+
+        elapsed = round(time.monotonic() - t0, 2)
+        log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else out_tail
+        blg_txt = blg_file.read_text(encoding="utf-8", errors="replace") if blg_file.is_file() else ""
+        errors, warnings, diagnostics = _parse_latex_diagnostics_rich(log_txt, blg_text=blg_txt, root_tex_name=tex_p.name)
+
+        built_pdf = work_dir / f"{tex_p.stem}.pdf"
+        target_pdf = built_pdf if built_pdf.is_file() else path
+        ok = target_pdf.is_file() and (proc_rc == 0 or (not errors and "Output written on" in log_txt))
+        pdf_mt = target_pdf.stat().st_mtime if target_pdf.is_file() else 0.0
+        synctex_ok = (work_dir / f"{tex_p.stem}.synctex.gz").is_file() or (work_dir / f"{tex_p.stem}.synctex").is_file()
+        log_tail_lines = log_txt.splitlines()[-120:]
+        if blg_txt:
+            blg_warn_lines = [l for l in blg_txt.splitlines() if "Warning--" in l or "error" in l.lower()]
+            if blg_warn_lines:
+                log_tail_lines.append("--- BibTeX (.blg) ---")
+                log_tail_lines.extend(blg_warn_lines[:20])
+
         return {
-            "ok": False,
+            "ok": ok,
             "engine": chosen,
-            "returncode": -2,
-            "elapsed_sec": round(time.monotonic() - t0, 2),
-            "errors": [{"line": None, "message": f"{chosen} 编译超时（>50s），请检查是否存在死循环宏或缺失输入提示", "file": tex_p.name}],
-            "warnings": [],
-            "diagnostics": [{"severity": "error", "category": "latex", "file": tex_p.name, "line": None, "message": f"{chosen} 编译超时（>50s）"}],
-            "synctex_available": False,
+            "passes": passes,
             "bibtex_ran": bibtex_ran,
-            "log_tail": out_tail,
-            "error": f"{chosen} timed out after 50s.",
+            "synctex_available": synctex_ok,
+            "returncode": proc_rc,
+            "elapsed_sec": elapsed,
+            "tex": tex_p.name,
+            "tex_path": tex_path_str or str(tex_p),
+            "built_pdf": str(target_pdf),
+            "pdf_mtime": pdf_mt,
+            "pdf_mtime_str": time.strftime("%H:%M:%S", time.localtime(pdf_mt)) if pdf_mt else "--:--:--",
+            "errors": errors,
+            "warnings": warnings,
+            "diagnostics": diagnostics,
+            "log_tail": "\n".join(log_tail_lines),
+            "error": errors[0]["message"] if (not ok and errors) else (None if ok else f"{chosen} exited with code {proc_rc}"),
         }
-
-    elapsed = round(time.monotonic() - t0, 2)
-    log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else out_tail
-    blg_txt = blg_file.read_text(encoding="utf-8", errors="replace") if blg_file.is_file() else ""
-    errors, warnings, diagnostics = _parse_latex_diagnostics_rich(log_txt, blg_text=blg_txt, root_tex_name=tex_p.name)
-
-    built_pdf = work_dir / f"{tex_p.stem}.pdf"
-    target_pdf = path if path.exists() else built_pdf
-    ok = target_pdf.is_file() and (proc_rc == 0 or (not errors and "Output written on" in log_txt))
-    pdf_mt = target_pdf.stat().st_mtime if target_pdf.is_file() else 0.0
-    synctex_ok = (work_dir / f"{tex_p.stem}.synctex.gz").is_file() or (work_dir / f"{tex_p.stem}.synctex").is_file()
-    log_tail_lines = log_txt.splitlines()[-120:]
-    if blg_txt:
-        blg_warn_lines = [l for l in blg_txt.splitlines() if "Warning--" in l or "error" in l.lower()]
-        if blg_warn_lines:
-            log_tail_lines.append("--- BibTeX (.blg) ---")
-            log_tail_lines.extend(blg_warn_lines[:20])
-
-    return {
-        "ok": ok,
-        "engine": chosen,
-        "passes": passes,
-        "bibtex_ran": bibtex_ran,
-        "synctex_available": synctex_ok,
-        "returncode": proc_rc,
-        "elapsed_sec": elapsed,
-        "tex": tex_p.name,
-        "tex_path": tex_path_str or str(tex_p),
-        "pdf_mtime": pdf_mt,
-        "pdf_mtime_str": time.strftime("%H:%M:%S", time.localtime(pdf_mt)) if pdf_mt else "--:--:--",
-        "errors": errors,
-        "warnings": warnings,
-        "diagnostics": diagnostics,
-        "log_tail": "\n".join(log_tail_lines),
-        "error": errors[0]["message"] if (not ok and errors) else (None if ok else f"{chosen} exited with code {proc_rc}"),
-    }
 
 
 # =====================================================================
@@ -3757,7 +3795,7 @@ def _normalize_synctex_input_to_rel(raw_input: str, root_dir: Path) -> str:
         low_cand = str(cand).replace("\\", "/").lower()
         if low_cand.startswith(low_root):
             return str(cand).replace("\\", "/")[len(low_root):]
-        return cand.name
+        return ""
 
 
 def synctex_forward_for(
@@ -3833,7 +3871,8 @@ def synctex_forward_for(
             root_dir = root_tex.parent.resolve()
             match_tags = {
                 tag for tag, ip in inputs.items()
-                if _normalize_synctex_input_to_rel(str(ip), root_dir).lower() == active_rel.lower()
+                if (rel_ip := _normalize_synctex_input_to_rel(str(ip), root_dir))
+                and rel_ip.lower() == active_rel.lower()
             }
             cands = [b for b in boxes if b["tag"] in match_tags]
             if cands:
@@ -3951,6 +3990,8 @@ def synctex_inverse_for(
         return {"ok": False, "available": True, "page": pg_no, "error": "未找到该坐标对应的 LaTeX 源码行"}
 
     rel = _normalize_synctex_input_to_rel(found_input, root_dir)
+    if not rel:
+        return {"ok": False, "available": True, "page": pg_no, "error": f"SyncTeX 命中项目外文件：{Path(found_input).name}"}
     # Confine strictly to editable project files inside root_dir
     try:
         _tp, norm_rel = _resolve_project_file(root_tex, rel, allowed_kind="editable")
@@ -3975,7 +4016,7 @@ def _run_git(cwd: Path, args: list[str], timeout: int = 25) -> subprocess.Comple
     if not git_bin:
         raise RuntimeError("未在系统 PATH 中找到 `git`，请先安装 Git。")
     return subprocess.run(
-        [git_bin, *args],
+        [git_bin, "-c", "core.quotePath=false", *args],
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -10819,7 +10860,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           }
           return;
         }
-        window.open(lnk.u, '_blank', 'noopener,noreferrer');
+        if (/^https?:\/\//i.test(lnk.u)) {
+          window.open(lnk.u, '_blank', 'noopener,noreferrer');
+        } else {
+          showToast(`已拦截非 HTTP(S) 外部链接：${lnk.u}`);
+        }
         return;
       }
       if (lnk.t !== 'goto' || !lnk.p) return;
@@ -14764,7 +14809,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               { page_idx: pageIdx, chunk_idx: ci, chunk_id: svgRes.chunk_id, pdf_path: currentPdfPath || undefined, file: currentFile || undefined },
               5,
             );
-            if (!nxt || !nxt.svg_gz_chunk) throw new Error('Missing Diff SVG chunk');
+            if (!nxt || !nxt.svg_gz_chunk || (svgRes.chunk_id && nxt.chunk_id && nxt.chunk_id !== svgRes.chunk_id)) {
+              throw new Error('Diff SVG chunk missing or stale');
+            }
             parts[ci] = nxt.svg_gz_chunk;
           }
           src = await decodeGzipBase64ToBlobUrl(parts.join(''), 'image/svg+xml;charset=utf-8');
@@ -14802,6 +14849,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
       if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
       const w = computePageWidth();
+      fileSwitchEpoch += 1;
+      if (textAbortCtrl) {
+        try { textAbortCtrl.abort(); } catch (_) {}
+        textAbortCtrl = null;
+      }
       const epoch = fileSwitchEpoch;
       revokeAllBlobUrls();
       pageCountEl.textContent = info.page_count;
@@ -14872,6 +14924,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       viewerScrollLockSeq += 1;
       const wasUserBuild = Boolean(diffPdfState.isUserBuild);
       diffPdfState = null;
+      fileSwitchEpoch += 1;
+      if (textAbortCtrl) {
+        try { textAbortCtrl.abort(); } catch (_) {}
+        textAbortCtrl = null;
+      }
       if (diffPdfBanner) diffPdfBanner.classList.remove('open');
       if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
       if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
@@ -15495,8 +15552,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               { priority, signal },
             );
             if (epoch !== fileSwitchEpoch) return;
-            if (!nextRes || typeof nextRes.svg_gz_chunk !== 'string' || !nextRes.svg_gz_chunk) {
-              throw new Error(`Missing SVG chunk ${ci + 1}/${totalChunks} for page ${pageIdx + 1}`);
+            if (
+              !nextRes
+              || typeof nextRes.svg_gz_chunk !== 'string'
+              || !nextRes.svg_gz_chunk
+              || (chunkId && nextRes.chunk_id && nextRes.chunk_id !== chunkId)
+            ) {
+              throw new Error(`Missing or stale SVG chunk ${ci + 1}/${totalChunks} for page ${pageIdx + 1}`);
             }
             chunkParts[ci] = nextRes.svg_gz_chunk;
           }
@@ -18830,6 +18892,28 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         scheduleNextPoll();
       }, intervalMs);
     }
+    function forceTearDownStaleWs(staleWs, reason = 'stale socket') {
+      if (collabState.wsPingTimer) {
+        clearInterval(collabState.wsPingTimer);
+        collabState.wsPingTimer = null;
+      }
+      if (staleWs) {
+        try {
+          staleWs.onopen = null;
+          staleWs.onmessage = null;
+          staleWs.onerror = null;
+          staleWs.onclose = null;
+        } catch (_) {}
+        try { staleWs.close(4000, reason); } catch (_) {}
+        if (collabState.ws === staleWs) collabState.ws = null;
+      }
+      collabState.connected = false;
+      collabState.inFlight = null;
+      if (!collabState.manualDisconnect && typeof scheduleWsReconnect === 'function') {
+        scheduleWsReconnect({ silent: true, immediate: true });
+      }
+    }
+
     function rescueCollabConnectionNow() {
       if (typeof collabState === 'undefined' || !collabState || collabState.manualDisconnect) return;
       if (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.busy) return;
@@ -18862,7 +18946,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (collabState.ws.readyState === WebSocket.OPEN) {
             const idleMs = Date.now() - (collabState.wsLastActivityAt || 0);
             if (collabState.wsLastActivityAt && idleMs > 90000) {
-              try { collabState.ws.close(4000, 'resume stale socket'); } catch (_) {}
+              forceTearDownStaleWs(collabState.ws, 'resume stale socket');
             } else {
               try { collabState.ws.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (_) {}
             }
@@ -18909,6 +18993,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     window.addEventListener('online', () => {
       rescueCollabConnectionNow();
     });
+    window.__CHENGMEN_SKIP_BG_SYNC__ = () => Boolean(
+      (typeof texDirty !== 'undefined' && texDirty)
+      || (typeof diffPdfState !== 'undefined' && diffPdfState && diffPdfState.active)
+      || (typeof projectPickerState !== 'undefined' && projectPickerState && projectPickerState.autoSwitchByWorkspace === false)
+      || (typeof collabState !== 'undefined' && collabState && collabState.connected && Boolean(collabState.remoteRpcUrl))
+    );
 
     applyLayoutState(false);
     if (IS_MCP_APP) {
@@ -19718,19 +19808,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             return;
           }
           if (res && res.status === 403) {
-            if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-            disconnectCollabRoom(true);
-            clearCollabSessionMeta();
-            showToast('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
+            handleForcedCollabEjection('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
             return;
           }
           if (!res || (res.ok === false && !Array.isArray(res.messages))) {
             if (hadOp) collabState.inFlight = null;
             if (res && res.status === 404) {
-              if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-              disconnectCollabRoom(true);
-              clearCollabSessionMeta();
-              showToast('协同房间已关闭');
+              handleForcedCollabEjection('协同房间已关闭');
             } else if (collabState.connected) {
               scheduleRelayReconnect('协同中继发送失败，正在自动重连…');
             }
@@ -20254,9 +20338,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       showToast(`👤 正在个人隔离沙箱中${cleanCache ? '清缓存重编' : '增量独立编译'}（不影响其他协作者）...`);
       try {
         const curNorm = texTextarea.value.replace(/\r\n/g, '\n');
+        const startRev = collabState.rev;
+        const startFile = activeRel || '';
         const otSyncedNow = Boolean(
           !isDraft
-          && collabState.file === (activeRel || '')
+          && collabState.file === startFile
           && !collabState.inFlight
           && curNorm === collabState.syncedText
         );
@@ -20297,12 +20383,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (currentTex) currentTex.mtime = res.tex_mtime;
           if (currentMeta) currentMeta.tex_mtime = res.tex_mtime;
         }
-        if (res.collab_rev !== undefined && Number.isInteger(Number(res.collab_rev)) && collabState.file === (activeRel || '')) {
+        const stillSameEditor = Boolean(texTextarea && texTextarea.value.replace(/\r\n/g, '\n') === curNorm);
+        const noNewOt = collabState.rev === startRev && collabState.file === startFile;
+        if (res.collab_rev !== undefined && Number.isInteger(Number(res.collab_rev)) && stillSameEditor && noNewOt && !res.preserved_concurrent_ot) {
           collabState.rev = Number(res.collab_rev);
           collabState.syncedText = curNorm;
         }
-        texDirty = false;
-        texConflictPending = false;
+        if (stillSameEditor && noNewOt && !res.preserved_concurrent_ot) {
+          texDirty = false;
+          texConflictPending = false;
+        }
         renderTexDiagnostics([], [], [], res.log_tail || '', false);
         if (Array.isArray(res.pages) && res.pages.length) {
           enterUserBuildPdfMode(res);
@@ -20339,7 +20429,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             const cUrl = `${baseUrl}${sep}chunk_idx=${ci}${cid ? '&chunk_id=' + encodeURIComponent(cid) : ''}`;
             const nxt = await collabProxyRequest(cUrl, { method: 'GET', timeout: 30 });
             const nxtChunk = nxt && (nxt.svg_gz_chunk || nxt.chunk_b64);
-            if (!nxtChunk) return;
+            if (!nxtChunk || (cid && nxt.chunk_id && nxt.chunk_id !== cid)) return;
             parts.push(String(nxtChunk));
           }
           svgText = await decodeGzipBase64ToText(parts.join(''));
@@ -20418,6 +20508,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
 
       const w = computePageWidth();
+      fileSwitchEpoch += 1;
+      if (textAbortCtrl) {
+        try { textAbortCtrl.abort(); } catch (_) {}
+        textAbortCtrl = null;
+      }
       const epoch = fileSwitchEpoch;
       revokeAllBlobUrls();
       pageCountEl.textContent = info.pages.length;
@@ -20539,6 +20634,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
       if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '📄 切回公共 PDF';
       const w = computePageWidth();
+      fileSwitchEpoch += 1;
+      if (textAbortCtrl) {
+        try { textAbortCtrl.abort(); } catch (_) {}
+        textAbortCtrl = null;
+      }
       const epoch = fileSwitchEpoch;
       revokeAllBlobUrls();
       pageCountEl.textContent = info.pages.length;
@@ -20623,6 +20723,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.mode = 'live';
         texTextarea.value = collabState.syncedText;
         texDirty = false;
+        scheduleRenderTexGutter(60);
+        scheduleRenderTexHighlight(20);
         if (diffPdfState && diffPdfState.isDraftPreview) exitDiffPdfMode();
         collabScheduleCursorBroadcast();
         collabUpdateUi();
@@ -20861,8 +20963,48 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           loadZh(true);
           showToast(`📄 ${msg.by || '协作者'} 已更新公共 PDF，左侧画面已自动刷新`);
         }
+      } else if (type === 'resync_required') {
+        if (!msg.file || msg.file === collabState.file) {
+          collabState.inFlight = null;
+          if (currentTex && currentTex.available) collabJoinActiveFile();
+          showToast('🔄 协同通道消息队列已重置，正在重新同步最新文档…');
+        }
       } else if (type === 'error' && msg.message) {
         showToast('协同提示: ' + msg.message);
+      }
+    }
+
+    async function handleForcedCollabEjection(toastMsg) {
+      const wasRemote = Boolean(collabState.remoteRpcUrl);
+      const prevPdf = (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.pdfPath) || currentPdfPath || '';
+      if (wasRemote) {
+        uninstallRemoteRoomRpcProxy();
+        if (diffPdfState && diffPdfState.active) {
+          diffPdfState = null;
+          if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+          if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+          if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+          if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
+        }
+      } else if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
+        exitDiffPdfMode();
+      }
+      disconnectCollabRoom(true, { reloadIfDraft: !wasRemote });
+      clearCollabSessionMeta({ isHost: !wasRemote, pdfPath: prevPdf });
+      if (toastMsg) showToast(toastMsg);
+      if (wasRemote && IS_MCP_APP && MCP_BRIDGE) {
+        if (collabPopover) collabPopover.classList.remove('open');
+        if (typeof resetAuthorEditsForPaperSwitch === 'function') resetAuthorEditsForPaperSwitch();
+        try {
+          const wsArgs = (projectPickerState && Array.isArray(projectPickerState.workspaceUris) && projectPickerState.workspaceUris.length)
+            ? { workspace_uris: projectPickerState.workspaceUris }
+            : {};
+          const sc = await MCP_BRIDGE.callTool('open_paper', wsArgs, 10);
+          if (sc) await applyOpenPaperPayload(sc);
+          else showEmptyGuide('');
+        } catch (_) {
+          showEmptyGuide('');
+        }
       }
     }
 
@@ -20904,17 +21046,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         if (!res || !res.ok || !res.clientId) {
           if (res && res.status === 403) {
-            if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-            disconnectCollabRoom(true);
-            clearCollabSessionMeta();
-            showToast('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
+            handleForcedCollabEjection('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
             return;
           }
           if (res && res.status === 404) {
-            if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-            disconnectCollabRoom(true);
-            clearCollabSessionMeta();
-            showToast('该协同房间未开启或已被房主关闭（HTTP 404）');
+            handleForcedCollabEjection('该协同房间未开启或已被房主关闭（HTTP 404）');
             return;
           }
           if (!collabState.manualDisconnect) {
@@ -20984,17 +21120,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
                 return;
               }
               if (p && p.status === 403) {
-                if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-                disconnectCollabRoom(true);
-                clearCollabSessionMeta();
-                showToast('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
+                handleForcedCollabEjection('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
                 return;
               }
               if (p && p.status === 404 && !p.expired) {
-                if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-                disconnectCollabRoom(true);
-                clearCollabSessionMeta();
-                showToast('该协同房间已关闭（HTTP 404）');
+                handleForcedCollabEjection('该协同房间已关闭（HTTP 404）');
                 return;
               }
               if (p && p.ok === false && !Array.isArray(p.messages)) {
@@ -21092,15 +21222,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               || collabState.connected
             ) return;
             if (probe && probe.status === 403) {
-              if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-              disconnectCollabRoom(true);
-              clearCollabSessionMeta();
-              showToast('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
+              handleForcedCollabEjection('协同房间令牌无效或已更新（HTTP 403），请向房主重新复制最新邀请链接');
             } else if (probe && probe.status === 404) {
-              if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-              disconnectCollabRoom(true);
-              clearCollabSessionMeta();
-              showToast('房主已关闭该协同房间（HTTP 404）');
+              handleForcedCollabEjection('房主已关闭该协同房间（HTTP 404）');
             }
           })
           .catch(() => {});
@@ -21175,7 +21299,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (collabState.wsLastActivityAt && idleMs > 85000) {
             clearInterval(pingTimer);
             if (collabState.wsPingTimer === pingTimer) collabState.wsPingTimer = null;
-            try { ws.close(4000, 'ping timeout'); } catch (_) {}
+            forceTearDownStaleWs(ws, 'ping timeout');
             return;
           }
           try {
@@ -21205,17 +21329,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.inFlight = null;
         const closeReason = String((ev && ev.reason) || '').toLowerCase();
         if (ev && ev.code === 1000 && closeReason.includes('room closed')) {
-          if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-          disconnectCollabRoom(true);
-          clearCollabSessionMeta();
-          showToast('房主已关闭该协同房间');
+          handleForcedCollabEjection('房主已关闭该协同房间');
           return;
         }
         if (ev && ev.code === 1000 && closeReason.includes('token rotated')) {
-          if (collabState.remoteRpcUrl) uninstallRemoteRoomRpcProxy();
-          disconnectCollabRoom(true);
-          clearCollabSessionMeta();
-          showToast('房主已重置协同链接，请向房主重新获取最新邀请链接');
+          handleForcedCollabEjection('房主已重置协同链接，请向房主重新获取最新邀请链接');
           return;
         }
         if (ev && ev.code === 4000 && closeReason.includes('replaced')) {
@@ -22185,9 +22303,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!MCP_BRIDGE) throw new Error('MCP bridge unavailable');
         return await MCP_BRIDGE.callTool('app_updater', { action, ...opts }, 2);
       }
-      if (action === 'status' || action === 'check') {
+      if (action === 'status') {
         const qs = new URLSearchParams({ action });
-        if (opts.force) qs.set('force', '1');
         const resp = await fetch('/api/update?' + qs.toString(), { cache: 'no-store' });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok && !data.error) throw new Error('HTTP ' + resp.status);
@@ -22729,6 +22846,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     if (updSkipBtn) {
       updSkipBtn.onclick = async () => {
+        if (updaterUiState.busy) return;
         const lat = updaterUiState.data && updaterUiState.data.latest_version;
         if (!lat) return;
         try {
@@ -22782,6 +22900,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     if (updPolicySelect) {
       updPolicySelect.addEventListener('change', async () => {
+        if (updaterUiState.busy) {
+          if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          return;
+        }
         try {
           const res = await callUpdaterApi('set_config', { policy: updPolicySelect.value });
           if (res) {
@@ -22797,6 +22919,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     if (updChannelSelect) {
       updChannelSelect.addEventListener('change', async () => {
+        if (updaterUiState.busy) {
+          if (updaterUiState.data) renderUpdaterUi(updaterUiState.data);
+          return;
+        }
         try {
           const res = await callUpdaterApi('set_config', { channel: updChannelSelect.value });
           if (res) renderUpdaterUi(res);
@@ -22809,6 +22935,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     if (updSaveMirrorBtn && updMirrorInput) {
       updSaveMirrorBtn.onclick = async () => {
+        if (updaterUiState.busy) return;
         clearUpdaterConfirmState();
         updaterUiState.lastActionError = '';
         try {
@@ -22825,6 +22952,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const chips = updPopover.querySelectorAll('.upd-mirror-chips button[data-mirror]');
       chips.forEach((btn) => {
         btn.onclick = async () => {
+          if (updaterUiState.busy) return;
           const val = btn.getAttribute('data-mirror') || '';
           if (updMirrorInput) updMirrorInput.value = val;
           clearUpdaterConfirmState();
@@ -23078,9 +23206,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "version": ver, "instanceId": _STANDALONE_INSTANCE_ID, "mode": "standalone"})
             elif parsed.path == "/api/update":
                 upd = _get_http_updater()
-                act = qs.get("action", ["status"])[0].strip().lower()
-                force_flag = qs.get("force", ["0"])[0].strip().lower() in ("1", "true", "yes")
-                data = upd.check_for_updates(force=force_flag) if act == "check" else upd.get_status()
+                data = upd.get_status()
                 self._send_json(200, data)
             elif parsed.path == "/api/lan_room":
                 try:

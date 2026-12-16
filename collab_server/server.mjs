@@ -19,11 +19,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, networkInterfaces } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { RoomCollabEngine } from './collab_engine.mjs';
+import { computeMinimalOp, isNoopOp, RoomCollabEngine, threeWayMerge } from './collab_engine.mjs';
 import { authorizeAndScopeToolCall, roleAtLeast, RoomRegistry, safeTokenEqual } from './rooms.mjs';
 import {
   clearUserCompileCache,
@@ -100,6 +100,108 @@ function normalizeRunBibtexParam(val, defaultVal = 'auto') {
   if (val === false || val === 'false') return false;
   if (String(val).trim().toLowerCase() === 'auto') return 'auto';
   return defaultVal;
+}
+
+function resolveRootTexName(room) {
+  const fallback = basename(room.pdfPath, '.pdf') + '.tex';
+  const stem = basename(room.pdfPath, '.pdf');
+  const paperDir = resolve(room.paperDir);
+  const zhCandidates = [
+    join(paperDir, '.paper_viewer', `${stem}_zh.json`),
+    join(paperDir, `${stem}_zh.json`),
+  ];
+  for (const zp of zhCandidates) {
+    if (!existsSync(zp)) continue;
+    try {
+      const raw = JSON.parse(readFileSync(zp, 'utf-8').replace(/^\uFEFF/, ''));
+      const hint = typeof raw?.tex === 'string' ? raw.tex.trim() : '';
+      if (!hint) continue;
+      const cand = isAbsolute(hint) ? resolve(hint) : resolve(paperDir, hint);
+      const rel = relative(paperDir, cand);
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel) && cand.toLowerCase().endsWith('.tex') && existsSync(cand)) {
+        const cleanRel = rel.replace(/\\/g, '/');
+        const segs = cleanRel.toLowerCase().split('/');
+        if (!segs.includes('.paper_viewer') && !segs.includes('.git')) {
+          return cleanRel;
+        }
+      }
+    } catch {}
+  }
+  return fallback;
+}
+
+export function syncPostSaveToEngine(engine, normRel, { user = 'Editor', prevDiskText = null, preSaveRev = null, preSaveContent = null, savedMtime = null } = {}) {
+  const curDoc = engine.getDoc(normRel);
+  if (preSaveRev !== null && curDoc && curDoc.rev > preSaveRev) {
+    // Concurrent WS OT edits arrived while worker app_save_tex was in flight; preserve them!
+    let diskText = '';
+    let diskStat = null;
+    try {
+      diskStat = statSync(curDoc.absPath);
+      diskText = readFileSync(curDoc.absPath, 'utf-8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+    } catch {
+      diskText = curDoc.content;
+    }
+    // Consume the app_save_tex disk write into lastDisk* BEFORE calling flushDoc() so
+    // flushDoc() does not treat the same write as a brand-new external edit and double-merge/wipe OT.
+    if (diskStat) {
+      curDoc.lastDiskContent = diskText;
+      curDoc.lastDiskMtimeMs = diskStat.mtimeMs;
+      curDoc.lastDiskSize = diskStat.size;
+    }
+    const baseText = typeof preSaveContent === 'string' ? preSaveContent : curDoc.content;
+    let reason = `${user} 保存已保留并发协同编辑`;
+    if (diskText !== baseText && diskText !== curDoc.content) {
+      const merged = threeWayMerge(baseText, diskText, curDoc.content, {
+        oursLabel: `${user} 保存稿`,
+        theirsLabel: '并发协同编辑',
+      });
+      const nextText = merged.merged.replace(/\r\n/g, '\n');
+      const op = computeMinimalOp(curDoc.content, nextText);
+      if (!isNoopOp(op)) {
+        const prevText = curDoc.content;
+        curDoc.content = nextText;
+        curDoc.rev += 1;
+        curDoc.history.push({ rev: curDoc.rev, op, clientId: 'system:save-merge', user, ts: Date.now() });
+        if (curDoc.history.length > 600) curDoc.history.shift();
+        engine._recordAttribution(curDoc.relPath, prevText, op, { user, rev: curDoc.rev });
+      }
+      reason = merged.hasConflicts ? `${user} 保存与并发编辑存在冲突，已保留标记` : `${user} 保存并与并发编辑自动合并`;
+    }
+    if (diskText !== curDoc.content) {
+      curDoc.dirty = true;
+      engine.flushDoc(curDoc.relPath);
+    } else {
+      curDoc.dirty = false;
+    }
+    const finalMtime = curDoc.lastDiskMtimeMs ? (curDoc.lastDiskMtimeMs / 1000) : savedMtime;
+    engine.broadcast({
+      type: 'doc_sync',
+      file: curDoc.relPath,
+      rev: curDoc.rev,
+      content: curDoc.content,
+      mtime: finalMtime,
+      reason,
+    });
+    engine.broadcast({ type: 'edits_updated', file: curDoc.relPath, edits: engine.getEditsSummary() });
+    return { rev: curDoc.rev, content: curDoc.content, mtime: finalMtime, preservedConcurrentOt: true };
+  }
+  const synced = engine.syncDocFromDisk(normRel, { user, prevContent: prevDiskText });
+  if (synced) {
+    const dObj = engine.getDoc(normRel);
+    const finalMtime = (dObj && dObj.lastDiskMtimeMs) ? (dObj.lastDiskMtimeMs / 1000) : savedMtime;
+    engine.broadcast({
+      type: 'doc_sync',
+      file: normRel,
+      rev: synced.rev,
+      content: synced.content,
+      mtime: finalMtime,
+      reason: `${user} 保存了源文件`,
+    });
+    engine.broadcast({ type: 'edits_updated', file: normRel, edits: engine.getEditsSummary() });
+    return { ...synced, mtime: finalMtime };
+  }
+  return synced;
 }
 
 // Suppress EPIPE when detached collab_server outlives its launching Python worker during hot-reload.
@@ -1074,7 +1176,38 @@ export async function startCollabServer({
               send(payload) {
                 try {
                   const obj = typeof payload === 'string' ? JSON.parse(payload) : payload;
-                  if (queue.length < 512) queue.push(obj);
+                  if (!obj || typeof obj !== 'object') return;
+                  if (obj.type === 'presence') {
+                    const idx = queue.findIndex((m) => m && m.type === 'presence');
+                    if (idx !== -1) {
+                      queue[idx] = obj;
+                      return;
+                    }
+                  } else if (obj.type === 'edits_updated') {
+                    const idx = queue.findIndex((m) => m && m.type === 'edits_updated' && m.file === obj.file);
+                    if (idx !== -1) {
+                      queue[idx] = obj;
+                      return;
+                    }
+                  }
+                  if (queue.length < 512) {
+                    queue.push(obj);
+                  } else if (obj.type === 'op' || obj.type === 'doc_sync' || obj.type === 'doc_init') {
+                    // Preserve convergence on relay overflow by collapsing dropped ops into a single resync_required marker
+                    for (let i = queue.length - 1; i >= 0; i--) {
+                      if (queue[i] && (queue[i].type === 'op' || queue[i].type === 'doc_sync') && queue[i].file === obj.file) {
+                        queue.splice(i, 1);
+                      }
+                    }
+                    const hasMarker = queue.some((m) => m && m.type === 'resync_required' && m.file === (obj.file || ''));
+                    if (!hasMarker) {
+                      queue.push({
+                        type: 'resync_required',
+                        file: obj.file || '',
+                        reason: 'Relay message queue overflowed; full document resync required',
+                      });
+                    }
+                  }
                 } catch {}
               },
               close() {},
@@ -1261,7 +1394,7 @@ export async function startCollabServer({
             }
             engine.flushAll();
             const overlay = engine.collectDraftOverlay(user);
-            const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
+            const rootTexName = resolveRootTexName(room);
             const buildRes = await compileScheduler.schedule(room.roomId, `draft:${user}`, () =>
               compileDraftPreviewInSandbox({
                 paperDir: room.paperDir,
@@ -1339,8 +1472,8 @@ export async function startCollabServer({
       // 4b. Overleaf-Style Per-User Independent Incremental Compile API (/r/<roomId>/api/compile)
       if (subPath === '/api/compile') {
         const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
-        const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
-        const rootStem = basename(room.pdfPath, '.pdf');
+        const rootTexName = resolveRootTexName(room);
+        const rootStem = basename(rootTexName, '.tex');
         if (req.method === 'GET') {
           const user = String(reqUrl.searchParams.get('user') || headerUser || role || 'Collaborator').trim();
           const uPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
@@ -1403,20 +1536,27 @@ export async function startCollabServer({
               const preMergedFiles = engine.flushAll();
               let savedTexMtime = null;
               let savedCollabRev = null;
+              let preservedConcurrentOt = false;
               if (typeof data.content === 'string' && !data.use_draft_overlay) {
                 const rawRelForSave = data.tex_rel || rootTexName;
                 let normRelForSave = rawRelForSave;
                 let prevDiskText = null;
+                let preSaveRev = null;
+                let preSaveContent = null;
                 try {
                   const resolved = engine.resolveSafeRelPath(rawRelForSave);
                   normRelForSave = resolved.relPath;
-                  if (!engine.docs.has(normRelForSave) && existsSync(resolved.absPath)) {
+                  const existingDoc = engine.getDoc(normRelForSave);
+                  if (existingDoc) {
+                    preSaveRev = existingDoc.rev;
+                    preSaveContent = existingDoc.content;
+                  } else if (existsSync(resolved.absPath)) {
                     prevDiskText = readFileSync(resolved.absPath, 'utf-8');
                   }
                 } catch {}
-                const flInfo = preMergedFiles.get(normRelForSave);
+                const flInfo = preMergedFiles.get(normRelForSave) || preMergedFiles.get(engine._docKey(normRelForSave));
                 if (!data.force && flInfo && flInfo.mergedExternal) {
-                  const mergedDoc = engine.docs.get(normRelForSave);
+                  const mergedDoc = engine.getDoc(normRelForSave);
                   sendJson(res, 409, {
                     ok: false,
                     conflict: true,
@@ -1459,18 +1599,17 @@ export async function startCollabServer({
                 if (saveSc && saveSc.ok) {
                   savedTexMtime = saveSc.mtime ?? null;
                   try {
-                    const synced = engine.syncDocFromDisk(normRelForSave, { user, prevContent: prevDiskText });
+                    const synced = syncPostSaveToEngine(engine, normRelForSave, {
+                      user,
+                      prevDiskText,
+                      preSaveRev,
+                      preSaveContent,
+                      savedMtime: savedTexMtime,
+                    });
                     if (synced) {
                       savedCollabRev = synced.rev;
-                      engine.broadcast({
-                        type: 'doc_sync',
-                        file: normRelForSave,
-                        rev: synced.rev,
-                        content: synced.content,
-                        mtime: savedTexMtime,
-                        reason: `${user} 保存了源文件`,
-                      });
-                      engine.broadcast({ type: 'edits_updated', file: normRelForSave, edits: engine.getEditsSummary() });
+                      if (synced.mtime) savedTexMtime = synced.mtime;
+                      if (synced.preservedConcurrentOt) preservedConcurrentOt = true;
                     }
                   } catch {}
                 }
@@ -1479,7 +1618,7 @@ export async function startCollabServer({
               if (savedTexMtime === null && data.tex_rel) {
                 try {
                   const { relPath: normRel, absPath } = engine.resolveSafeRelPath(data.tex_rel);
-                  const dObj = engine.docs.get(normRel);
+                  const dObj = engine.getDoc(normRel);
                   if (dObj && dObj.lastDiskMtimeMs) savedTexMtime = dObj.lastDiskMtimeMs / 1000;
                   else if (existsSync(absPath)) savedTexMtime = statSync(absPath).mtimeMs / 1000;
                 } catch {}
@@ -1504,6 +1643,7 @@ export async function startCollabServer({
               }
               if (savedTexMtime !== null) buildRes.tex_mtime = savedTexMtime;
               if (savedCollabRev !== null) buildRes.collab_rev = savedCollabRev;
+              if (preservedConcurrentOt) buildRes.preserved_concurrent_ot = true;
               if (buildRes.ok && buildRes.pdf_path) {
                 try {
                   const metaResp = await worker.call('tools/call', {
@@ -1555,7 +1695,7 @@ export async function startCollabServer({
         const pageIdx = parseInt(userPdfSvgMatch[1], 10);
         const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
         const user = String(reqUrl.searchParams.get('user') || headerUser || role || 'Collaborator').trim();
-        const rootStem = basename(room.pdfPath, '.pdf');
+        const rootStem = basename(resolveRootTexName(room), '.tex');
         const userPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
         if (!existsSync(userPdf)) {
           sendJson(res, 404, { ok: false, error: 'Personal isolated build PDF not built yet' });
@@ -1589,7 +1729,7 @@ export async function startCollabServer({
           const data = raw.length ? JSON.parse(raw.toString('utf-8')) : {};
           const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
           const user = String(data.user || headerUser || role || 'Collaborator').trim();
-          const rootStem = basename(room.pdfPath, '.pdf');
+          const rootStem = basename(resolveRootTexName(room), '.tex');
           const userPdf = join(userBuildDirFor(room.paperDir, user), `${rootStem}.pdf`);
           if (!existsSync(userPdf)) {
             sendJson(res, 404, { ok: false, error: 'Personal isolated build PDF not built yet' });
@@ -1663,22 +1803,29 @@ export async function startCollabServer({
           if (toolName === 'app_compile_tex') {
             const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
             const actor = String(body.user || body.author || headerUser || role || 'Collaborator').trim();
+            const rootTexName = resolveRootTexName(room);
             let savedMeta = null;
             let syncedRev = null;
             if (typeof check.scopedArgs.content === 'string') {
-              const rawRelForSave = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
+              const rawRelForSave = check.scopedArgs.tex_rel || rootTexName;
               let normRelForSave = rawRelForSave;
               let prevDiskText = null;
+              let preSaveRev = null;
+              let preSaveContent = null;
               try {
                 const resolved = engine.resolveSafeRelPath(rawRelForSave);
                 normRelForSave = resolved.relPath;
-                if (!engine.docs.has(normRelForSave) && existsSync(resolved.absPath)) {
+                const existingDoc = engine.getDoc(normRelForSave);
+                if (existingDoc) {
+                  preSaveRev = existingDoc.rev;
+                  preSaveContent = existingDoc.content;
+                } else if (existsSync(resolved.absPath)) {
                   prevDiskText = readFileSync(resolved.absPath, 'utf-8');
                 }
               } catch {}
-              const flInfo = rpcFlushedMap.get(normRelForSave);
+              const flInfo = rpcFlushedMap.get(normRelForSave) || rpcFlushedMap.get(engine._docKey(normRelForSave));
               if (!check.scopedArgs.force && flInfo && flInfo.mergedExternal) {
-                const mergedDoc = engine.docs.get(normRelForSave);
+                const mergedDoc = engine.getDoc(normRelForSave);
                 sendJson(res, 200, {
                   jsonrpc: '2.0',
                   result: {
@@ -1729,24 +1876,21 @@ export async function startCollabServer({
               savedMeta = saveSc;
               if (saveSc && saveSc.ok) {
                 try {
-                  const synced = engine.syncDocFromDisk(normRelForSave, { user: actor, prevContent: prevDiskText });
+                  const synced = syncPostSaveToEngine(engine, normRelForSave, {
+                    user: actor,
+                    prevDiskText,
+                    preSaveRev,
+                    preSaveContent,
+                    savedMtime: saveSc.mtime ?? null,
+                  });
                   if (synced) {
                     syncedRev = synced.rev;
-                    engine.broadcast({
-                      type: 'doc_sync',
-                      file: normRelForSave,
-                      rev: synced.rev,
-                      content: synced.content,
-                      mtime: saveSc.mtime ?? null,
-                      reason: `${actor} 保存了源文件`,
-                    });
-                    engine.broadcast({ type: 'edits_updated', file: normRelForSave, edits: engine.getEditsSummary() });
+                    if (synced.mtime && savedMeta) savedMeta.mtime = synced.mtime;
                   }
                 } catch {}
               }
             }
             engine.flushAll();
-            const rootTexName = basename(room.pdfPath, '.pdf') + '.tex';
             const compiled = await compileScheduler.schedule(room.roomId, actor, () =>
               compileUserIsolatedInSandbox({
                 paperDir: room.paperDir,
@@ -1802,19 +1946,25 @@ export async function startCollabServer({
 
           let prevSaveDiskText = null;
           let normRelSaveRpc = '';
+          let preSaveRevRpc = null;
+          let preSaveContentRpc = null;
           if (toolName === 'app_save_tex') {
-            const rawRelForSave = check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
+            const rawRelForSave = check.scopedArgs.tex_rel || resolveRootTexName(room);
             normRelSaveRpc = rawRelForSave;
             try {
               const resolved = engine.resolveSafeRelPath(rawRelForSave);
               normRelSaveRpc = resolved.relPath;
-              if (!engine.docs.has(normRelSaveRpc) && existsSync(resolved.absPath)) {
+              const existingDoc = engine.getDoc(normRelSaveRpc);
+              if (existingDoc) {
+                preSaveRevRpc = existingDoc.rev;
+                preSaveContentRpc = existingDoc.content;
+              } else if (existsSync(resolved.absPath)) {
                 prevSaveDiskText = readFileSync(resolved.absPath, 'utf-8');
               }
             } catch {}
-            const flInfo = rpcFlushedMap.get(normRelSaveRpc);
+            const flInfo = rpcFlushedMap.get(normRelSaveRpc) || rpcFlushedMap.get(engine._docKey(normRelSaveRpc));
             if (!check.scopedArgs.force && flInfo && flInfo.mergedExternal) {
-              const mergedDoc = engine.docs.get(normRelSaveRpc);
+              const mergedDoc = engine.getDoc(normRelSaveRpc);
               sendJson(res, 200, {
                 jsonrpc: '2.0',
                 result: {
@@ -1850,30 +2000,43 @@ export async function startCollabServer({
           // Broadcast real-time side effects to all room collaborators
           const sc = rpcResp?.result?.structuredContent;
           if (toolName === 'app_save_tex' && sc && sc.ok) {
-            const rel = normRelSaveRpc || check.scopedArgs.tex_rel || (basename(room.pdfPath, '.pdf') + '.tex');
+            const rel = normRelSaveRpc || check.scopedArgs.tex_rel || resolveRootTexName(room);
             try {
               const headerUser = typeof req.headers['x-collab-user'] === 'string' ? req.headers['x-collab-user'].trim() : '';
               const actor = String(body.user || body.author || headerUser || role || 'Editor').trim();
-              const synced = engine.syncDocFromDisk(rel, { user: actor, prevContent: prevSaveDiskText });
+              const synced = syncPostSaveToEngine(engine, rel, {
+                user: actor,
+                prevDiskText: prevSaveDiskText,
+                preSaveRev: preSaveRevRpc,
+                preSaveContent: preSaveContentRpc,
+                savedMtime: sc.mtime ?? null,
+              });
               if (synced) {
                 sc.collab_rev = synced.rev;
-                engine.broadcast({
-                  type: 'doc_sync',
-                  file: rel,
-                  rev: synced.rev,
-                  content: synced.content,
-                  mtime: sc.mtime ?? null,
-                  reason: `${actor} 保存了源文件`,
-                });
-                engine.broadcast({
-                  type: 'edits_updated',
-                  file: rel,
-                  edits: engine.getEditsSummary(),
-                });
+                if (synced.mtime) sc.mtime = synced.mtime;
+                if (synced.preservedConcurrentOt) sc.preserved_concurrent_ot = true;
               }
             } catch {
               // ignore if file wasn't open in OT map yet
             }
+          } else if (toolName === 'app_git_sync' && String(check.scopedArgs.action || '') === 'pull' && sc && sc.ok && sc.updated) {
+            for (const doc of Array.from(engine.docs.values())) {
+              try {
+                const synced = engine.syncDocFromDisk(doc.relPath, { user: 'Git Pull' });
+                if (synced) {
+                  engine.broadcast({
+                    type: 'doc_sync',
+                    file: doc.relPath,
+                    rev: synced.rev,
+                    content: synced.content,
+                    mtime: doc.lastDiskMtimeMs ? (doc.lastDiskMtimeMs / 1000) : null,
+                    reason: 'Git Pull 更新了源文件',
+                  });
+                }
+              } catch {}
+            }
+            engine.broadcast({ type: 'edits_updated', file: '', edits: engine.getEditsSummary() });
+            engine.broadcast({ type: 'pdf_updated', by: role, shared: true, ts: Date.now() });
           } else if (toolName === 'app_edits' && sc && sc.ok && String(check.scopedArgs.action || '') === 'clear') {
             engine.edits = engine._loadEdits();
             engine.broadcast({ type: 'edits_updated', file: '', edits: engine.getEditsSummary() });

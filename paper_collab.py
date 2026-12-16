@@ -479,10 +479,11 @@ def git_history_for(
 
         # Respect active paragraph/section locks unless explicitly overridden
         ldata = paper_lock.load_locks(pdf_path)
+        norm_clean_rel = os.path.normcase(clean_rel)
         locked_in_file = [
             cid for cid, entry in (ldata.get("locks") or {}).items()
             if isinstance(entry, dict)
-            and str(entry.get("tex_rel") or root_tex.name).replace("\\", "/") == clean_rel
+            and os.path.normcase(str(entry.get("tex_rel") or root_tex.name).replace("\\", "/")) == norm_clean_rel
         ]
         if locked_in_file and not force:
             return {
@@ -498,7 +499,7 @@ def git_history_for(
         if sp.returncode != 0:
             raise FileNotFoundError(f"Cannot restore {clean_rel} from revision {r}: {(sp.stderr or '').strip()[:160]}")
         restored_txt = sp.stdout or ""
-        if save_tex_fn is not None:
+        if save_tex_fn is not None and target_p.is_file():
             save_res = save_tex_fn(pdf_path, restored_txt, force=True, tex_rel=clean_rel)
             return {
                 "ok": bool(save_res.get("ok")),
@@ -510,8 +511,26 @@ def git_history_for(
                 "mtime_str": save_res.get("mtime_str"),
             }
         target_p.parent.mkdir(parents=True, exist_ok=True)
-        target_p.write_text(restored_txt, encoding="utf-8")
-        return {"ok": True, "is_repo": True, "action": "restore_file", "rev": r, "rel": clean_rel}
+        tmp_r = target_p.parent / f".{target_p.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp_r.write_text(restored_txt, encoding="utf-8")
+            os.replace(tmp_r, target_p)
+        finally:
+            if tmp_r.exists():
+                try:
+                    tmp_r.unlink()
+                except OSError:
+                    pass
+        mt = target_p.stat().st_mtime if target_p.is_file() else 0.0
+        return {
+            "ok": True,
+            "is_repo": True,
+            "action": "restore_file",
+            "rev": r,
+            "rel": clean_rel,
+            "mtime": mt,
+            "mtime_str": time.strftime("%H:%M:%S", time.localtime(mt)) if mt else "",
+        }
 
     raise ValueError(f"Unsupported git history action: {action!r}")
 
@@ -562,6 +581,8 @@ def flatten_tex_with_origins(
     """Recursively expand \\input / \\include while tracking (rel_path, 1-based line_no) for every output line."""
     seen = set(_seen or set())
     norm = root_rel.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if norm in seen or len(seen) > 80:
         return "", []
     seen.add(norm)
@@ -893,6 +914,18 @@ def _build_multi_author_macros(author_macro_specs: list[tuple[str, str, str]]) -
     )
 
 
+def _find_uncommented_tex_span(tex: str, cmd_re: re.Pattern[str]) -> tuple[int, int] | None:
+    """Locate the first match of `cmd_re` outside LaTeX `%` comments, returning (start, end) char offsets."""
+    offset = 0
+    for ln in tex.splitlines(keepends=True):
+        code_part = paper_lock._strip_tex_comment_line(ln)
+        m = cmd_re.search(code_part)
+        if m:
+            return offset + m.start(), offset + m.end()
+        offset += len(ln)
+    return None
+
+
 def build_python_latex_diff(
     old_tex: str,
     new_tex: str,
@@ -903,20 +936,20 @@ def build_python_latex_diff(
     """Pure-Python LaTeX-aware word-level Track-Changes diff with optional per-author coloring."""
     doc_re = re.compile(r"\\begin\{document\}")
     end_re = re.compile(r"\\end\{document\}")
-    m_new_b = doc_re.search(new_tex)
-    m_old_b = doc_re.search(old_tex)
-    if not m_new_b or not m_old_b:
+    sp_new_b = _find_uncommented_tex_span(new_tex, doc_re)
+    sp_old_b = _find_uncommented_tex_span(old_tex, doc_re)
+    if not sp_new_b or not sp_old_b:
         return new_tex, {"added_words": 0, "deleted_words": 0, "changed_blocks": 0, "authors": []}
 
-    preamble = new_tex[: m_new_b.start()]
+    preamble = new_tex[: sp_new_b[0]]
     body_start_line_1b = preamble.count("\n") + 1
-    new_tail = new_tex[m_new_b.end():]
-    old_tail = old_tex[m_old_b.end():]
-    m_new_e = end_re.search(new_tail)
-    m_old_e = end_re.search(old_tail)
-    new_body = new_tail[: m_new_e.start()] if m_new_e else new_tail
-    new_epilogue = new_tail[m_new_e.start():] if m_new_e else "\n\\end{document}\n"
-    old_body = old_tail[: m_old_e.start()] if m_old_e else old_tail
+    new_tail = new_tex[sp_new_b[1]:]
+    old_tail = old_tex[sp_old_b[1]:]
+    sp_new_e = _find_uncommented_tex_span(new_tail, end_re)
+    sp_old_e = _find_uncommented_tex_span(old_tail, end_re)
+    new_body = new_tail[: sp_new_e[0]] if sp_new_e else new_tail
+    new_epilogue = new_tail[sp_new_e[0]:] if sp_new_e else "\n\\end{document}\n"
+    old_body = old_tail[: sp_old_e[0]] if sp_old_e else old_tail
 
     old_blocks = _split_latex_body_blocks(old_body)
     new_blocks = _split_latex_body_blocks(new_body)
@@ -1152,6 +1185,20 @@ def diff_pdf_path_for(pdf_path: Path) -> Path:
     return p.parent / ".paper_viewer" / f"{p.stem}_diff.pdf"
 
 
+_DIFF_BUILD_LOCKS_GUARD = threading.Lock()
+_DIFF_BUILD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_diff_build_lock(pdf_path: Path) -> threading.Lock:
+    key = os.path.normcase(str(Path(pdf_path).resolve()))
+    with _DIFF_BUILD_LOCKS_GUARD:
+        lk = _DIFF_BUILD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _DIFF_BUILD_LOCKS[key] = lk
+        return lk
+
+
 def build_diff_pdf_for(
     pdf_path: Path,
     *,
@@ -1163,6 +1210,26 @@ def build_diff_pdf_for(
 ) -> dict[str, Any]:
     """Build a visual Track-Changes Diff PDF (optionally color-coded per collaborator/Git author)."""
     p = Path(pdf_path).resolve()
+    with _get_diff_build_lock(p):
+        return _build_diff_pdf_locked(
+            p,
+            root_tex=root_tex,
+            rev_a=rev_a,
+            rev_b=rev_b,
+            engine=engine,
+            multi_author=multi_author,
+        )
+
+
+def _build_diff_pdf_locked(
+    p: Path,
+    *,
+    root_tex: Path,
+    rev_a: str = "HEAD~1",
+    rev_b: str = "WORKTREE",
+    engine: str = "auto",
+    multi_author: bool = False,
+) -> dict[str, Any]:
     root_p = Path(root_tex).resolve()
     work_dir = root_p.parent
     repo_root = _find_confined_git_root(work_dir)
@@ -1268,6 +1335,9 @@ def build_diff_pdf_for(
         env["TEXINPUTS"] = tex_prefix + env.get("TEXINPUTS", "")
         env["BSTINPUTS"] = tex_prefix + env.get("BSTINPUTS", "")
         env["BIBINPUTS"] = tex_prefix + env.get("BIBINPUTS", "")
+        env["openin_any"] = "p"
+        env["openout_any"] = "p"
+        env["shell_escape"] = "f"
 
         cmd = [bin_path, "-no-shell-escape", "-interaction=nonstopmode", "diff_build.tex"]
         proc_rc = 0
@@ -1652,6 +1722,92 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _is_collab_server_pid(pid: int) -> bool:
+    """Verify `pid` is actually a Chengmen collab_server Node process before killing it."""
+    if not _is_pid_alive(pid):
+        return False
+    try:
+        if os.name == "nt":
+            proc = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' -ErrorAction SilentlyContinue; if ($p) {{ $p.CommandLine }}",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            cmd = (proc.stdout or "").strip().lower()
+            if proc.returncode == 0 and cmd:
+                return ("server.mjs" in cmd) or ("collab_server" in cmd)
+            return False
+        proc_cmd = Path(f"/proc/{int(pid)}/cmdline")
+        if proc_cmd.is_file():
+            cmd = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            return ("server.mjs" in cmd) or ("collab_server" in cmd)
+        ps_p = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        cmd = (ps_p.stdout or "").strip().lower()
+        return bool(cmd) and (("server.mjs" in cmd) or ("collab_server" in cmd))
+    except Exception:
+        return False
+
+
+class _LanStoreFileLock:
+    """Cross-process advisory lock file guarding lan_server.json lifecycle transitions."""
+
+    def __init__(self, store_dir: Path, timeout: float = 8.0) -> None:
+        self._lock_path = Path(store_dir).resolve() / ".lan_server.lock"
+        self._timeout = max(0.5, float(timeout))
+        self._acquired = False
+
+    def __enter__(self) -> "_LanStoreFileLock":
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                fd = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                try:
+                    os.write(fd, f"{os.getpid()}:{time.time():.3f}\n".encode("ascii"))
+                finally:
+                    os.close(fd)
+                self._acquired = True
+                return self
+            except FileExistsError:
+                try:
+                    st1 = self._lock_path.stat()
+                    if (time.time() - st1.st_mtime) > 25.0:
+                        st2 = self._lock_path.stat()
+                        if st2.st_mtime == st1.st_mtime:
+                            self._lock_path.unlink()
+                            continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    return self
+                time.sleep(0.03)
+            except OSError:
+                return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._acquired:
+            try:
+                self._lock_path.unlink()
+            except OSError:
+                pass
+
+
 def _get_sidecar_parent_pid() -> int:
     raw = str(os.environ.get("CHENGMEN_SIDECAR_PID") or "").strip()
     if raw.isdigit():
@@ -1753,6 +1909,8 @@ class LanRoomManager:
     @staticmethod
     def _terminate_pid(pid: int) -> None:
         if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+            return
+        if not _is_collab_server_pid(pid):
             return
         try:
             if os.name == "nt":
@@ -2278,6 +2436,29 @@ class LanRoomManager:
 
         with self._lock:
             store_dir = self._resolve_store_dir(data_dir)
+            with _LanStoreFileLock(store_dir):
+                return self._start_under_locks(
+                    abs_pdf,
+                    bind_host=bind_host,
+                    req_port=req_port,
+                    node_bin=node_bin,
+                    server_mjs=server_mjs,
+                    store_dir=store_dir,
+                    preserve_pdfs=preserve_pdfs,
+                )
+
+    def _start_under_locks(
+        self,
+        abs_pdf: Path,
+        *,
+        bind_host: str,
+        req_port: int,
+        node_bin: str,
+        server_mjs: Path,
+        store_dir: Path,
+        preserve_pdfs: list[Path | str] | None = None,
+    ) -> dict[str, Any]:
+        if True:
             if not self._is_alive_locked():
                 self._reset_locked()
                 self._try_reattach_locked(store_dir)
@@ -2504,12 +2685,44 @@ class LanRoomManager:
     ) -> dict[str, Any]:
         with self._lock:
             store_dir = self._resolve_store_dir(data_dir)
+            with _LanStoreFileLock(store_dir):
+                return self._stop_under_locks(pdf_path=pdf_path, store_dir=store_dir)
+
+    def _stop_under_locks(
+        self,
+        *,
+        pdf_path: Path | str | None = None,
+        store_dir: Path,
+    ) -> dict[str, Any]:
+        if True:
             # Per-paper room close: if a specific pdf_path is requested and OTHER rooms
             # are also shared on the same server, close ONLY that room so other projects stay live!
             if pdf_path:
                 if not self._is_alive_locked():
                     self._reset_locked()
                     self._try_reattach_locked(store_dir)
+                if not self._is_alive_locked():
+                    # Guard against transient healthz timeout killing a live multi-room server
+                    mf_path = store_dir / "lan_server.json"
+                    if mf_path.is_file():
+                        try:
+                            raw_mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                            mf_pid = int(raw_mf.get("pid") or 0) if isinstance(raw_mf, dict) else 0
+                            mf_rooms = raw_mf.get("rooms") if isinstance(raw_mf, dict) and isinstance(raw_mf.get("rooms"), dict) else {}
+                            target_k = norm_path_key(Path(pdf_path).resolve())
+                            other_rooms = [
+                                k for k, r in mf_rooms.items()
+                                if norm_path_key(str((r or {}).get("pdfPath") or k)) != target_k
+                            ]
+                            if mf_pid > 0 and other_rooms and _is_collab_server_pid(mf_pid):
+                                return {
+                                    "ok": False,
+                                    "running": True,
+                                    "server_running": True,
+                                    "error": "协同服务健康检查暂时超时且存在其他在线论文房间，为避免误关已中止强停，请稍后重试。",
+                                }
+                        except Exception:
+                            pass
                 if self._is_alive_locked():
                     live_room_ids = self._sync_rooms_from_manifest_and_server_locked(store_dir, query_server=True)
                     matched_key, room = self._find_room_key_locked(pdf_path)
@@ -2682,6 +2895,63 @@ _PROXY_POOL_LOCK = threading.Lock()
 _PROXY_CONN_POOL: dict[tuple[str, str, int], list[tuple[float, http.client.HTTPConnection]]] = {}
 _PROXY_POOL_MAX_PER_KEY = 4
 _PROXY_POOL_TTL_SEC = 20.0  # Strictly below collab_server keepAliveTimeout (65s) to prevent half-closed socket races
+MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap against OOM from malicious/corrupt relays
+
+
+def _read_capped_bytes(stream: Any, max_bytes: int = MAX_PROXY_RESPONSE_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        buf = stream.read(65536)
+        if not buf:
+            break
+        total += len(buf)
+        if total > max_bytes:
+            raise ValueError(f"Collab proxy response exceeded maximum size ({max_bytes // (1024 * 1024)} MiB)")
+        chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _assert_public_proxy_target(scheme: str, host: str, port: int) -> None:
+    """Enforce HTTPS and block SSRF to private/loopback/link-local/metadata IPs on external domains."""
+    import socket as _sock
+    if scheme != "https":
+        raise ValueError(f"Blocked insecure non-HTTPS public collab proxy target: {scheme}://{host}")
+    try:
+        ip_direct = _ipaddress.ip_address(host.strip("[]"))
+        if (
+            ip_direct.is_loopback
+            or ip_direct.is_private
+            or ip_direct.is_link_local
+            or ip_direct.is_multicast
+            or ip_direct.is_reserved
+            or ip_direct.is_unspecified
+            or not ip_direct.is_global
+        ):
+            raise ValueError(f"Blocked non-public IP in collab proxy target: {host}")
+        return
+    except ValueError as exc:
+        if "Blocked non-public IP" in str(exc):
+            raise
+    try:
+        infos = _sock.getaddrinfo(host, port, type=_sock.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve collab proxy host '{host}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"Unable to resolve collab proxy host '{host}'")
+    for info in infos:
+        addr = info[4][0]
+        ip = _ipaddress.ip_address(addr)
+        if (
+            ip.is_loopback
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+            or not ip.is_global
+        ):
+            raise ValueError(f"Blocked DNS-rebound non-public IP ({addr}) for collab proxy host '{host}'")
 
 
 def _extract_http_error_message(data: Any, fallback: str) -> str:
@@ -2816,7 +3086,7 @@ def collab_http_proxy(
                 conn.request(meth, path_qs, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
                 got_response = True
-                raw = resp.read().decode("utf-8", errors="replace")
+                raw = _read_capped_bytes(resp).decode("utf-8", errors="replace")
                 status_code = resp.status
                 keep_open = (resp.getheader("Connection") or "").lower() != "close"
                 if keep_open and not resp.will_close:
@@ -2906,7 +3176,9 @@ def collab_http_proxy(
                 break
         return {"ok": False, "status": 0, "data": {}, "error": f"无法连接协同房间 ({host}:{port}): {last_exc}"}
 
-    # Public/domain collab servers: strict no-redirect opener to prevent SSRF & X-Collab-Token leakage
+    # Public/domain collab servers: enforce HTTPS + public DNS resolution + strict no-redirect opener
+    _assert_public_proxy_target(parsed.scheme, host, port)
+
     class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req_obj, fp, code, msg, hdrs, newurl):
             raise urllib.error.HTTPError(
@@ -2921,11 +3193,14 @@ def collab_http_proxy(
     req = urllib.request.Request(raw_url, data=body_bytes, headers=headers, method=meth)
     try:
         with opener.open(req, timeout=read_timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_capped_bytes(resp).decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip() else {}
             return {"ok": True, "status": resp.status, "data": data}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        try:
+            raw = _read_capped_bytes(exc).decode("utf-8", errors="replace") if exc.fp else ""
+        except ValueError as cap_exc:
+            return {"ok": False, "status": exc.code, "data": {}, "error": str(cap_exc)}
         try:
             data = json.loads(raw) if raw.strip() else {"ok": False, "error": str(exc)}
         except Exception:

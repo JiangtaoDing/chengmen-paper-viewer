@@ -837,7 +837,7 @@ console.log(JSON.stringify(out));
         mcp_cfg = json.loads(mcp_json_path.read_text(encoding="utf-8-sig"))
         self.assertIn("chengmen_viewer", mcp_cfg.get("mcpServers", {}))
         self.assertIn("--host-mode", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
-        self.assertIn("agent", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
+        self.assertIn("auto", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
 
         # 2. H1: list_backups() and _prune_old_backups() MUST sort by created_at timestamp, NOT lexicographical dir name
         #    ('v1.0.9_...' lexicographically > 'v1.0.10_...', so lexicographical sorting broke rollback after v1.0.10!)
@@ -1033,6 +1033,205 @@ console.log(JSON.stringify(out));
             self.assertEqual(srv_cfg["cwd"], str(installed).replace("\\", "/"))
             self.assertIn("--data-dir", srv_cfg["args"])
             self.assertIn("--host-mode", srv_cfg["args"])
+
+    def test_v111_updater_security_merge_rollback_and_installer_hardening(self) -> None:
+        # 1. HIGH #7: validate_manifest enforces https://, and _build_candidate_urls validates direct asset URL
+        #    BEFORE custom mirror hosts and isolates per-candidate cand_hosts
+        bad_http_mf = {
+            "version": "1.1.1",
+            "asset": {
+                "name": "chengmen-paper-viewer-v1.1.1.zip",
+                "url": "http://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.1/x.zip",
+                "sha256": "a" * 64,
+                "size": 100,
+            },
+        }
+        with self.assertRaises(ValueError):
+            paper_updater.validate_manifest(bad_http_mf)
+
+        with tempfile.TemporaryDirectory() as td_h7:
+            p_h7 = Path(td_h7) / "plug_h7"
+            d_h7 = Path(td_h7) / "data_h7"
+            _make_minimal_plugin_tree(p_h7, "1.1.0")
+            upd_h7 = paper_updater.PaperUpdater(plugin_root=p_h7, data_dir=d_h7)
+            upd_h7.set_config(mirror_url="https://evil-mirror.example.com/")
+            st_h7 = upd_h7.load_state()
+            st_h7["latest_manifest"] = {
+                "schema_version": 1,
+                "plugin": "chengmen-paper-viewer",
+                "version": "1.1.1",
+                "channel": "stable",
+                "asset": {
+                    "name": "chengmen-paper-viewer-v1.1.1.zip",
+                    "url": "https://evil-mirror.example.com/chengmen-paper-viewer-v1.1.1.zip",
+                    "sha256": "a" * 64,
+                    "size": 100,
+                },
+            }
+            upd_h7.save_state(st_h7)
+            res_h7 = upd_h7.apply_update()
+            self.assertFalse(res_h7["ok"])
+            self.assertIn("不受信任", res_h7.get("error", ""))
+
+        cands, _ = paper_updater._build_candidate_urls(
+            "https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.1/a.zip",
+            mirror_prefix="https://my-mirror.example.com/",
+            use_builtin_fallbacks=False,
+        )
+        direct_cands = [c for c in cands if not c[1]]
+        mirror_cands = [c for c in cands if c[1]]
+        self.assertEqual(len(direct_cands), 1)
+        self.assertEqual(len(mirror_cands), 1)
+        self.assertNotIn("my-mirror.example.com", direct_cands[0][2])
+        self.assertIn("my-mirror.example.com", mirror_cands[0][2])
+
+        # 2. MED #15: normalize_mirror_prefix preserves {url} placeholder template
+        self.assertEqual(
+            paper_updater.normalize_mirror_prefix("https://mirror.example.com/fetch?u={url}"),
+            "https://mirror.example.com/fetch?u={url}",
+        )
+
+        # 3. MED #16: _merge_customized_mcp_json upgrades --host-mode agent -> auto while preserving
+        #    custom python/cwd/--data-dir, and _normalize_mcp_json_for_reload_hash reflects the flag change
+        old_custom = json.dumps({
+            "mcpServers": {
+                "chengmen_viewer": {
+                    "command": "C:/CustomPy/python.exe",
+                    "cwd": "C:/Users/me/.agents/plugins/chengmen-paper-viewer",
+                    "args": ["-B", "mcp_server.py", "--data-dir", "C:/CustomData", "--host-mode", "agent"],
+                }
+            }
+        }).encode("utf-8")
+        new_incoming = json.dumps({
+            "mcpServers": {
+                "chengmen_viewer": {
+                    "command": "python",
+                    "args": ["-B", "mcp_server.py", "--host-mode", "auto"],
+                }
+            }
+        }).encode("utf-8")
+        merged_bytes = paper_updater._merge_customized_mcp_json(old_custom, new_incoming)
+        self.assertIsNotNone(merged_bytes)
+        merged_cfg = json.loads(merged_bytes.decode("utf-8"))["mcpServers"]["chengmen_viewer"]
+        self.assertEqual(merged_cfg["command"], "C:/CustomPy/python.exe")
+        self.assertEqual(merged_cfg["cwd"], "C:/Users/me/.agents/plugins/chengmen-paper-viewer")
+        self.assertIn("--data-dir", merged_cfg["args"])
+        self.assertIn("C:/CustomData", merged_cfg["args"])
+        self.assertIn("auto", merged_cfg["args"])
+        self.assertNotIn("agent", merged_cfg["args"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_old = root / "old.mcp.json"
+            p_merged = root / "merged.mcp.json"
+            p_incoming = root / "incoming.mcp.json"
+            p_old.write_bytes(old_custom)
+            p_merged.write_bytes(merged_bytes)
+            p_incoming.write_bytes(new_incoming)
+            self.assertEqual(
+                paper_updater._normalize_mcp_json_for_reload_hash(p_merged),
+                paper_updater._normalize_mcp_json_for_reload_hash(p_incoming),
+            )
+            self.assertNotEqual(
+                paper_updater._normalize_mcp_json_for_reload_hash(p_old),
+                paper_updater._normalize_mcp_json_for_reload_hash(p_merged),
+            )
+
+            # 4. MED #19: detect_install_info fails closed when git status fails
+            git_plug = root / "git_plug"
+            _make_minimal_plugin_tree(git_plug, "1.1.1")
+            (git_plug / ".git").mkdir()
+            with mock.patch.object(paper_updater, "_run_git", side_effect=[(0, "main", ""), (128, "", "fatal: corrupt")]):
+                info = paper_updater.detect_install_info(git_plug)
+            self.assertTrue(info["git_dirty"])
+            self.assertTrue(info["dev_protected"])
+            self.assertFalse(info["can_auto_apply"])
+
+            # 5. MED #17: rollback_update restores backed-up files BEFORE deleting added_files
+            plug_rb = root / "plug_rb"
+            data_rb = root / "data_rb"
+            _make_minimal_plugin_tree(plug_rb, "1.1.1")
+            added_f = plug_rb / "new_only_in_111.txt"
+            added_f.write_text("added", encoding="utf-8")
+            upd_rb = paper_updater.PaperUpdater(plugin_root=plug_rb, data_dir=data_rb)
+            bid = "v1.1.0_20260101_000000"
+            bdir = upd_rb.backups_dir / bid
+            (bdir / "files").mkdir(parents=True, exist_ok=True)
+            (bdir / "files" / "README.md").write_text("old readme", encoding="utf-8")
+            (bdir / "backup_meta.json").write_text(
+                json.dumps({
+                    "backup_id": bid,
+                    "from_version": "1.1.0",
+                    "to_version": "1.1.1",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "backed_up_files": ["README.md"],
+                    "added_files": ["new_only_in_111.txt"],
+                }),
+                encoding="utf-8",
+            )
+            call_order: list[str] = []
+            orig_write = paper_updater._atomic_write_bytes
+            orig_unlink = paper_updater._unlink_with_retry
+            def _track_write(dst: Path, data: bytes) -> None:
+                if dst.name == "README.md":
+                    call_order.append("restore")
+                orig_write(dst, data)
+            def _track_unlink(p: Path, *a, **kw) -> None:
+                if p.name == "new_only_in_111.txt":
+                    call_order.append("unlink")
+                orig_unlink(p, *a, **kw)
+            with mock.patch.object(paper_updater, "_atomic_write_bytes", side_effect=_track_write), \
+                 mock.patch.object(paper_updater, "_unlink_with_retry", side_effect=_track_unlink):
+                rb_res = upd_rb.rollback_update(bid)
+            self.assertTrue(rb_res["ok"], f"Rollback failed: {rb_res}")
+            self.assertEqual(call_order, ["restore", "unlink"])
+            self.assertEqual((plug_rb / "README.md").read_text(encoding="utf-8"), "old readme")
+            self.assertFalse(added_f.exists())
+
+            # 6. MED #18: check_for_updates does NOT overwrite concurrent set_config edits
+            upd_cfg = paper_updater.PaperUpdater(plugin_root=plug_rb, data_dir=root / "data_cfg")
+            mf_stub = {
+                "schema_version": 1,
+                "plugin": "chengmen-paper-viewer",
+                "version": "1.1.1",
+                "channel": "stable",
+                "asset": {
+                    "name": "chengmen-paper-viewer-v1.1.1.zip",
+                    "url": "https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.1/chengmen-paper-viewer-v1.1.1.zip",
+                    "sha256": "b" * 64,
+                    "size": 100,
+                },
+            }
+            def _race_fetch(*_a, **_kw):
+                upd_cfg.set_config(channel="beta")
+                return json.dumps(mf_stub).encode("utf-8")
+            with mock.patch.object(paper_updater, "_fetch_bytes", side_effect=_race_fetch):
+                upd_cfg.check_for_updates(force=True)
+            self.assertEqual(upd_cfg.load_state()["channel"], "beta")
+
+        # 7. MED #22: _previous_git_tag skips prerelease tags when building a stable release
+        with mock.patch.object(
+            build_release.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="v1.1.1\nv1.1.1-beta.1\nv1.1.0-rc.1\nv1.1.0\nv1.0.9\n"),
+        ):
+            self.assertEqual(build_release._previous_git_tag(REPO_ROOT, "v1.1.1"), "v1.1.0")
+
+        # 8. HIGH #8/#9 & LOW #24: installers & dev_sync.ps1 ASCII-only, no BOM, manual redirect guards & --host-mode auto
+        for rel_script in ("install.ps1", "install.sh", "scripts/dev_sync.ps1"):
+            raw = (REPO_ROOT / rel_script).read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{rel_script} must not have UTF-8 BOM")
+            self.assertTrue(all(b < 128 for b in raw), f"{rel_script} must remain pure ASCII")
+        ps1_txt = (REPO_ROOT / "install.ps1").read_text(encoding="ascii")
+        sh_txt = (REPO_ROOT / "install.sh").read_text(encoding="ascii")
+        sync_txt = (REPO_ROOT / "scripts/dev_sync.ps1").read_text(encoding="ascii")
+        self.assertIn("Invoke-SafeDownload", ps1_txt)
+        self.assertIn("AllowAutoRedirect = $false", ps1_txt)
+        self.assertRegex(ps1_txt, r'"--host-mode",\s*"auto"')
+        self.assertIn("_SafeRedirectHandler", sh_txt)
+        self.assertRegex(sh_txt, r'"--host-mode",\s*"auto"')
+        self.assertRegex(sync_txt, r'"--host-mode",\s*"auto"')
+        self.assertIn("LASTEXITCODE", sync_txt)
 
 
 if __name__ == "__main__":

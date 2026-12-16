@@ -10,7 +10,7 @@
  */
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -206,16 +206,58 @@ let workerNeedsRestart = false;
 let nextRpcId = 1;
 const pendingRpc = new Map();
 
-function recyclePythonWorkerIfIdle() {
-  if (!workerNeedsRestart || !pyProc || pyProc.killed || pyProc.exitCode !== null) return;
-  if (pendingRpc.size > 0) return;
+function safeTokenEqual(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (!sa || !sb) return false;
+  const ba = Buffer.from(sa, 'utf-8');
+  const bb = Buffer.from(sb, 'utf-8');
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
+function isValidLoopbackHost(req) {
+  const rawHost = String(req.headers.host || '').trim().toLowerCase();
+  if (!rawHost) return false;
+  const actualPort = server.address()?.port || PORT;
+  const allowed = new Set([
+    `127.0.0.1:${actualPort}`,
+    `localhost:${actualPort}`,
+    `[::1]:${actualPort}`,
+    '127.0.0.1',
+    'localhost',
+    '[::1]',
+  ]);
+  return allowed.has(rawHost);
+}
+
+function retirePythonWorker(proc) {
+  if (!proc || proc.killed || proc.exitCode !== null) return;
+  // Close stdin first so mcp_server.py finishes in-flight local_pool/proxy_pool tasks cleanly before exiting
   try {
-    pyProc.kill();
+    if (proc.stdin && !proc.stdin.destroyed) {
+      proc.stdin.end();
+    }
   } catch {
     // ignore
   }
+  const forceKill = setTimeout(() => {
+    try {
+      if (!proc.killed && proc.exitCode === null) proc.kill();
+    } catch {
+      // ignore
+    }
+  }, 3500);
+  if (typeof forceKill.unref === 'function') forceKill.unref();
+}
+
+function recyclePythonWorkerIfIdle() {
+  if (!workerNeedsRestart || !pyProc || pyProc.killed || pyProc.exitCode !== null) return;
+  if (pendingRpc.size > 0 || (pyProc._orphanedIds && pyProc._orphanedIds.size > 0)) return;
+  const old = pyProc;
   pyProc = null;
   workerNeedsRestart = false;
+  retirePythonWorker(old);
 }
 
 function getWorkerCodeFingerprint() {
@@ -255,16 +297,13 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
     if (!isStale) {
       return pyProc;
     }
-    if (pendingRpc.size > 0) {
+    if (pendingRpc.size > 0 || (pyProc._orphanedIds && pyProc._orphanedIds.size > 0)) {
       workerNeedsRestart = true;
       return pyProc;
     }
-    try {
-      pyProc.kill();
-    } catch {
-      // ignore
-    }
+    const old = pyProc;
     pyProc = null;
+    retirePythonWorker(old);
   }
   workerNeedsRestart = false;
   pyProcCodeFingerprint = curFp;
@@ -290,17 +329,22 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
   }
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  child._orphanedIds = new Set();
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     try {
       const msg = JSON.parse(trimmed);
-      if (msg && msg.id !== undefined && pendingRpc.has(msg.id)) {
-        const entry = pendingRpc.get(msg.id);
-        pendingRpc.delete(msg.id);
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
-        if (workerNeedsRestart && pendingRpc.size === 0) {
+      if (msg && msg.id !== undefined) {
+        if (pendingRpc.has(msg.id)) {
+          const entry = pendingRpc.get(msg.id);
+          pendingRpc.delete(msg.id);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+        } else if (child._orphanedIds) {
+          child._orphanedIds.delete(msg.id);
+        }
+        if (workerNeedsRestart && pendingRpc.size === 0 && (!child._orphanedIds || child._orphanedIds.size === 0)) {
           setImmediate(recyclePythonWorkerIfIdle);
         }
       }
@@ -349,9 +393,14 @@ function callMcpRpc(method, params = {}, timeoutMs = 65000, { forceIfStale = fal
     const id = nextRpcId++;
     const timer = setTimeout(() => {
       pendingRpc.delete(id);
-      if (workerNeedsRestart && pendingRpc.size === 0) {
-        setImmediate(recyclePythonWorkerIfIdle);
-      }
+      if (child._orphanedIds) child._orphanedIds.add(id);
+      const orphanDecay = setTimeout(() => {
+        if (child._orphanedIds) child._orphanedIds.delete(id);
+        if (workerNeedsRestart && pendingRpc.size === 0 && (!child._orphanedIds || child._orphanedIds.size === 0)) {
+          recyclePythonWorkerIfIdle();
+        }
+      }, 15000);
+      if (typeof orphanDecay.unref === 'function') orphanDecay.unref();
       reject(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
@@ -438,16 +487,68 @@ function readBody(req, limitBytes = 12 * 1024 * 1024) {
   });
 }
 
+function isSidecarOriginAllowed(req) {
+  const actualPort = server.address()?.port || PORT;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
+  if (origin) {
+    const exactSameOrigin = new Set([
+      `http://127.0.0.1:${actualPort}`,
+      `http://localhost:${actualPort}`,
+      `http://[::1]:${actualPort}`,
+    ]);
+    if (exactSameOrigin.has(origin)) return true;
+    if (/^(vscode-webview|antigravity):\/\//.test(origin)) return true;
+    return false;
+  }
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  return true;
+}
+
 function isSidecarTokenValid(req, url) {
-  if (!UI_TOKEN) return true;
-  const hdr = req.headers['x-sidecar-token'];
-  const provided =
-    (typeof hdr === 'string' ? hdr.trim() : '') || (url.searchParams.get('token') || '').trim();
-  return provided === UI_TOKEN;
+  const rpcHdr = typeof req.headers['x-chengmen-token'] === 'string' ? req.headers['x-chengmen-token'].trim() : '';
+  if (rpcHdr && safeTokenEqual(rpcHdr, RPC_TOKEN)) {
+    return true;
+  }
+  if (UI_TOKEN) {
+    const hdr = req.headers['x-sidecar-token'];
+    const provided =
+      (typeof hdr === 'string' ? hdr.trim() : '') || (url.searchParams.get('token') || '').trim();
+    return safeTokenEqual(provided, UI_TOKEN);
+  }
+  // When UI_TOKEN is unset, fail closed for any cross-origin / non-same-origin request
+  const actualPort = server.address()?.port || PORT;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
+  const referer = String(req.headers.referer || '').trim().toLowerCase();
+  const sameOrigins = [
+    `http://127.0.0.1:${actualPort}`,
+    `http://localhost:${actualPort}`,
+    `http://[::1]:${actualPort}`,
+  ];
+  if (origin) {
+    return sameOrigins.includes(origin);
+  }
+  if (referer) {
+    return sameOrigins.some((o) => referer === o || referer.startsWith(o + '/'));
+  }
+  return false;
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${BIND_HOST}:${PORT}`);
+  try {
+  if (!isValidLoopbackHost(req)) {
+    sendJson(res, 403, { ok: false, error: 'Forbidden: invalid Host header' });
+    return;
+  }
+  let url;
+  try {
+    url = new URL(req.url || '/', `http://${BIND_HOST}:${PORT}`);
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'Invalid request URL' });
+    return;
+  }
   const pathname = url.pathname;
 
   if (req.method === 'GET' && pathname === '/preload.js') {
@@ -473,7 +574,7 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'POST' && pathname === '/_chengmen_restart') {
     const tok = req.headers['x-chengmen-token'];
-    if (typeof tok !== 'string' || tok.trim() !== RPC_TOKEN) {
+    if (typeof tok !== 'string' || !safeTokenEqual(tok.trim(), RPC_TOKEN)) {
       sendJson(res, 403, { error: { code: 403, message: 'Forbidden: invalid X-Chengmen-Token' } });
       return;
     }
@@ -490,7 +591,7 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'POST' && pathname === '/_chengmen_rpc') {
     const tok = req.headers['x-chengmen-token'];
-    if (typeof tok !== 'string' || tok.trim() !== RPC_TOKEN) {
+    if (typeof tok !== 'string' || !safeTokenEqual(tok.trim(), RPC_TOKEN)) {
       sendJson(res, 403, { error: { code: 403, message: 'Forbidden: invalid X-Chengmen-Token' } });
       return;
     }
@@ -529,7 +630,12 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname.startsWith('/_sidecar/')) {
-    if (!isSidecarTokenValid(req, url)) {
+    const ctype = String(req.headers['content-type'] || '').trim().toLowerCase();
+    if (!ctype.startsWith('application/json')) {
+      sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+      return;
+    }
+    if (!isSidecarOriginAllowed(req) || !isSidecarTokenValid(req, url)) {
       sendJson(res, 401, { ok: false, error: 'unauthorized' });
       return;
     }
@@ -598,6 +704,15 @@ const server = createServer(async (req, res) => {
 
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not found');
+  } catch (err) {
+    if (!res.headersSent) {
+      try {
+        sendJson(res, 500, { ok: false, error: String(err?.message || 'Internal server error') });
+      } catch {}
+    } else {
+      try { res.end(); } catch {}
+    }
+  }
 });
 
 ensurePythonWorker();

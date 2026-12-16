@@ -310,6 +310,21 @@ def _atomic_write_json(dst: Path, obj: Any) -> None:
     _atomic_write_bytes(dst, payload)
 
 
+def _unlink_with_retry(path: Path, attempts: int = 8) -> None:
+    last_err: OSError | None = None
+    for i in range(max(1, attempts)):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.025 * (i + 1))
+    if last_err is not None:
+        raise last_err
+
+
 def _norm_rel(path_str: str) -> str:
     return str(path_str or "").replace("\\", "/").strip("/")
 
@@ -347,7 +362,7 @@ def normalize_mirror_prefix(raw: str) -> str:
         raise ValueError("镜像地址必须使用 https:// 协议。")
     if not host:
         raise ValueError("无效的镜像地址。")
-    if not s.endswith("/"):
+    if "{url}" not in s and not s.endswith("/"):
         s += "/"
     return s
 
@@ -380,20 +395,20 @@ def _build_candidate_urls(
     use_builtin_fallbacks: bool = True,
     allow_custom_primary_host: bool = False,
     trusted_custom_hosts: set[str] | None = None,
-) -> tuple[list[tuple[str, bool]], set[str]]:
-    """Return ordered list of ``(url, via_mirror)`` candidates and allowed hosts."""
-    candidates: list[tuple[str, bool]] = []
-    extra_hosts: set[str] = set()
+) -> tuple[list[tuple[str, bool, set[str]]], set[str]]:
+    """Return ordered list of ``(url, via_mirror, allowed_hosts)`` candidates and direct allowed hosts."""
+    candidates: list[tuple[str, bool, set[str]]] = []
+    direct_hosts: set[str] = set()
     if trusted_custom_hosts:
-        extra_hosts.update(h.lower() for h in trusted_custom_hosts if h)
+        direct_hosts.update(h.lower() for h in trusted_custom_hosts if h)
     primary = str(primary_url or "").strip()
     if not primary:
-        return candidates, extra_hosts
+        return candidates, direct_hosts
 
     # Only allow a non-GitHub primary host when explicitly opted in by local config/env
     p_host = (urllib.parse.urlparse(primary).hostname or "").lower()
     if allow_custom_primary_host and p_host:
-        extra_hosts.add(p_host)
+        direct_hosts.add(p_host)
 
     clean_mirror = ""
     if mirror_prefix:
@@ -411,11 +426,12 @@ def _build_candidate_urls(
 
     if clean_mirror and is_github_url:
         m_host = (urllib.parse.urlparse(clean_mirror).hostname or "").lower()
+        m_hosts = set(direct_hosts)
         if m_host:
-            extra_hosts.add(m_host)
-        candidates.append((_apply_mirror(clean_mirror, primary), True))
+            m_hosts.add(m_host)
+        candidates.append((_apply_mirror(clean_mirror, primary), True, m_hosts))
 
-    candidates.append((primary, False))
+    candidates.append((primary, False, set(direct_hosts)))
 
     if use_builtin_fallbacks and is_github_url:
         for fb in BUILTIN_MIRROR_FALLBACKS:
@@ -423,11 +439,12 @@ def _build_candidate_urls(
             if fb_norm == clean_mirror:
                 continue
             fb_host = (urllib.parse.urlparse(fb_norm).hostname or "").lower()
+            fb_hosts = set(direct_hosts)
             if fb_host:
-                extra_hosts.add(fb_host)
-            candidates.append((_apply_mirror(fb_norm, primary), True))
+                fb_hosts.add(fb_host)
+            candidates.append((_apply_mirror(fb_norm, primary), True, fb_hosts))
 
-    return candidates, extra_hosts
+    return candidates, direct_hosts
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -576,6 +593,7 @@ def detect_install_info(plugin_root: Path | None = None) -> dict[str, Any]:
     git_branch = ""
     git_available = False
 
+    git_status_unknown = False
     if is_git:
         rc_b, out_b, _ = _run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4.0)
         if rc_b == 0:
@@ -584,6 +602,9 @@ def detect_install_info(plugin_root: Path | None = None) -> dict[str, Any]:
         rc_s, out_s, _ = _run_git(root, ["status", "--porcelain"], timeout=4.0)
         if rc_s == 0:
             git_dirty = bool(out_s.strip())
+        else:
+            git_dirty = True
+            git_status_unknown = True
 
     mode = "git" if is_git else "release"
     dev_protected = bool(dev_lock_file or (is_git and git_dirty))
@@ -591,6 +612,8 @@ def detect_install_info(plugin_root: Path | None = None) -> dict[str, Any]:
     reason = ""
     if dev_lock_file:
         reason = "检测到 .chengmen_dev_lock 开发保护标记，已禁用自动覆写。"
+    elif is_git and git_status_unknown:
+        reason = "无法校验 Git 仓库工作区状态，为防丢失开发改动已禁止自动覆盖。"
     elif is_git and git_dirty:
         reason = "检测到插件目录为含未提交改动的 Git 开发仓库，为防丢失开发代码已禁止自动覆盖。"
 
@@ -613,7 +636,7 @@ def detect_install_info(plugin_root: Path | None = None) -> dict[str, Any]:
 # Manifest Validation
 # =====================================================================
 
-def validate_manifest(raw: Any) -> dict[str, Any]:
+def validate_manifest(raw: Any, *, allow_localhost: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Invalid manifest: root must be a JSON object.")
     version = str(raw.get("version") or "").strip().lstrip("vV")
@@ -628,6 +651,13 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
     asset_size = int(asset.get("size") or 0)
     if not asset_url:
         raise ValueError("Invalid manifest: missing asset.url.")
+    parsed_asset = urllib.parse.urlparse(asset_url)
+    a_host = (parsed_asset.hostname or "").lower()
+    if parsed_asset.scheme == "http":
+        if not ((allow_localhost or _allow_localhost_urls()) and _is_localhost(a_host)):
+            raise ValueError(f"Invalid manifest: asset.url must use https:// (got {asset_url!r}).")
+    elif parsed_asset.scheme != "https" or not a_host:
+        raise ValueError(f"Invalid manifest: asset.url must be a valid https:// URL (got {asset_url!r}).")
     if not _SHA256_RE.match(asset_sha):
         raise ValueError("Invalid manifest: asset.sha256 must be a 64-char hex digest.")
 
@@ -805,12 +835,22 @@ def _merge_customized_mcp_json(existing_bytes: bytes, incoming_bytes: bytes) -> 
 
     has_custom_cmd = bool(old_cmd and (os.path.isabs(old_cmd) or "/" in old_cmd or "\\" in old_cmd))
     has_custom_cwd = bool(old_cwd)
-    has_data_dir = "--data-dir" in old_args
-    has_abs_script = any(
-        (os.path.isabs(a) or "/" in a or "\\" in a) and a.replace("\\", "/").endswith("mcp_server.py")
-        for a in old_args
+    old_data_dir: str | None = None
+    for idx, tok in enumerate(old_args):
+        if tok == "--data-dir" and idx + 1 < len(old_args):
+            old_data_dir = old_args[idx + 1]
+            break
+        if tok.startswith("--data-dir="):
+            old_data_dir = tok.split("=", 1)[1]
+            break
+    old_abs_script = next(
+        (
+            a for a in old_args
+            if (os.path.isabs(a) or "/" in a or "\\" in a) and a.replace("\\", "/").endswith("mcp_server.py")
+        ),
+        None,
     )
-    if not (has_custom_cmd or has_custom_cwd or has_data_dir or has_abs_script):
+    if not (has_custom_cmd or has_custom_cwd or old_data_dir is not None or old_abs_script is not None):
         return None
 
     merged_srv = dict(new_srv)
@@ -823,18 +863,21 @@ def _merge_customized_mcp_json(existing_bytes: bytes, incoming_bytes: bytes) -> 
         merged_env.update(old_srv["env"])
         merged_srv["env"] = merged_env
 
-    # Preserve existing custom args while adopting any new flag pairs introduced by the incoming release (e.g. --host-mode)
-    merged_args = list(old_args)
-    i = 0
-    while i < len(new_args):
-        tok = new_args[i]
-        if tok.startswith("--") and tok not in merged_args:
+    # Start from incoming release args so deprecated flags are dropped and updated defaults
+    # (e.g. --host-mode auto) take effect, while preserving user's custom script path and --data-dir.
+    merged_args: list[str] = []
+    inserted_data_dir = False
+    new_has_data_dir = any(a == "--data-dir" or a.startswith("--data-dir=") for a in new_args)
+    for tok in new_args:
+        if old_abs_script is not None and tok.replace("\\", "/").endswith("mcp_server.py"):
+            merged_args.append(old_abs_script)
+            if old_data_dir is not None and not new_has_data_dir and not inserted_data_dir:
+                merged_args.extend(["--data-dir", old_data_dir])
+                inserted_data_dir = True
+        else:
             merged_args.append(tok)
-            if i + 1 < len(new_args) and not new_args[i + 1].startswith("-"):
-                merged_args.append(new_args[i + 1])
-                i += 2
-                continue
-        i += 1
+    if old_data_dir is not None and not new_has_data_dir and not inserted_data_dir:
+        merged_args.extend(["--data-dir", old_data_dir])
     merged_srv["args"] = merged_args
 
     merged_root = dict(new_obj)
@@ -860,6 +903,9 @@ def _normalize_mcp_json_for_reload_hash(path: Path) -> str:
         if sname != "chengmen_viewer":
             norm_servers[sname] = scfg
             continue
+        raw_cmd = str(scfg.get("command") or "").strip()
+        cmd_stem = Path(raw_cmd.replace("\\", "/")).stem.lower() if raw_cmd else ""
+        norm_cmd = "python" if cmd_stem in ("python", "python3", "py") or re.match(r"^python3\.\d+$", cmd_stem) else Path(raw_cmd.replace("\\", "/")).name.lower()
         raw_args = [str(a) for a in (scfg.get("args") or [])] if isinstance(scfg.get("args"), list) else []
         norm_args: list[str] = []
         idx = 0
@@ -868,12 +914,16 @@ def _normalize_mcp_json_for_reload_hash(path: Path) -> str:
             if tok == "--data-dir":
                 idx += 2
                 continue
+            if tok.startswith("--data-dir="):
+                idx += 1
+                continue
             if tok.replace("\\", "/").endswith("mcp_server.py"):
                 norm_args.append("mcp_server.py")
             else:
                 norm_args.append(tok)
             idx += 1
         norm_servers[sname] = {
+            "command": norm_cmd,
             "args": norm_args,
             "env": scfg.get("env") if isinstance(scfg.get("env"), dict) else {},
         }
@@ -1185,14 +1235,14 @@ class PaperUpdater:
                 dl_url = str(asset.get("browser_download_url") or "").strip()
                 if not dl_url:
                     continue
-                cands, extra = _build_candidate_urls(
+                cands, _direct = _build_candidate_urls(
                     dl_url,
                     mirror_prefix=mirror_prefix,
                     use_builtin_fallbacks=True,
                 )
-                for u, via_m in cands:
+                for u, via_m, cand_hosts in cands:
                     try:
-                        b = _fetch_bytes(u, timeout=timeout, max_bytes=MAX_MANIFEST_BYTES, extra_allowed_hosts=extra)
+                        b = _fetch_bytes(u, timeout=timeout, max_bytes=MAX_MANIFEST_BYTES, extra_allowed_hosts=cand_hosts)
                         return validate_manifest(json.loads(b.decode("utf-8-sig"))), via_m, ""
                     except Exception as exc:
                         last_err = f"{u}: {exc}"
@@ -1220,9 +1270,10 @@ class PaperUpdater:
             res["cooldown"] = True
             return res
 
-        manifest_url = self._resolve_manifest_url(st["channel"])
+        checked_channel = st["channel"]
+        manifest_url = self._resolve_manifest_url(checked_channel)
         use_fallbacks = not bool(self._explicit_manifest_url)
-        candidates, extra_hosts = _build_candidate_urls(
+        candidates, _direct_hosts = _build_candidate_urls(
             manifest_url,
             mirror_prefix=st["mirror_url"],
             use_builtin_fallbacks=use_fallbacks,
@@ -1233,14 +1284,14 @@ class PaperUpdater:
         fetched_manifest: dict[str, Any] | None = None
         used_mirror = False
 
-        for url, via_mirror in candidates:
+        for url, via_mirror, cand_hosts in candidates:
             per_cand_timeout = min(float(timeout), 8.0) if len(candidates) > 1 else float(timeout)
             try:
                 raw_bytes = _fetch_bytes(
                     url,
                     timeout=per_cand_timeout,
                     max_bytes=MAX_MANIFEST_BYTES,
-                    extra_allowed_hosts=extra_hosts,
+                    extra_allowed_hosts=cand_hosts,
                 )
                 parsed = json.loads(raw_bytes.decode("utf-8-sig"))
                 fetched_manifest = validate_manifest(parsed)
@@ -1250,7 +1301,7 @@ class PaperUpdater:
                 last_err = f"{url}: {exc}"
                 continue
 
-        if fetched_manifest is None and st["channel"] == "beta" and not self._explicit_manifest_url:
+        if fetched_manifest is None and checked_channel == "beta" and not self._explicit_manifest_url:
             fb_manifest, fb_mirror, fb_err = self._fetch_beta_manifest_via_releases_api(
                 mirror_prefix=st["mirror_url"],
                 timeout=timeout,
@@ -1262,24 +1313,31 @@ class PaperUpdater:
                 last_err = fb_err
 
         if fetched_manifest is not None:
-            st["latest_manifest"] = fetched_manifest
-            st["last_checked_at"] = now
-            st["last_checked_iso"] = _now_iso()
-            st["last_failed_at"] = 0.0
-            st["last_error"] = ""
-            st["last_source_via_mirror"] = used_mirror
-            self.save_state(st)
+            with self._lock:
+                fresh_st = self.load_state()
+                if fresh_st["channel"] == checked_channel:
+                    fresh_st["latest_manifest"] = fetched_manifest
+                    fresh_st["last_checked_at"] = now
+                    fresh_st["last_checked_iso"] = _now_iso()
+                    fresh_st["last_failed_at"] = 0.0
+                    fresh_st["last_error"] = ""
+                    fresh_st["last_source_via_mirror"] = used_mirror
+                    self.save_state(fresh_st)
             res = self.get_status()
             res["cached"] = False
             return res
 
-        st["last_error"] = last_err or "无法获取更新清单"
-        st["last_failed_at"] = now
-        self.save_state(st)
+        err_msg = last_err or "无法获取更新清单"
+        with self._lock:
+            fresh_st = self.load_state()
+            if fresh_st["channel"] == checked_channel:
+                fresh_st["last_error"] = err_msg
+                fresh_st["last_failed_at"] = now
+                self.save_state(fresh_st)
         res = self.get_status()
         res["ok"] = False
         res["cached"] = False
-        res["error"] = st["last_error"]
+        res["error"] = err_msg
         return res
 
     def _apply_git_update(
@@ -1288,6 +1346,7 @@ class PaperUpdater:
         install: dict[str, Any],
         *,
         auto_pip: bool = False,
+        channel: str = "stable",
     ) -> dict[str, Any]:
         if install.get("git_dirty"):
             raise RuntimeError("Git 工作区存在未提交改动，已拒绝自动更新。")
@@ -1311,7 +1370,8 @@ class PaperUpdater:
             raise RuntimeError(f"git fetch 失败: {err_f}")
 
         branch = install.get("git_branch") or ""
-        if branch and branch != "HEAD":
+        is_prerelease = (channel == "beta") or ("-" in str(target_version or ""))
+        if branch and branch != "HEAD" and not is_prerelease:
             rc_p, out_p, err_p = _run_git(self.plugin_root, ["pull", "--ff-only"], timeout=35.0)
             if rc_p != 0:
                 raise RuntimeError(
@@ -1452,21 +1512,28 @@ class PaperUpdater:
             # Git install path (only when worktree is clean)
             if install["mode"] == "git":
                 try:
-                    res = self._apply_git_update(target_ver, install, auto_pip=auto_pip)
+                    res = self._apply_git_update(
+                        target_ver,
+                        install,
+                        auto_pip=auto_pip,
+                        channel=manifest.get("channel") or st["channel"],
+                    )
                 except RuntimeError as exc:
                     return {"ok": False, "error": str(exc)}
-                st["last_update"] = {
-                    "from_version": res["previous_version"],
-                    "to_version": res["new_version"],
-                    "updated_at": _now_iso(),
-                    "mode": "git",
-                }
-                st["skipped_version"] = ""
-                if res.get("requires_host_reload"):
-                    st["pending_host_reload_notice"] = (
-                        f"已更新至 v{res['new_version']}（含插件配置/规则变更，建议在 Antigravity 插件页开关一次或重启客户端）。"
-                    )
-                self.save_state(st)
+                with self._lock:
+                    fresh_st = self.load_state()
+                    fresh_st["last_update"] = {
+                        "from_version": res["previous_version"],
+                        "to_version": res["new_version"],
+                        "updated_at": _now_iso(),
+                        "mode": "git",
+                    }
+                    fresh_st["skipped_version"] = ""
+                    if res.get("requires_host_reload"):
+                        fresh_st["pending_host_reload_notice"] = (
+                            f"已更新至 v{res['new_version']}（含插件配置/规则变更，建议在 Antigravity 插件页开关一次或重启客户端）。"
+                        )
+                    self.save_state(fresh_st)
                 res["notes_zh"] = manifest.get("notes_zh", "")
                 res["status"] = self.get_status()
                 return res
@@ -1480,18 +1547,20 @@ class PaperUpdater:
                 m_host = (urllib.parse.urlparse(self._explicit_manifest_url).hostname or "").lower()
                 if m_host:
                     trusted_manifest_hosts.add(m_host)
-            candidates, extra_hosts = _build_candidate_urls(
+            # Validate direct asset URL strictly against GitHub / explicit-manifest hosts BEFORE
+            # adding any mirror/fallback hosts to candidate download URLs.
+            if not is_allowed_download_url(asset["url"], extra_allowed_hosts=trusted_manifest_hosts):
+                return {
+                    "ok": False,
+                    "error": f"拒绝从不受信任的地址下载更新包：{asset['url']}",
+                }
+            candidates, _direct_hosts = _build_candidate_urls(
                 asset["url"],
                 mirror_prefix=st["mirror_url"],
                 use_builtin_fallbacks=use_fallbacks,
                 allow_custom_primary_host=False,
                 trusted_custom_hosts=trusted_manifest_hosts,
             )
-            if not is_allowed_download_url(asset["url"], extra_allowed_hosts=extra_hosts):
-                return {
-                    "ok": False,
-                    "error": f"拒绝从不受信任的地址下载更新包：{asset['url']}",
-                }
 
             self.staging_dir.mkdir(parents=True, exist_ok=True)
             stage_zip = self.staging_dir / f"chengmen-paper-viewer-v{target_ver}.zip"
@@ -1500,7 +1569,7 @@ class PaperUpdater:
             download_err = ""
             actual_sha = ""
             downloaded_from = ""
-            for url, via_mirror in candidates:
+            for url, via_mirror, cand_hosts in candidates:
                 per_cand_timeout = (
                     min(float(timeout), 25.0 if via_mirror else 18.0)
                     if len(candidates) > 1
@@ -1512,7 +1581,7 @@ class PaperUpdater:
                         stage_zip,
                         timeout=per_cand_timeout,
                         max_bytes=MAX_ARCHIVE_BYTES,
-                        extra_allowed_hosts=extra_hosts,
+                        extra_allowed_hosts=cand_hosts,
                     )
                     if got_sha.lower() != expected_sha.lower():
                         try:
@@ -1607,7 +1676,7 @@ class PaperUpdater:
                             continue
                         fp = self.plugin_root / rel
                         if fp.is_file():
-                            fp.unlink()
+                            _unlink_with_retry(fp)
                             _prune_empty_parents(fp, self.plugin_root)
                             removed_rels.append(rel)
 
@@ -1648,7 +1717,7 @@ class PaperUpdater:
                             if rel not in backed_set:
                                 fp = self.plugin_root / rel
                                 if fp.is_file():
-                                    fp.unlink()
+                                    _unlink_with_retry(fp)
                                     _prune_empty_parents(fp, self.plugin_root)
                         for rel in backed_up:
                             b_src = backup_files_dir / rel
@@ -1689,22 +1758,24 @@ class PaperUpdater:
 
                 self._prune_old_backups()
 
-                st["last_update"] = {
-                    "from_version": local_ver,
-                    "to_version": target_ver,
-                    "updated_at": _now_iso(),
-                    "mode": "release",
-                    "backup_id": backup_id,
-                    "asset_sha256": actual_sha,
-                }
-                st["skipped_version"] = ""
-                if requires_host_reload:
-                    st["pending_host_reload_notice"] = (
-                        f"已升级至 v{target_ver}。本次更新包含插件清单/钩子/规则变更，建议在 Antigravity 插件页关闭再开启一次或重启客户端以使全部新配置生效。"
-                    )
-                else:
-                    st["pending_host_reload_notice"] = ""
-                self.save_state(st)
+                with self._lock:
+                    fresh_st = self.load_state()
+                    fresh_st["last_update"] = {
+                        "from_version": local_ver,
+                        "to_version": target_ver,
+                        "updated_at": _now_iso(),
+                        "mode": "release",
+                        "backup_id": backup_id,
+                        "asset_sha256": actual_sha,
+                    }
+                    fresh_st["skipped_version"] = ""
+                    if requires_host_reload:
+                        fresh_st["pending_host_reload_notice"] = (
+                            f"已升级至 v{target_ver}。本次更新包含插件清单/钩子/规则变更，建议在 Antigravity 插件页关闭再开启一次或重启客户端以使全部新配置生效。"
+                        )
+                    else:
+                        fresh_st["pending_host_reload_notice"] = ""
+                    self.save_state(fresh_st)
 
                 return {
                     "ok": True,
@@ -1781,20 +1852,29 @@ class PaperUpdater:
 
             current_managed = _list_existing_managed_files(self.plugin_root)
             to_remove = (current_managed - set(backed_up)) | set(added_files)
-            for rel in sorted(to_remove):
-                if rel == ".chengmen_install.json":
-                    continue
-                fp = self.plugin_root / rel
-                if fp.is_file():
-                    fp.unlink()
-                    _prune_empty_parents(fp, self.plugin_root)
 
+            # Restore backed-up files BEFORE deleting newly-added orphan files so a write
+            # failure cannot leave the installation stripped of live files.
             restored = 0
-            for rel in backed_up:
-                src = files_dir / rel
-                if src.is_file():
-                    _atomic_write_bytes(self.plugin_root / rel, src.read_bytes())
-                    restored += 1
+            try:
+                for rel in backed_up:
+                    src = files_dir / rel
+                    if src.is_file():
+                        _atomic_write_bytes(self.plugin_root / rel, src.read_bytes())
+                        restored += 1
+
+                for rel in sorted(to_remove):
+                    if rel == ".chengmen_install.json":
+                        continue
+                    fp = self.plugin_root / rel
+                    if fp.is_file():
+                        _unlink_with_retry(fp)
+                        _prune_empty_parents(fp, self.plugin_root)
+            except Exception as rb_exc:
+                return {
+                    "ok": False,
+                    "error": f"回滚恢复备份 {chosen['backup_id']} 失败：{rb_exc}",
+                }
 
             restored_ver = get_local_version(self.plugin_root)
             new_server_hash = (

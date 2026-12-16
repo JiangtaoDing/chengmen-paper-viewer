@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -177,12 +178,16 @@ def _previous_git_tag(repo_root: Path, current_tag: str) -> str:
         )
         if proc.returncode != 0:
             return ""
+        is_cur_prerelease = "-" in (current_tag or "")
         for line in (proc.stdout or "").splitlines():
             t = line.strip()
             if not t or t == current_tag:
                 continue
-            if t.startswith("v"):
-                return t
+            if not t.startswith("v"):
+                continue
+            if not is_cur_prerelease and "-" in t:
+                continue
+            return t
     except Exception:
         pass
     return ""
@@ -313,7 +318,14 @@ def build_release(
     }
 
     # Validate generated manifest with paper_updater's strict validator
-    paper_updater.validate_manifest(manifest)
+    is_local_base = False
+    if download_base_url:
+        _p_base = urllib.parse.urlparse(download_base_url)
+        is_local_base = (
+            _p_base.scheme == "http"
+            and (_p_base.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+        )
+    paper_updater.validate_manifest(manifest, allow_localhost=is_local_base)
 
     manifest_path = out_dir / "manifest.json"
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

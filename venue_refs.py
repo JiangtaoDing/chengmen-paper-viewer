@@ -22,6 +22,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import socket
 import tempfile
@@ -300,9 +301,9 @@ def _make_paper_id(title: str, url: str = "") -> str:
     return "ref_" + hashlib.sha1(basis).hexdigest()[:10]
 
 
-def _default_config(pdf_path: Path) -> dict[str, Any]:
-    project_root = resolve_project_root(pdf_path)
-    tv, vt = _infer_venue_from_context(pdf_path, project_root)
+def _default_config(pdf_path: Path, project_root: Path | None = None) -> dict[str, Any]:
+    root = project_root if project_root is not None else resolve_project_root(pdf_path)
+    tv, vt = _infer_venue_from_context(pdf_path, root)
     return {
         "version": SCHEMA_VERSION,
         "target_venue": tv,
@@ -368,27 +369,68 @@ def _sanitize_paper_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _safe_int(val: Any) -> int | None:
+    if val in (None, ""):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+_ALLOWED_STYLE_GUIDE_EXTS: frozenset[str] = frozenset({".md", ".txt", ".rst"})
+
+
+def _has_unsafe_rel_parts(rel: str) -> bool:
+    s = str(rel or "").strip().replace("\\", "/")
+    if not s or s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        return True
+    parts = [pt for pt in s.split("/") if pt not in ("", ".")]
+    if not parts:
+        return True
+    for pt in parts:
+        if pt == ".." or pt.startswith("."):
+            return True
+    return False
+
+
+def _is_safe_ref_dir_rel(rel: str) -> bool:
+    return not _has_unsafe_rel_parts(rel)
+
+
+def _is_safe_style_guide_rel(rel: str) -> bool:
+    if _has_unsafe_rel_parts(rel):
+        return False
+    return Path(str(rel).strip()).suffix.lower() in _ALLOWED_STYLE_GUIDE_EXTS
+
+
 def _scan_local_ref_assets(project_root: Path, ref_dirs: list[str]) -> dict[str, Any]:
     """Auto-discover local PDFs and review dossiers in `ref_papers/` and sibling ref folders."""
     discovered_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
 
     for rel in ref_dirs:
-        if not rel:
+        if not rel or not _is_safe_ref_dir_rel(rel):
             continue
         cand = (project_root / rel).resolve()
         if _is_within(cand, project_root) and cand.is_dir() and cand not in seen_dirs:
+            try:
+                rel_parts = cand.relative_to(project_root.resolve()).parts
+                if any(pt.startswith(".") for pt in rel_parts):
+                    continue
+            except ValueError:
+                continue
             seen_dirs.add(cand)
             discovered_dirs.append(cand)
 
     try:
         for child in sorted(project_root.iterdir(), key=lambda x: x.name.lower()):
-            if not child.is_dir():
+            if not child.is_dir() or child.name.startswith("."):
                 continue
             nm = child.name.lower()
             if any(tok in nm for tok in ("ref_papers", "reference_papers", "参考论文", "参照论文")):
                 res = child.resolve()
-                if res not in seen_dirs:
+                if _is_within(res, project_root) and res not in seen_dirs:
                     seen_dirs.add(res)
                     discovered_dirs.append(res)
     except OSError:
@@ -399,18 +441,21 @@ def _scan_local_ref_assets(project_root: Path, ref_dirs: list[str]) -> dict[str,
     for d in discovered_dirs:
         try:
             for f in sorted(d.iterdir(), key=lambda x: x.name.lower()):
-                if not f.is_file():
+                if not f.is_file() or f.name.startswith("."):
                     continue
                 ext = f.suffix.lower()
                 if ext not in (".pdf", ".md"):
                     continue
-                rel = f.relative_to(project_root).as_posix()
+                res_f = f.resolve()
+                if not _is_within(res_f, project_root):
+                    continue
+                rel = res_f.relative_to(project_root.resolve()).as_posix()
                 rec = {
                     "name": f.name,
                     "rel_path": rel,
-                    "abs_path": str(f.resolve()),
+                    "abs_path": str(res_f),
                     "dir": d.name,
-                    "size_kb": round(f.stat().st_size / 1024.0, 1),
+                    "size_kb": round(res_f.stat().st_size / 1024.0, 1),
                     "ext": ext,
                 }
                 if ext == ".pdf":
@@ -421,7 +466,7 @@ def _scan_local_ref_assets(project_root: Path, ref_dirs: list[str]) -> dict[str,
             continue
 
     return {
-        "dirs": [d.relative_to(project_root).as_posix() for d in discovered_dirs],
+        "dirs": [d.relative_to(project_root.resolve()).as_posix() for d in discovered_dirs],
         "pdfs": local_pdfs,
         "notes": local_notes,
     }
@@ -435,28 +480,43 @@ def _is_within(target: Path, root: Path) -> bool:
         return False
 
 
-def _resolve_local_path_exists(project_root: Path, local_path: str) -> tuple[bool, str]:
+def _resolve_local_path_exists(
+    project_root: Path,
+    local_path: str,
+    *,
+    allowed_exts: frozenset[str] | None = None,
+    reject_dot_parts: bool = False,
+) -> tuple[bool, str]:
     if not local_path:
         return False, ""
     lp = Path(local_path)
+    if reject_dot_parts and lp.is_absolute():
+        return False, ""
     cand = lp if lp.is_absolute() else (project_root / lp)
     try:
         res = cand.resolve()
-        if _is_within(res, project_root) and res.is_file():
-            return True, str(res)
-    except OSError:
+        root_res = project_root.resolve()
+        rel = res.relative_to(root_res)
+        if not res.is_file():
+            return False, ""
+        if reject_dot_parts and any(pt.startswith(".") for pt in rel.parts):
+            return False, ""
+        if allowed_exts is not None and res.suffix.lower() not in allowed_exts:
+            return False, ""
+        return True, str(res)
+    except (OSError, ValueError):
         pass
     return False, ""
 
 
-def get_venue_refs_for(pdf_path: Path) -> dict[str, Any]:
+def get_venue_refs_for(pdf_path: Path, *, restrict_to_paper_dir: bool = False) -> dict[str, Any]:
     """Load `<paper_dir>/.paper_viewer/venue_refs.json` enriched with live local disk status."""
     pdf_p = Path(pdf_path).resolve()
-    project_root = resolve_project_root(pdf_p)
+    project_root = pdf_p.parent.resolve() if restrict_to_paper_dir else resolve_project_root(pdf_p)
     cfg_path = resolve_venue_refs_path(pdf_p)
-    ref_dir = resolve_ref_papers_dir(pdf_p)
+    ref_dir = (project_root / "ref_papers").resolve() if restrict_to_paper_dir else resolve_ref_papers_dir(pdf_p)
 
-    data = _default_config(pdf_p)
+    data = _default_config(pdf_p, project_root=project_root)
     exists_on_disk = False
     if cfg_path.exists():
         try:
@@ -519,7 +579,14 @@ def get_venue_refs_for(pdf_path: Path) -> dict[str, Any]:
     # Read style guide markdown excerpt if present and style_summary empty
     style_guide_excerpt = ""
     sg_rel = data.get("style_guide_path") or "ref_papers/VENUE_STYLE_BENCHMARK.md"
-    sg_ok, sg_abs = _resolve_local_path_exists(project_root, sg_rel)
+    if not _is_safe_style_guide_rel(sg_rel):
+        sg_rel = "ref_papers/VENUE_STYLE_BENCHMARK.md"
+    sg_ok, sg_abs = _resolve_local_path_exists(
+        project_root,
+        sg_rel,
+        allowed_exts=_ALLOWED_STYLE_GUIDE_EXTS,
+        reject_dot_parts=True,
+    )
     if sg_ok:
         try:
             style_guide_excerpt = Path(sg_abs).read_text(encoding="utf-8", errors="ignore")[:3000].strip()
@@ -555,14 +622,19 @@ def get_venue_refs_for(pdf_path: Path) -> dict[str, Any]:
     }
 
 
-def save_venue_refs_for(pdf_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+def save_venue_refs_for(
+    pdf_path: Path,
+    payload: dict[str, Any],
+    *,
+    restrict_to_paper_dir: bool = False,
+) -> dict[str, Any]:
     """Validate and atomically persist `<paper_dir>/.paper_viewer/venue_refs.json`."""
     if not isinstance(payload, dict):
         raise ValueError("Venue refs payload must be a JSON object.")
     pdf_p = Path(pdf_path).resolve()
     cfg_path = resolve_venue_refs_path(pdf_p)
     with _VENUE_REFS_LOCK:
-        current = get_venue_refs_for(pdf_p)
+        current = get_venue_refs_for(pdf_p, restrict_to_paper_dir=restrict_to_paper_dir)
 
         target_venue = str(payload.get("target_venue", current.get("target_venue", ""))).strip()[:160]
         venue_type = str(payload.get("venue_type", current.get("venue_type", "conference"))).strip().lower()
@@ -591,10 +663,10 @@ def save_venue_refs_for(pdf_path: Path, payload: dict[str, Any]) -> dict[str, An
         ref_dirs = payload.get("ref_dirs", current.get("ref_dirs", ["ref_papers"]))
         if not isinstance(ref_dirs, list) or not ref_dirs:
             ref_dirs = ["ref_papers"]
-        ref_dirs = [str(x).strip() for x in ref_dirs if str(x).strip() and ".." not in str(x)][:8]
+        ref_dirs = [str(x).strip() for x in ref_dirs if _is_safe_ref_dir_rel(str(x).strip())][:8] or ["ref_papers"]
 
         style_guide_path = str(payload.get("style_guide_path", current.get("style_guide_path", "ref_papers/VENUE_STYLE_BENCHMARK.md"))).strip()
-        if ".." in style_guide_path or Path(style_guide_path).is_absolute():
+        if not _is_safe_style_guide_rel(style_guide_path):
             style_guide_path = "ref_papers/VENUE_STYLE_BENCHMARK.md"
         style_summary = str(payload.get("style_summary", current.get("style_summary", ""))).strip()[:4000]
 
@@ -636,7 +708,7 @@ def save_venue_refs_for(pdf_path: Path, payload: dict[str, Any]) -> dict[str, An
                     tmp.unlink()
                 except OSError:
                     pass
-        return get_venue_refs_for(pdf_p)
+        return get_venue_refs_for(pdf_p, restrict_to_paper_dir=restrict_to_paper_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -766,8 +838,8 @@ def rank_top_exemplars(
         entry["id"] = str(c.get("id") or _make_paper_id(title, str(c.get("url") or "")))
         entry["tier_rank"] = rank
         entry["tier"] = tier_lbl
-        entry["year"] = int(c["year"]) if c.get("year") not in (None, "") else None
-        entry["citations"] = int(c["citations"]) if c.get("citations") not in (None, "") else None
+        entry["year"] = _safe_int(c.get("year"))
+        entry["citations"] = _safe_int(c.get("citations"))
 
         prev = dedup.get(k)
         if prev is None:
@@ -957,7 +1029,7 @@ def _load_virtual_catalog_top_tier(slug: str, year: int) -> list[dict[str, Any]]
         })
 
     try:
-        tmp = cache_file.with_suffix(".tmp")
+        tmp = cache_file.parent / f".{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_text(json.dumps(compact, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, cache_file)
     except OSError:
@@ -1229,8 +1301,12 @@ def _is_allowed_pdf_url(url: str) -> bool:
         return False
     if not _is_public_ip_host(host):
         return False
+    # Reject backslash / dot-dot path traversal tricks in URL paths
+    raw_path = parsed.path or ""
+    if "\\" in raw_path or ".." in raw_path.split("/"):
+        return False
     # Tighten raw.githubusercontent.com strictly to PMLR mlresearch proceedings
-    if host == "raw.githubusercontent.com" and not parsed.path.startswith("/mlresearch/"):
+    if host == "raw.githubusercontent.com" and not posixpath.normpath(raw_path).startswith("/mlresearch/"):
         return False
     return True
 
@@ -1382,7 +1458,12 @@ def build_ref_pdf_filename(paper: dict[str, Any]) -> str:
     return "_".join(parts) + ".pdf"
 
 
-def download_venue_ref_for(pdf_path: Path, paper: dict[str, Any]) -> dict[str, Any]:
+def download_venue_ref_for(
+    pdf_path: Path,
+    paper: dict[str, Any],
+    *,
+    restrict_to_paper_dir: bool = False,
+) -> dict[str, Any]:
     """Download one reference paper PDF into `<project_root>/ref_papers/` and register it in `venue_refs.json`."""
     if not isinstance(paper, dict):
         raise ValueError("Paper metadata must be a JSON object.")
@@ -1391,8 +1472,8 @@ def download_venue_ref_for(pdf_path: Path, paper: dict[str, Any]) -> dict[str, A
         raise ValueError("Paper entry requires at least a title.")
 
     pdf_p = Path(pdf_path).resolve()
-    project_root = resolve_project_root(pdf_p)
-    ref_dir = resolve_ref_papers_dir(pdf_p)
+    project_root = pdf_p.parent.resolve() if restrict_to_paper_dir else resolve_project_root(pdf_p)
+    ref_dir = (project_root / "ref_papers").resolve() if restrict_to_paper_dir else resolve_ref_papers_dir(pdf_p)
     ref_dir.mkdir(parents=True, exist_ok=True)
 
     # Candidate URL waterfall:
@@ -1451,32 +1532,49 @@ def download_venue_ref_for(pdf_path: Path, paper: dict[str, Any]) -> dict[str, A
             + ("; ".join(errors[-3:]) if errors else "no open-access PDF URL found")
         )
 
-    filename = build_ref_pdf_filename(sp)
-    dest = (ref_dir / filename).resolve()
-    if not _is_within(dest, ref_dir):
-        raise ValueError("Resolved destination path escapes ref_papers directory.")
-
-    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        tmp.write_bytes(pdf_bytes)
-        os.replace(tmp, dest)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-    rel_path = dest.relative_to(project_root).as_posix()
-    sp["local_path"] = rel_path
-    sp["pdf_url"] = used_url or sp.get("pdf_url", "")
-    sp["selected"] = True
-
-    # Upsert into venue_refs.json under lock to prevent lost updates during parallel downloads
+    # Place file and upsert into venue_refs.json under lock to avoid filename collisions & lost updates
     with _VENUE_REFS_LOCK:
-        cur = get_venue_refs_for(pdf_p)
+        cur = get_venue_refs_for(pdf_p, restrict_to_paper_dir=restrict_to_paper_dir)
         papers = list(cur.get("papers") or [])
         norm_k = _normalize_title_key(sp["title"])
+        filename = build_ref_pdf_filename(sp)
+        dest = (ref_dir / filename).resolve()
+        if not _is_within(dest, ref_dir):
+            raise ValueError("Resolved destination path escapes ref_papers directory.")
+        cand_rel_low = dest.relative_to(project_root.resolve()).as_posix().lower()
+        owned_by_same = any(
+            (existing.get("id") == sp["id"] or _normalize_title_key(existing.get("title", "")) == norm_k)
+            and Path(str(existing.get("local_path") or "")).as_posix().lower() == cand_rel_low
+            for existing in papers
+        )
+        if dest.exists() and not owned_by_same:
+            suffix_tag = re.sub(r"[^a-zA-Z0-9]", "", sp["id"])[-6:] or hashlib.sha1(sp["title"].encode("utf-8")).hexdigest()[:6]
+            stem = dest.stem
+            alt = (ref_dir / f"{stem}_{suffix_tag}.pdf").resolve()
+            n_try = 2
+            while alt.exists():
+                alt = (ref_dir / f"{stem}_{suffix_tag}_{n_try}.pdf").resolve()
+                n_try += 1
+            if not _is_within(alt, ref_dir):
+                raise ValueError("Resolved destination path escapes ref_papers directory.")
+            dest = alt
+
+        tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_bytes(pdf_bytes)
+            os.replace(tmp, dest)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+        rel_path = dest.relative_to(project_root.resolve()).as_posix()
+        sp["local_path"] = rel_path
+        sp["pdf_url"] = used_url or sp.get("pdf_url", "")
+        sp["selected"] = True
+
         replaced = False
         for idx, existing in enumerate(papers):
             if existing.get("id") == sp["id"] or _normalize_title_key(existing.get("title", "")) == norm_k:
@@ -1490,7 +1588,11 @@ def download_venue_ref_for(pdf_path: Path, paper: dict[str, Any]) -> dict[str, A
         if not replaced:
             papers.append(sp)
 
-        updated = save_venue_refs_for(pdf_p, {**cur, "papers": papers})
+        updated = save_venue_refs_for(
+            pdf_p,
+            {**cur, "papers": papers},
+            restrict_to_paper_dir=restrict_to_paper_dir,
+        )
     return {
         "ok": True,
         "downloaded": {
@@ -1513,9 +1615,11 @@ def search_venue_refs_for(
     domain_keywords: list[str] | str | None = None,
     venue_type: str = "",
     limit: int = 24,
+    *,
+    restrict_to_paper_dir: bool = False,
 ) -> dict[str, Any]:
     """Search top-tier venue papers using current config defaults when parameters are omitted."""
-    cur = get_venue_refs_for(pdf_path)
+    cur = get_venue_refs_for(pdf_path, restrict_to_paper_dir=restrict_to_paper_dir)
     tv = (target_venue or cur.get("target_venue") or "").strip()
     if not tv:
         raise ValueError("Please specify target_venue (e.g., 'ICML 2027' or 'IEEE TPAMI').")

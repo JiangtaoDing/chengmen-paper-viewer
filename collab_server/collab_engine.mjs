@@ -18,17 +18,29 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { safeUserSlug } from './sandbox_compiler.mjs';
 
 const MAX_OP_HISTORY = 600;
 const FLUSH_DEBOUNCE_MS = 650;
+const IS_CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+const EDITABLE_COLLAB_EXTS = new Set(['.tex', '.bib', '.cls', '.sty', '.bst', '.md', '.txt']);
+const FORBIDDEN_COLLAB_DIRS = new Set([
+  '.git', '.paper_viewer', '.hg', '.svn', '.venv', 'venv', 'node_modules', '__pycache__', '.vscode',
+]);
+
+function normalizeDiskText(raw) {
+  const noBom = String(raw ?? '').replace(/^\uFEFF/, '');
+  const eol = noBom.includes('\r\n') ? '\r\n' : '\n';
+  return { content: noBom.replace(/\r\n/g, '\n'), eol };
+}
 
 const USER_COLORS = [
   '#6aa1ff', '#f59e0b', '#10b981', '#ec4899',
@@ -741,6 +753,23 @@ export class RoomCollabEngine {
     return this.getEditsSummary();
   }
 
+  _docKey(normRel) {
+    const clean = String(normRel || '').replace(/\\/g, '/');
+    return IS_CASE_INSENSITIVE_FS ? clean.toLowerCase() : clean;
+  }
+
+  getDoc(relPath) {
+    let normRel = String(relPath || '');
+    try {
+      normRel = this.resolveSafeRelPath(relPath).relPath;
+    } catch {}
+    return this.docs.get(this._docKey(normRel)) || null;
+  }
+
+  hasDoc(relPath) {
+    return this.getDoc(relPath) !== null;
+  }
+
   resolveSafeRelPath(relPath) {
     const raw = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
     if (!raw || raw.includes('\0') || isAbsolute(raw)) {
@@ -751,13 +780,40 @@ export class RoomCollabEngine {
       throw new Error('Path traversal outside paper directory is forbidden');
     }
     const lowerSegs = normRel.toLowerCase().split('/');
-    if (lowerSegs.includes('.git') || lowerSegs.includes('.paper_viewer')) {
+    if (lowerSegs.some((seg) => FORBIDDEN_COLLAB_DIRS.has(seg))) {
       throw new Error('Editing internal metadata directory is forbidden');
+    }
+    const baseLow = lowerSegs[lowerSegs.length - 1] || '';
+    if (baseLow.endsWith('.locks.json') || baseLow.endsWith('_zh.json')) {
+      throw new Error('Editing protected companion or lock file is forbidden');
+    }
+    const ext = extname(baseLow).toLowerCase();
+    if (!EDITABLE_COLLAB_EXTS.has(ext)) {
+      throw new Error(`Editing non-manuscript file extension '${ext || '(none)'}' is forbidden`);
     }
     const abs = resolve(this.paperDir, normRel);
     const relCheck = relative(this.paperDir, abs);
     if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
       throw new Error('Resolved path escapes paper directory');
+    }
+    // Enforce realpath confinement to defeat symlinks pointing outside paperDir
+    try {
+      const realRoot = realpathSync(this.paperDir);
+      let probe = abs;
+      while (!existsSync(probe)) {
+        const parent = dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+      if (existsSync(probe)) {
+        const realProbe = realpathSync(probe);
+        const realRel = relative(realRoot, realProbe);
+        if (realRel.startsWith('..') || isAbsolute(realRel)) {
+          throw new Error('Resolved symlink escapes paper directory');
+        }
+      }
+    } catch (err) {
+      if (err && /symlink escapes/i.test(String(err.message || ''))) throw err;
     }
     return { relPath: relCheck.replace(/\\/g, '/'), absPath: abs };
   }
@@ -770,11 +826,10 @@ export class RoomCollabEngine {
     const st = statSync(absPath);
     if (!st.isFile()) throw new Error(`Not a regular file: ${normRel}`);
 
-    let doc = this.docs.get(normRel);
+    const dKey = this._docKey(normRel);
+    let doc = this.docs.get(dKey);
     if (!doc) {
-      const rawDisk = readFileSync(absPath, 'utf-8');
-      const eol = rawDisk.includes('\r\n') ? '\r\n' : '\n';
-      const content = rawDisk.replace(/\r\n/g, '\n');
+      const { content, eol } = normalizeDiskText(readFileSync(absPath, 'utf-8'));
       doc = {
         relPath: normRel,
         absPath,
@@ -787,21 +842,27 @@ export class RoomCollabEngine {
         flushTimer: null,
         flushRetryCount: 0,
         lastDiskMtimeMs: st.mtimeMs,
+        lastDiskSize: st.size,
         _justSyncedFromDisk: false,
       };
-      this.docs.set(normRel, doc);
+      this.docs.set(dKey, doc);
     } else {
       doc._justSyncedFromDisk = false;
-      if (!doc.dirty && st.mtimeMs > doc.lastDiskMtimeMs + 5) {
+      const statChanged = (
+        st.mtimeMs !== doc.lastDiskMtimeMs
+        || st.size !== doc.lastDiskSize
+        || Math.abs(Date.now() - doc.lastDiskMtimeMs) < 1000
+      );
+      if (!doc.dirty && statChanged) {
         // External write on disk (e.g., AI Agent or Git pull)
-        const extSync = this.syncDocFromDisk(normRel);
+        const extSync = this.syncDocFromDisk(doc.relPath);
         if (extSync) {
           doc._justSyncedFromDisk = true;
           if (notifyExternal) {
             this.broadcast(
               {
                 type: 'doc_sync',
-                file: normRel,
+                file: doc.relPath,
                 rev: extSync.rev,
                 content: extSync.content,
                 mtime: doc.lastDiskMtimeMs ? (doc.lastDiskMtimeMs / 1000) : null,
@@ -811,7 +872,7 @@ export class RoomCollabEngine {
             );
             this.broadcast({
               type: 'edits_updated',
-              file: normRel,
+              file: doc.relPath,
               edits: this.getEditsSummary(),
             });
           }
@@ -825,14 +886,13 @@ export class RoomCollabEngine {
     const { relPath: normRel, absPath } = this.resolveSafeRelPath(relPath);
     if (!existsSync(absPath)) return null;
     const st = statSync(absPath);
-    const rawDisk = readFileSync(absPath, 'utf-8');
-    const eol = rawDisk.includes('\r\n') ? '\r\n' : '\n';
-    const diskText = rawDisk.replace(/\r\n/g, '\n');
+    const { content: diskText, eol } = normalizeDiskText(readFileSync(absPath, 'utf-8'));
 
-    let doc = this.docs.get(normRel);
+    const dKey = this._docKey(normRel);
+    let doc = this.docs.get(dKey);
     if (!doc) {
       if (typeof prevContent !== 'string') return null;
-      const prevNorm = prevContent.replace(/\r\n/g, '\n');
+      const prevNorm = normalizeDiskText(prevContent).content;
       if (diskText === prevNorm) return null;
       doc = {
         relPath: normRel,
@@ -846,12 +906,14 @@ export class RoomCollabEngine {
         flushTimer: null,
         flushRetryCount: 0,
         lastDiskMtimeMs: st.mtimeMs,
+        lastDiskSize: st.size,
         _justSyncedFromDisk: false,
       };
-      this.docs.set(normRel, doc);
+      this.docs.set(dKey, doc);
     }
 
     doc.lastDiskMtimeMs = st.mtimeMs;
+    doc.lastDiskSize = st.size;
     doc.eol = eol;
     if (diskText === doc.content) {
       doc.lastDiskContent = diskText;
@@ -986,7 +1048,7 @@ export class RoomCollabEngine {
     } catch {
       // fall back to direct key lookup if already normalized
     }
-    const doc = this.docs.get(normRel);
+    const doc = this.docs.get(this._docKey(normRel));
     if (!doc || !doc.dirty) return false;
     if (doc.flushTimer) {
       clearTimeout(doc.flushTimer);
@@ -1001,9 +1063,8 @@ export class RoomCollabEngine {
     try {
       if (existsSync(doc.absPath)) {
         const curStat = statSync(doc.absPath);
-        if (curStat.mtimeMs > doc.lastDiskMtimeMs + 5) {
-          const diskRaw = readFileSync(doc.absPath, 'utf-8');
-          const diskText = diskRaw.replace(/\r\n/g, '\n');
+        if (curStat.mtimeMs !== doc.lastDiskMtimeMs || curStat.size !== doc.lastDiskSize) {
+          const { content: diskText } = normalizeDiskText(readFileSync(doc.absPath, 'utf-8'));
           const baseText = typeof doc.lastDiskContent === 'string' ? doc.lastDiskContent : '';
           if (diskText !== baseText && diskText !== doc.content) {
             const m = threeWayMerge(baseText, doc.content, diskText, {
@@ -1037,7 +1098,9 @@ export class RoomCollabEngine {
     doc.dirty = false;
     doc.lastDiskContent = doc.content;
     try {
-      doc.lastDiskMtimeMs = statSync(doc.absPath).mtimeMs;
+      const fStat = statSync(doc.absPath);
+      doc.lastDiskMtimeMs = fStat.mtimeMs;
+      doc.lastDiskSize = fStat.size;
     } catch {
       doc.lastDiskMtimeMs = Date.now();
     }
@@ -1072,10 +1135,13 @@ export class RoomCollabEngine {
 
   flushAll() {
     const flushedMap = new Map();
-    for (const relPath of this.docs.keys()) {
+    for (const doc of this.docs.values()) {
       try {
-        const res = this.flushDoc(relPath);
-        if (res && res.flushed) flushedMap.set(relPath, res);
+        const res = this.flushDoc(doc.relPath);
+        if (res && res.flushed) {
+          flushedMap.set(doc.relPath, res);
+          flushedMap.set(this._docKey(doc.relPath), res);
+        }
       } catch {
         // ignore
       }
@@ -1198,7 +1264,8 @@ export class RoomCollabEngine {
     for (const [cid, c] of Array.from(this.clients.entries())) {
       if (cid === exceptClientId || evictedSet.has(cid)) continue;
       const roleAuthorized = !cleanRoleLow || String(c.role || '').trim().toLowerCase() === cleanRoleLow || cleanHost === 'host-local';
-      const sameDevice = Boolean(cleanDev && c.deviceId && c.deviceId === cleanDev && roleAuthorized);
+      const hostMatches = (!cleanHost && !c.hostKey) || Boolean(cleanHost && c.hostKey && c.hostKey === cleanHost);
+      const sameDevice = Boolean(cleanDev && c.deviceId && c.deviceId === cleanDev && hostMatches && roleAuthorized);
       const sameHostUser = Boolean(
         cleanHost && c.hostKey && c.hostKey === cleanHost
         && (!cleanUserLow || String(c.user || '').trim().toLowerCase() === cleanUserLow)
@@ -1445,8 +1512,8 @@ export class RoomCollabEngine {
     }
   }
 
-  commitDraft(userKey, relPath, { mergedContent = null, expectedRev = null, clientId = 'draft-merge', user = '' } = {}) {
-    const doc = this.openDoc(relPath);
+  commitDraft(userKey, relPath, { mergedContent = null, expectedRev = null, force = false, clientId = 'draft-merge', user = '' } = {}) {
+    const doc = this.openDoc(relPath, { notifyExternal: true, excludeClientId: clientId });
     const { normRel, filePath, metaPath } = this._draftPathsFor(userKey, doc.relPath);
     let finalText = mergedContent;
 
@@ -1475,17 +1542,36 @@ export class RoomCollabEngine {
         };
       }
 
-      if (Number.isInteger(expectedRev) && expectedRev >= 0 && expectedRev !== doc.rev) {
+      // Resolve effective expectedRev: if caller omitted expectedRev, anchor to saved
+      // conflictBaseRev or draft baseRev so concurrent live OT edits are NEVER silently overwritten.
+      let effExpectedRev = (Number.isInteger(expectedRev) && expectedRev >= 0) ? expectedRev : null;
+      let savedMeta = null;
+      if (existsSync(metaPath)) {
+        try {
+          const parsedMeta = JSON.parse(readFileSync(metaPath, 'utf-8'));
+          if (parsedMeta && typeof parsedMeta === 'object') savedMeta = parsedMeta;
+        } catch {}
+      }
+      if (effExpectedRev === null && !force) {
+        if (savedMeta && Number.isInteger(savedMeta.conflictBaseRev) && savedMeta.conflictBaseRev >= 0) {
+          effExpectedRev = savedMeta.conflictBaseRev;
+        } else if (savedMeta && Number.isInteger(savedMeta.baseRev) && savedMeta.baseRev >= 0) {
+          effExpectedRev = savedMeta.baseRev;
+        } else if (doc.rev > 0) {
+          effExpectedRev = -1;
+        }
+      }
+
+      if (!force && effExpectedRev !== null && effExpectedRev !== doc.rev) {
         // Shared document advanced while user was manually resolving conflicts — merge strictly
-        // against the exact shared snapshot at expectedRev (never rev 0 and never fail-open to doc.content).
+        // against the exact shared snapshot at effExpectedRev (never rev 0 and never fail-open to doc.content).
         let conflictBaseContent = null;
-        if (existsSync(metaPath)) {
-          try {
-            const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
-            if (meta && meta.conflictBaseRev === expectedRev && typeof meta.conflictBaseContent === 'string') {
-              conflictBaseContent = meta.conflictBaseContent;
-            }
-          } catch {}
+        if (savedMeta) {
+          if (savedMeta.conflictBaseRev === effExpectedRev && typeof savedMeta.conflictBaseContent === 'string') {
+            conflictBaseContent = savedMeta.conflictBaseContent;
+          } else if (savedMeta.baseRev === effExpectedRev && typeof savedMeta.baseContent === 'string') {
+            conflictBaseContent = savedMeta.baseContent;
+          }
         }
         if (typeof conflictBaseContent !== 'string') {
           if (finalText !== doc.content) {

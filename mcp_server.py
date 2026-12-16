@@ -84,6 +84,47 @@ def _now_str() -> str:
 # Persistent State Store (${PLUGIN_DATA}/state.json)
 # =====================================================================
 
+@contextlib.contextmanager
+def _advisory_file_lock(lock_path: Path, timeout: float = 2.0, stale_sec: float = 15.0):
+    """Cross-process exclusive lock file; raises TimeoutError rather than yielding unlocked."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    acquired = False
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            try:
+                os.write(fd, f"{os.getpid()}:{time.time():.3f}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                st1 = lock_path.stat()
+                if (time.time() - st1.st_mtime) > stale_sec:
+                    # Re-check mtime before unlinking to reduce TOCTOU races
+                    st2 = lock_path.stat()
+                    if st2.st_mtime == st1.st_mtime and (time.time() - st2.st_mtime) > stale_sec:
+                        lock_path.unlink()
+                        continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring lock file: {lock_path}")
+            time.sleep(0.02)
+        except OSError as exc:
+            raise TimeoutError(f"Unable to acquire lock file {lock_path}: {exc}") from exc
+    try:
+        yield
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+
 class StateStore:
     """Thread-safe, atomically persisted plugin state store."""
 
@@ -96,39 +137,8 @@ class StateStore:
     @contextlib.contextmanager
     def _file_lock(self, timeout: float = 2.0):
         """Cross-process exclusive lock guarding state.json read-modify-write."""
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        acquired = False
-        while True:
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                try:
-                    os.write(fd, f"{os.getpid()}:{time.time():.3f}\n".encode("ascii"))
-                finally:
-                    os.close(fd)
-                acquired = True
-                break
-            except FileExistsError:
-                try:
-                    age = time.time() - self.lock_path.stat().st_mtime
-                    if age > 10.0:
-                        self.lock_path.unlink()
-                        continue
-                except OSError:
-                    pass
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.02)
-            except OSError:
-                break
-        try:
+        with _advisory_file_lock(self.lock_path, timeout=timeout, stale_sec=10.0):
             yield
-        finally:
-            if acquired:
-                try:
-                    self.lock_path.unlink()
-                except OSError:
-                    pass
 
     @staticmethod
     def _default_state() -> dict[str, Any]:
@@ -961,8 +971,12 @@ _KNOWN_TOOL_NAMES = frozenset(t["name"] for t in TOOL_DEFINITIONS)
 
 
 _VALID_HOST_MODES = frozenset({"auto", "app", "agent"})
+# In agent mode (no MCP App UI runtime), omit `_meta` (`ui` / `openai/outputTemplate`) so
+# agent-only hosts do not try to mount a widget backed by disabled `app_*` tools.
 _PUBLIC_TOOL_DEFINITIONS: list[dict[str, Any]] = [
-    t for t in TOOL_DEFINITIONS if not t["name"].startswith("app_")
+    {k: v for k, v in t.items() if k != "_meta"}
+    for t in TOOL_DEFINITIONS
+    if not t["name"].startswith("app_")
 ]
 
 
@@ -1028,6 +1042,7 @@ class ChengmenMcpServer:
             paper_dir = pdir
 
         pdf_path: Path | None = None
+        matched_zh: str = ""
         if raw_pdf:
             cand = Path(raw_pdf).expanduser()
             if not cand.is_absolute():
@@ -1036,6 +1051,8 @@ class ChengmenMcpServer:
                     if paper_dir != cand_res.parent and paper_dir not in cand_res.parents:
                         raise ValueError("pdf_path escapes the specified paper_dir.")
                     cand = cand_res
+                elif cand.exists():
+                    cand = cand.resolve()
                 elif state.get("last_paper_dir") and Path(state["last_paper_dir"]).is_dir():
                     cand = (Path(state["last_paper_dir"]) / cand).resolve()
                 else:
@@ -1094,6 +1111,8 @@ class ChengmenMcpServer:
                             if rem_p.is_file():
                                 pdf_path = rem_p.resolve()
                                 paper_dir = pdf_path.parent
+                                if isinstance(rem, dict) and rem.get("zh_path"):
+                                    matched_zh = str(rem.get("zh_path") or "").strip()
                                 break
                     if pdf_path is None:
                         cat = paper_viewer.list_projects_for(
@@ -1108,6 +1127,8 @@ class ChengmenMcpServer:
                             if rp.is_file():
                                 pdf_path = rp.resolve()
                                 paper_dir = pdf_path.parent
+                                if rec.get("zh_path"):
+                                    matched_zh = str(rec.get("zh_path") or "").strip()
                 except Exception:
                     pass
             # Fallback to persisted global last_pdf or last_paper_dir
@@ -1148,6 +1169,10 @@ class ChengmenMcpServer:
             else:
                 zh_cand = zh_cand.resolve()
             explicit_zh = zh_cand
+        elif matched_zh:
+            zh_ws = Path(matched_zh)
+            if zh_ws.is_file():
+                explicit_zh = zh_ws.resolve()
         elif state.get("last_zh") and state.get("last_pdf") == str(pdf_path.resolve()):
             zh_prev = Path(state["last_zh"])
             if zh_prev.is_file():
@@ -1239,7 +1264,8 @@ class ChengmenMcpServer:
                     except Exception:
                         pass
 
-        with self._browser_lock:
+        reg_lock_path = self.data_dir / ".browser_viewers.json.lock"
+        with self._browser_lock, _advisory_file_lock(reg_lock_path, timeout=10.0, stale_sec=30.0):
             registry: dict[str, Any] = {}
             if reg_path.is_file():
                 try:
@@ -1306,6 +1332,7 @@ class ChengmenMcpServer:
                     if _probe(port):
                         self._browser_procs = [p for p in self._browser_procs if p.poll() is None][-7:]
                         self._browser_procs.append(proc)
+                        registry.pop(key, None)
                         registry[key] = {
                             "port": port,
                             "pid": proc.pid,
@@ -1543,28 +1570,58 @@ class ChengmenMcpServer:
             pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
             assert pdf_path is not None
 
+        warnings: list[str] = []
+        corrupted = False
+        primary_lp = paper_lock.lock_path_for(pdf_path)
+        if primary_lp.is_file():
+            try:
+                paper_lock.load_locks(primary_lp, strict=True)
+            except ValueError as exc:
+                corrupted = True
+                warnings.append(str(exc))
+
         ldata = paper_lock.get_locks_for_pdf(pdf_path)
-        if tex_target is not None and not (ldata.get("locks") or {}) and not Path(ldata.get("lock_path", "")).is_file():
+        merged_locks: dict[str, Any] = dict(ldata.get("locks") or {})
+        lock_paths_checked: list[str] = [str(primary_lp)] if primary_lp.is_file() else []
+        seen_lps: set[str] = {os.path.normcase(str(primary_lp.resolve()))} if primary_lp.is_file() else set()
+
+        if tex_target is not None:
             st = self.store.load()
             ws_paths = [p for p in (st.get("last_paper_dir"),) if p]
             found_lps = paper_lock._find_lock_files_for_tex(
                 tex_target,
                 {"cwd": str(tex_target.parent), "workspacePaths": ws_paths},
             )
-            if found_lps:
-                lp0 = found_lps[0]
+            adopted_primary = primary_lp.is_file()
+            for cand_lp in found_lps:
+                lp_key = os.path.normcase(str(cand_lp.resolve()))
+                if lp_key in seen_lps:
+                    continue
+                seen_lps.add(lp_key)
+                lock_paths_checked.append(str(cand_lp))
                 try:
-                    raw_lp = json.loads(lp0.read_text(encoding="utf-8-sig"))
-                except Exception:
-                    raw_lp = {}
-                if isinstance(raw_lp, dict):
-                    root_tp = paper_lock._lock_root_tex_for(lp0, raw_lp)
-                    root_dir = lp0.parent.parent if lp0.parent.name == ".paper_viewer" else lp0.parent
-                    pdf_name = str(raw_lp.get("pdf") or "").strip()
-                    cand_pdf = (root_dir / pdf_name).resolve() if pdf_name else root_tp.with_suffix(".pdf")
+                    raw_lp = paper_lock.load_locks(cand_lp, strict=True)
+                except ValueError as exc:
+                    corrupted = True
+                    warnings.append(str(exc))
+                    continue
+                root_tp = paper_lock._lock_root_tex_for(cand_lp, raw_lp)
+                root_dir = cand_lp.parent.parent if cand_lp.parent.name == ".paper_viewer" else cand_lp.parent
+                pdf_name = str(raw_lp.get("pdf") or "").strip()
+                cand_pdf = (root_dir / pdf_name).resolve() if pdf_name else root_tp.with_suffix(".pdf")
+                cand_ldata = paper_lock.get_locks_for_pdf(cand_pdf)
+                cand_locks = cand_ldata.get("locks") or {}
+                if not adopted_primary:
+                    adopted_primary = True
                     pdf_path = cand_pdf
-                    ldata = paper_lock.get_locks_for_pdf(pdf_path)
-        locks_map = ldata.get("locks") or {}
+                    ldata = cand_ldata
+                    merged_locks = dict(cand_locks)
+                else:
+                    for cid, entry in cand_locks.items():
+                        if cid not in merged_locks:
+                            merged_locks[cid] = entry
+
+        locks_map = merged_locks
         lock_summaries = [
             {
                 "id": cid,
@@ -1585,12 +1642,22 @@ class ChengmenMcpServer:
             "tex": ldata.get("tex", ""),
             "tex_path": ldata.get("tex_path") or str(paper_lock.tex_path_for(pdf_path)),
             "lock_path": ldata.get("lock_path", str(paper_lock.lock_path_for(pdf_path))),
+            "lock_paths": lock_paths_checked,
             "mode": ldata.get("mode", "deny"),
             "locked_count": len(lock_summaries),
-            "locked_ids": ldata.get("locked_ids") or sorted(locks_map.keys()),
+            "locked_ids": sorted(locks_map.keys()),
             "locks": lock_summaries,
+            "corrupted": corrupted,
+            "warnings": warnings,
         }
-        if lock_summaries:
+        if corrupted:
+            warn_s = "; ".join(warnings[:3])
+            text = (
+                f"WARNING: Lock file corruption detected for {pdf_path.name} ({warn_s}). "
+                f"Do not assume the manuscript is unlocked until repaired. "
+                f"Valid locked regions found: {len(lock_summaries)}."
+            )
+        elif lock_summaries:
             ids_str = ", ".join(s["id"] for s in lock_summaries[:12])
             if len(lock_summaries) > 12:
                 ids_str += f" (+{len(lock_summaries) - 12} more)"
@@ -1868,7 +1935,8 @@ class ChengmenMcpServer:
     def _tool_app_get_venue_refs(self, args: dict[str, Any]) -> dict[str, Any]:
         pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
-        out = venue_refs.get_venue_refs_for(pdf_path)
+        restrict = bool(args.get("_restrict_to_paper_dir"))
+        out = venue_refs.get_venue_refs_for(pdf_path, restrict_to_paper_dir=restrict)
         st = out.get("stats") or {}
         msg = (
             f"Venue refs for {pdf_path.name}: {out.get('target_venue') or '(unset)'} "
@@ -1879,8 +1947,9 @@ class ChengmenMcpServer:
     def _tool_app_save_venue_refs(self, args: dict[str, Any]) -> dict[str, Any]:
         pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
-        payload = {k: v for k, v in args.items() if k not in ("pdf_path", "file", "zh_path")}
-        out = venue_refs.save_venue_refs_for(pdf_path, payload)
+        restrict = bool(args.get("_restrict_to_paper_dir"))
+        payload = {k: v for k, v in args.items() if k not in ("pdf_path", "file", "zh_path", "_restrict_to_paper_dir")}
+        out = venue_refs.save_venue_refs_for(pdf_path, payload, restrict_to_paper_dir=restrict)
         st = out.get("stats") or {}
         msg = (
             f"Saved venue refs for {pdf_path.name}: {out.get('target_venue') or '(unset)'} "
@@ -1891,12 +1960,14 @@ class ChengmenMcpServer:
     def _tool_app_search_venue_refs(self, args: dict[str, Any]) -> dict[str, Any]:
         pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
+        restrict = bool(args.get("_restrict_to_paper_dir"))
         out = venue_refs.search_venue_refs_for(
             pdf_path,
             target_venue=str(args.get("target_venue") or ""),
             domain_keywords=args.get("domain_keywords"),
             venue_type=str(args.get("venue_type") or ""),
             limit=int(args.get("limit") or 24),
+            restrict_to_paper_dir=restrict,
         )
         msg = (
             f"Found {len(out.get('results') or [])} top-tier exemplars for "
@@ -1907,10 +1978,11 @@ class ChengmenMcpServer:
     def _tool_app_download_venue_ref(self, args: dict[str, Any]) -> dict[str, Any]:
         pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
         assert pdf_path is not None
+        restrict = bool(args.get("_restrict_to_paper_dir"))
         paper = args.get("paper")
         if not isinstance(paper, dict):
             raise ValueError("'paper' must be a JSON object.")
-        out = venue_refs.download_venue_ref_for(pdf_path, paper)
+        out = venue_refs.download_venue_ref_for(pdf_path, paper, restrict_to_paper_dir=restrict)
         dl = out.get("downloaded") or {}
         msg = f"Downloaded {dl.get('local_path', '')} ({dl.get('size_kb', 0)} KB)"
         return self._tool_ok(msg, out)
@@ -2034,6 +2106,10 @@ class ChengmenMcpServer:
         total_chunks = max(1, math.ceil(len(gz_b64) / chunk_size))
         if total_chunks <= MAX_SVG_GZ_CHUNKS:
             chunk_id = hashlib.blake2b(svg_bytes, digest_size=12).hexdigest()
+            if chunk_idx > 0 and req_chunk_id and chunk_id != req_chunk_id:
+                raise ValueError(
+                    f"Diff SVG chunk cache expired after PDF recompile (expected {req_chunk_id}, got {chunk_id}); retry from chunk_idx=0."
+                )
             self._store_svg_chunk_payload(chunk_id, gz_b64, dp.name, mtime)
             return self._build_chunked_svg_response(
                 page_idx=page_idx,
@@ -2043,6 +2119,8 @@ class ChengmenMcpServer:
                 filename=dp.name,
                 mtime=mtime,
             )
+        if chunk_idx > 0:
+            raise ValueError("Diff SVG chunk cache expired; retry from chunk_idx=0.")
         png_b64, used_zoom = self._render_capped_png_payload(dp, page_idx, zoom=2.0)
         return self._tool_ok(
             f"Rendered Diff PNG fallback page {page_idx + 1}",
@@ -2051,9 +2129,9 @@ class ChengmenMcpServer:
 
     def _render_capped_png_payload(self, pdf_path: Path, page_idx: int, zoom: float = 2.0) -> tuple[str, float]:
         """Render PNG base64 staying strictly within MAX_PAGE_RESULT_BYTES."""
-        start_z = max(0.5, min(6.0, float(zoom)))
+        start_z = max(0.25, min(6.0, float(zoom)))
         candidates = [start_z]
-        for z in (2.0, 1.75, 1.5, 1.25, 1.0, 0.75):
+        for z in (2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25):
             if z < start_z - 1e-6:
                 candidates.append(z)
         last_b64 = ""
@@ -2176,6 +2254,10 @@ class ChengmenMcpServer:
         total_chunks = max(1, math.ceil(len(gz_b64) / chunk_size))
         if total_chunks <= MAX_SVG_GZ_CHUNKS:
             chunk_id = hashlib.blake2b(svg_bytes, digest_size=12).hexdigest()
+            if chunk_idx > 0 and req_chunk_id and chunk_id != req_chunk_id:
+                raise ValueError(
+                    f"SVG chunk cache expired after PDF recompile (expected {req_chunk_id}, got {chunk_id}); retry from chunk_idx=0."
+                )
             self._store_svg_chunk_payload(chunk_id, gz_b64, pdf_path.name, mtime)
             return self._build_chunked_svg_response(
                 page_idx=page_idx,
@@ -2185,6 +2267,9 @@ class ChengmenMcpServer:
                 filename=pdf_path.name,
                 mtime=mtime,
             )
+
+        if chunk_idx > 0:
+            raise ValueError("SVG chunk cache expired; retry from chunk_idx=0.")
 
         # Tier 4: Safety fallback to crisp Retina PNG only if even chunked gzipped SVG exceeds MAX_SVG_GZ_CHUNKS
         png_b64, used_zoom = self._render_capped_png_payload(pdf_path, page_idx, zoom=2.0)
@@ -2465,7 +2550,8 @@ class ChengmenMcpServer:
                 return self._jsonrpc_ok(req_id, {"tools": tools_out})
 
             if method == "resources/list":
-                return self._jsonrpc_ok(req_id, {"resources": [UI_RESOURCE_DESCRIPTOR]})
+                resources_out = [] if self._effective_host_mode == "agent" else [UI_RESOURCE_DESCRIPTOR]
+                return self._jsonrpc_ok(req_id, {"resources": resources_out})
 
             if method == "resources/templates/list":
                 return self._jsonrpc_ok(req_id, {"resourceTemplates": []})

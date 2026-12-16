@@ -260,6 +260,13 @@
       return Promise.reject(makeAbortError());
     }
     return new Promise((resolve, reject) => {
+      let onAbort = null;
+      const cleanupSignal = () => {
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch (_) {}
+          onAbort = null;
+        }
+      };
       const job = {
         name: String(name),
         args: args && typeof args === 'object' ? stripUndefinedDeep(args) : {},
@@ -267,6 +274,7 @@
         signal,
         seq: nextSeq++,
         resolve: (val) => {
+          cleanupSignal();
           if ((name === 'app_select_paper' || name === 'open_paper') && val && typeof val === 'object') {
             if (val.meta && val.meta.pdf_path) {
               lastSyncedPdf = val.meta.pdf_path;
@@ -285,21 +293,22 @@
           }
           resolve(val);
         },
-        reject,
+        reject: (err) => {
+          cleanupSignal();
+          reject(err);
+        },
       };
       const targetQueue = isCollabRelayControlCall(job.name, job.args) ? relayPendingQueue : pendingQueue;
       if (signal) {
-        signal.addEventListener(
-          'abort',
-          () => {
-            const idx = targetQueue.indexOf(job);
-            if (idx !== -1) {
-              targetQueue.splice(idx, 1);
-              reject(makeAbortError());
-            }
-          },
-          { once: true },
-        );
+        onAbort = () => {
+          const idx = targetQueue.indexOf(job);
+          if (idx !== -1) {
+            targetQueue.splice(idx, 1);
+            cleanupSignal();
+            reject(makeAbortError());
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
       }
       targetQueue.push(job);
       pumpQueue();
@@ -365,6 +374,7 @@
       const pickerEl = document.getElementById('emptyGuide');
       if (pickerEl && pickerEl.classList.contains('open') && lastSyncedPdf) return;
       if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
+      if (typeof window.__CHENGMEN_SKIP_BG_SYNC__ === 'function' ? window.__CHENGMEN_SKIP_BG_SYNC__() : Boolean(window.__CHENGMEN_SKIP_BG_SYNC__)) return;
       statePollInFlight = true;
       try {
         const st = await callTool('app_get_state', {}, 0);
@@ -379,6 +389,9 @@
           lastSyncedOpenedAt && newestOpenedAt && newestOpenedAt > lastSyncedOpenedAt
         );
         const firstWsLoad = Boolean(!normLast && cand.belongsToMyWs && normNewest);
+        const wsMismatchRecovery = Boolean(
+          normLast && !currentBelongsToMyWs && cand.belongsToMyWs && normNewest && normNewest !== normLast
+        );
         const wsPdfChanged = Boolean(
           normLast && normNewest && normNewest !== normLast && (currentBelongsToMyWs || externalReopen)
         );
@@ -388,13 +401,14 @@
           && normNewest === normLast
           && normalizeFsPath(newestZh) !== normalizeFsPath(lastSyncedExplicitZh)
         );
-        if (firstWsLoad || wsPdfChanged || externalReopen || zhTargetChanged) {
-          lastSyncedPdf = newestPdf;
-          if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
+        if (firstWsLoad || wsMismatchRecovery || wsPdfChanged || externalReopen || zhTargetChanged) {
           const openArgs = { pdf_path: newestPdf };
-          if (zhTargetChanged && newestZh) openArgs.zh_path = newestZh;
+          if (cand.hasZhField && newestZh) openArgs.zh_path = newestZh;
           const sc = await callTool('open_paper', openArgs, 8);
-          if (sc) emitToolResult(sc, { fromBackgroundSync: true });
+          if (sc) {
+            if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
+            emitToolResult(sc, { fromBackgroundSync: true });
+          }
         } else if (newestOpenedAt && !lastSyncedOpenedAt && normNewest === normLast) {
           lastSyncedOpenedAt = newestOpenedAt;
         }

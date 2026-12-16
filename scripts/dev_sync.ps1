@@ -40,7 +40,12 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
 function Resolve-PythonPath {
     foreach ($cand in @("python", "python3", "py")) {
         $found = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($found) { return $found.Source }
+        if ($found) {
+            try {
+                & $found.Source -c "import sys; assert sys.version_info >= (3, 9)" 2>$null
+                if ($LASTEXITCODE -eq 0) { return $found.Source }
+            } catch {}
+        }
     }
     return "python"
 }
@@ -93,7 +98,7 @@ function Configure-CodexPlugin([string]$PluginDir, [string]$DataDir) {
                     "--data-dir",
                     $DataDir.Replace("\", "/"),
                     "--host-mode",
-                    "agent"
+                    "auto"
                 )
             }
         }

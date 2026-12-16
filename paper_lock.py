@@ -14,6 +14,7 @@ The PreToolUse hook blocks agent edits to both locked `.tex` spans and any
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -59,6 +60,53 @@ def _strip_locks_stem(p: Path) -> tuple[Path, str]:
     return p.parent, p.stem
 
 
+_FORBIDDEN_TEX_PARTS = frozenset({
+    ".paper_viewer", ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".vscode",
+})
+
+
+def _is_confined_tex_candidate(
+    cand: Path,
+    allowed_root: Path,
+    *,
+    allow_parent_sibling: bool = False,
+) -> bool:
+    try:
+        res = cand.resolve()
+        root_res = allowed_root.resolve()
+    except OSError:
+        return False
+    if res.suffix.lower() != ".tex" or _is_locks_filename(res.name):
+        return False
+    try:
+        rel = res.relative_to(root_res)
+        if any(part.lower() in _FORBIDDEN_TEX_PARTS or part.startswith(".") for part in rel.parts):
+            return False
+        return True
+    except ValueError:
+        if not allow_parent_sibling:
+            return False
+    parent_root = root_res.parent
+    if parent_root == root_res or parent_root == parent_root.parent:
+        return False
+    for guard_fn in (Path.home, lambda: Path(tempfile.gettempdir())):
+        try:
+            g = guard_fn().resolve()
+            if parent_root == g or parent_root in g.parents:
+                return False
+        except OSError:
+            pass
+    try:
+        rel_p = res.relative_to(parent_root)
+    except ValueError:
+        return False
+    if not (1 <= len(rel_p.parts) <= 3):
+        return False
+    if any(part.lower() in _FORBIDDEN_TEX_PARTS or part.startswith(".") for part in rel_p.parts):
+        return False
+    return True
+
+
 def tex_path_for(
     path: Path | str,
     *,
@@ -81,7 +129,7 @@ def tex_path_for(
             if p.parent != paper_dir:
                 candidates.append((p.parent / hint_p).resolve())
         for cand in candidates:
-            if cand.is_file():
+            if _is_confined_tex_candidate(cand, paper_dir, allow_parent_sibling=True) and cand.is_file():
                 return cand
 
     if p.suffix.lower() == ".tex" and not _is_locks_filename(p.name):
@@ -182,8 +230,22 @@ def load_locks(
     with _LOCK_IO_MUTEX:
         if not lp.exists():
             return default
+        text: str | None = None
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                text = lp.read_text(encoding="utf-8-sig")
+                last_exc = None
+                break
+            except (PermissionError, OSError) as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(0.025 * (attempt + 1))
+        if text is None:
+            if strict:
+                raise ValueError(f"Corrupted lock file {lp.name}: {last_exc}") from last_exc
+            return default
         try:
-            text = lp.read_text(encoding="utf-8-sig")
             raw = json.loads(text)
         except Exception as exc:
             if strict:
@@ -912,17 +974,12 @@ def _resolve_input_target(raw_ref: str, cur_dir: Path, root_dir: Path) -> Path |
     for base in (cur_dir.resolve(), root_resolved):
         p = base / ref_p
         candidates.append(p)
-        if not p.suffix:
-            candidates.append(p.with_suffix(".tex"))
+        if p.suffix.lower() != ".tex":
+            candidates.append(Path(str(p) + ".tex"))
     for cand in candidates:
-        try:
-            resolved = cand.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                continue
-        except (OSError, ValueError):
+        if not _is_confined_tex_candidate(cand, root_resolved):
             continue
-        if resolved.suffix.lower() != ".tex" or _is_locks_filename(resolved.name):
-            continue
+        resolved = cand.resolve()
         if resolved.is_file():
             return resolved
     return None
@@ -963,6 +1020,8 @@ def resolve_project_subfile(root_tex: Path | str, tex_rel: str | None = None) ->
     """Safely resolve a relative `.tex` path inside `root_tex.parent`."""
     root_p = Path(root_tex).resolve()
     root_dir = root_p.parent
+    if root_p.suffix.lower() != ".tex" or _is_locks_filename(root_p.name):
+        raise ValueError(f"Refusing non-TeX root target: {root_p.name!r}")
     rel_raw = (tex_rel or "").strip().replace("\\", "/")
     if not rel_raw or rel_raw == root_p.name:
         return root_p, root_p.name
@@ -970,9 +1029,12 @@ def resolve_project_subfile(root_tex: Path | str, tex_rel: str | None = None) ->
         raise ValueError(f"Invalid relative TeX path: {tex_rel!r}")
     cand = (root_dir / rel_raw).resolve()
     try:
-        norm_rel = cand.relative_to(root_dir).as_posix()
+        rel_obj = cand.relative_to(root_dir)
+        norm_rel = rel_obj.as_posix()
     except ValueError as exc:
         raise ValueError(f"TeX subfile escapes project directory: {tex_rel!r}") from exc
+    if any(part.lower() in _FORBIDDEN_TEX_PARTS for part in rel_obj.parts):
+        raise ValueError(f"Refusing protected directory target: {tex_rel!r}")
     if cand.suffix.lower() != ".tex" or _is_locks_filename(cand.name):
         raise ValueError(f"Refusing non-TeX target: {tex_rel!r}")
     return cand, norm_rel
@@ -1612,27 +1674,36 @@ def _lock_root_tex_for(lp: Path, raw: dict) -> Path:
     rec_tp = raw.get("tex_path")
     if rec_tp:
         try:
-            return Path(str(rec_tp)).resolve()
+            cand = Path(str(rec_tp)).resolve()
+            paper_dir, _ = _strip_locks_stem(lp)
+            if _is_confined_tex_candidate(cand, paper_dir, allow_parent_sibling=True):
+                return cand
         except OSError:
             pass
     return tex_path_for(lp, tex_hint=raw.get("tex")).resolve()
 
 
-def _active_input_rels(tex_text: str, root_tp: Path) -> set[str]:
+def _norm_rel_key(rel: str) -> str:
+    s = str(rel or "").replace("\\", "/").strip("/")
+    return s.lower() if os.name == "nt" else s
+
+
+def _active_input_rels(tex_text: str, root_tp: Path, *, cur_dir: Path | None = None) -> set[str]:
     """Return normalized relative paths of active `\\input`/`\\include` targets in `tex_text`."""
     root_dir = root_tp.parent.resolve()
+    base_dir = (cur_dir or root_dir).resolve()
     active = _strip_inactive_latex(tex_text)
     rels: set[str] = set()
     for m in _INPUT_DIRECTIVE_RE.finditer(active):
-        child = _resolve_input_target(m.group(2), root_dir, root_dir)
+        child = _resolve_input_target(m.group(2), base_dir, root_dir)
         if child is not None:
-            rels.add(child.relative_to(root_dir).as_posix())
+            rels.add(_norm_rel_key(child.relative_to(root_dir).as_posix()))
         else:
             raw_ref = m.group(2).strip().strip("\"'").replace("\\", "/")
-            if raw_ref and not raw_ref.endswith(".tex"):
+            if raw_ref and not raw_ref.lower().endswith(".tex"):
                 raw_ref += ".tex"
             if raw_ref:
-                rels.add(raw_ref)
+                rels.add(_norm_rel_key(raw_ref))
     return rels
 
 
@@ -1648,11 +1719,50 @@ def _find_lock_files_for_tex(tex_path: Path, data: dict) -> list[Path]:
             direct.append(cand.resolve())
 
     seen = set(direct)
-    extra_scan = [tp.parent]
-    if tp.parent.parent != tp.parent:
-        extra_scan.append(tp.parent.parent)
+    stop_roots: set[Path] = set()
+    for guard_fn in (Path.home, lambda: Path(tempfile.gettempdir())):
+        try:
+            g = guard_fn().resolve()
+            stop_roots.add(g)
+            stop_roots.update(g.parents)
+        except OSError:
+            pass
 
-    for lp in _discover_workspace_locks(data, extra_dirs=extra_scan):
+    candidates_lp: list[Path] = []
+    seen_cand: set[Path] = set()
+
+    def _add_cand_lp(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp not in seen and rp not in seen_cand and rp.is_file():
+            seen_cand.add(rp)
+            candidates_lp.append(rp)
+
+    # Non-recursive ancestor check (up to 4 levels above tex_path) so nested
+    # subfiles like paper/sections/ch1/sub/sec.tex find paper/.paper_viewer/*.locks.json
+    # in O(1) without ever recursively walking Temp/AppData/HOME.
+    cur = tp.parent
+    for depth in range(5):
+        if depth > 0 and (cur in stop_roots or cur.parent == cur):
+            break
+        for scan_dir in (cur, cur / ".paper_viewer"):
+            try:
+                if scan_dir.is_dir():
+                    for entry in scan_dir.iterdir():
+                        if _is_locks_filename(entry.name):
+                            _add_cand_lp(entry)
+            except OSError:
+                pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    for lp in _discover_workspace_locks(data, extra_dirs=[tp.parent]):
+        _add_cand_lp(lp)
+
+    for lp in candidates_lp:
         if lp in seen:
             continue
         try:
@@ -1667,13 +1777,13 @@ def _find_lock_files_for_tex(tex_path: Path, data: dict) -> list[Path]:
             seen.add(lp)
             continue
         try:
-            rel_posix = tp.relative_to(root_tp.parent).as_posix()
+            rel_posix = _norm_rel_key(tp.relative_to(root_tp.parent).as_posix())
         except ValueError:
             continue
         raw_locks = raw.get("locks") if isinstance(raw.get("locks"), dict) else {}
-        subfiles = set(raw.get("subfiles") or [])
+        subfiles = {_norm_rel_key(s) for s in (raw.get("subfiles") or [])}
         if rel_posix in subfiles or any(
-            isinstance(v, dict) and str(v.get("tex_rel") or "").replace("\\", "/") == rel_posix
+            isinstance(v, dict) and _norm_rel_key(str(v.get("tex_rel") or "")) == rel_posix
             for v in raw_locks.values()
         ):
             direct.append(lp)
@@ -1748,6 +1858,7 @@ def _split_shell_segments(cmd: str) -> list[str]:
     buf: list[str] = []
     in_sq = False
     in_dq = False
+    dq_start = -1
     i = 0
     n = len(cmd)
     while i < n:
@@ -1768,15 +1879,28 @@ def _split_shell_segments(cmd: str) -> list[str]:
             if is_escaped:
                 rest_stripped = cmd[i + 1:].lstrip(" \t")
                 cur_seg = "".join(buf)
+                inside_q = cur_seg[dq_start + 1:] if dq_start >= 0 else cur_seg
+                looks_like_rel_dir = bool(
+                    inside_q.endswith("\\")
+                    and not any(c in inside_q for c in ('"', "'", "=", "(", ")", ";", "|", "<", ">"))
+                )
                 win_trailing_dir = (
                     (not rest_stripped or rest_stripped[0] in (";", "|", "&", "\n", "\r"))
-                    and (bool(re.search(r'(?:[A-Za-z]:\\|\\\\)[^"]*$', cur_seg)) or cmd[i + 1:].count('"') == 0)
+                    and (
+                        bool(re.search(r'(?:[A-Za-z]:\\|\\\\)[^"]*$', inside_q))
+                        or looks_like_rel_dir
+                        or cmd[i + 1:].count('"') == 0
+                    )
                 )
                 if win_trailing_dir:
                     is_escaped = False
             if is_escaped:
                 buf.append(ch)
             else:
+                if not in_dq:
+                    dq_start = len(buf)
+                else:
+                    dq_start = -1
                 in_dq = not in_dq
                 buf.append(ch)
             i += 1
@@ -1786,16 +1910,18 @@ def _split_shell_segments(cmd: str) -> list[str]:
                 if seg:
                     segs.append(seg)
                 buf = []
+                dq_start = -1
                 i += 2
-            elif cmd[i:i + 2] == ">|":
-                # POSIX/Bash noclobber overwrite redirection, not a pipe
-                buf.append(">|")
+            elif cmd[i:i + 2] in (">|", "&>", ">&", "<&"):
+                # Redirection operators, not command separators
+                buf.append(cmd[i:i + 2])
                 i += 2
-            elif ch in (";", "|", "\n", "\r"):
+            elif ch in (";", "|", "&", "\n", "\r"):
                 seg = "".join(buf).strip()
                 if seg:
                     segs.append(seg)
                 buf = []
+                dq_start = -1
                 i += 1
             else:
                 buf.append(ch)
@@ -1816,10 +1942,12 @@ _PV_FORBIDDEN_OPS_RE = re.compile(
     r"(?i)"
     r"\b(?:remove-item|move-item|rename-item|clear-content|"
     r"ri|mi|rni|clc|del|erase|rd|rmdir|ren|move|"
-    r"rm|mv|truncate|shred|unlink)\b"
+    r"rm|mv|truncate|shred|unlink|mklink)\b"
+    r"|\bln\s+-[a-z]*s"
     r"|\bgit\s+(?:checkout|restore|reset|clean|rm|mv)\b"
-    r"|\b(?:unlink|rmdir|rename|replace|remove|rmtree|unlinkSync|rmSync|renameSync)\s*\("
-    r"|\b(?:os\.(?:remove|unlink|rename|replace)|shutil\.(?:move|rmtree))\b"
+    r"|::\s*(?:delete|move|replace)\b"
+    r"|\b(?:unlink|rmdir|rename|replace|remove|rmtree|unlinkSync|rmSync|renameSync|rm)\s*\("
+    r"|\b(?:os\.(?:remove|unlink|rename|replace)|shutil\.(?:move|rmtree)|fs\.(?:promises\.)?(?:rm|unlink|rename))\b"
 )
 _PV_WILDCARD_RE = re.compile(r"\.paper_viewer[/\\][^\s'\"]*\*|\*[^\s'\"]*\.paper_viewer", re.I)
 _PV_MKDIR_ONLY_RE = re.compile(
@@ -1827,31 +1955,44 @@ _PV_MKDIR_ONLY_RE = re.compile(
 )
 _PV_FILE_WRITE_RE = re.compile(
     r"(?i)"
-    r"\b(?:set-content|add-content|out-file|copy-item|sc|ac|ci|copy|cp|tee|dd|touch)\b"
-    r"|\bsed\b[^\n]*\s-i|\bperl\b[^\n]*\s-[a-z]*i|\bruby\b[^\n]*\s-[a-z]*i"
-    r"|\b(?:write_text|write_bytes|copy2?|copyfile|writeFileSync)\s*\("
+    r"\b(?:set-content|add-content|out-file|copy-item|tee-object|sc|ac|ci|copy|cp|tee|dd|touch)\b"
+    r"|\bsed\b[^\n]*(?:\s-i|\s--in-place)|\bg?awk\b[^\n]*-i\s+inplace|\bperl\b[^\n]*\s-[a-z]*i|\bruby\b[^\n]*\s-[a-z]*i"
+    r"|::\s*(?:writealltext|writeallbytes|writealllines|appendalltext|appendalllines|copy|create|openwrite)\b"
+    r"|\bstreamwriter\b"
+    r"|\b(?:write_text|write_bytes|copy2?|copyfile|writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|writelines)\s*\("
     r"|\bshutil\.(?:copy|copy2|copyfile)\b"
     r"|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]"
-    r"|\.write\s*\("
+    r"|\.\s*open\s*\([^)]*['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]"
+    r"|\.write(?:lines)?\s*\("
     r"|>"
 )
 _ZH_COMPANION_RE = re.compile(r"[^\s'\"/\\]+_zh\.json\b", re.I)
 _PV_SUBFILE_RE = re.compile(r"\.paper_viewer[/\\]([^\s'\";|&>)]+)", re.I)
 _ANY_JSON_LITERAL_RE = re.compile(r"[^\s'\"/\\]+\.json\b", re.I)
+_ANY_FILE_LITERAL_RE = re.compile(
+    r"[^\s'\"/\\()]+\.(?:json|txt|tex|md|py|js|mjs|sh|ps1|bat|cmd|yml|yaml|toml|ini|cfg|env|pdf|aux|log|lock)\b",
+    re.I,
+)
 
 _DESTRUCTIVE_CMD_RE = re.compile(
     r"(?i)"
-    r"\b(?:set-content|add-content|clear-content|out-file|remove-item|move-item|copy-item|rename-item|new-item|"
+    r"\b(?:set-content|add-content|clear-content|out-file|remove-item|move-item|copy-item|rename-item|new-item|tee-object|"
     r"sc|ac|clc|ri|mi|ci|rni|ni|del|erase|rd|rmdir|ren|move|copy|"
-    r"rm|mv|cp|truncate|tee|dd|unlink|shred|touch)\b"
-    r"|\bsed\b[^\n]*\s-i"
+    r"rm|mv|cp|truncate|tee|dd|unlink|shred|touch|mklink)\b"
+    r"|\bln\s+-[a-z]*s"
+    r"|\bsed\b[^\n]*(?:\s-i|\s--in-place)"
+    r"|\bg?awk\b[^\n]*-i\s+inplace"
     r"|\bperl\b[^\n]*\s-[a-z]*i"
     r"|\bruby\b[^\n]*\s-[a-z]*i"
     r"|\bgit\s+(?:checkout|restore|reset|clean|rm|mv)\b"
-    r"|\b(?:write_text|write_bytes|unlink|rmdir|rename|replace|remove|rmtree|copy2?|copyfile|writeFileSync|unlinkSync|rmSync|renameSync)\s*\("
-    r"|\b(?:os\.(?:remove|unlink|rename|replace)|shutil\.(?:move|copy|copy2|copyfile|rmtree))\b"
+    r"|::\s*(?:writealltext|writeallbytes|writealllines|appendalltext|appendalllines|delete|move|copy|replace|create|openwrite)\b"
+    r"|\bstreamwriter\b"
+    r"|\b(?:write_text|write_bytes|unlink|rmdir|rename|replace|remove|rmtree|copy2?|copyfile|"
+    r"writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|unlinkSync|rmSync|renameSync|writelines)\s*\("
+    r"|\b(?:os\.(?:remove|unlink|rename|replace)|shutil\.(?:move|copy|copy2|copyfile|rmtree)|fs\.(?:promises\.)?(?:writeFile|appendFile|copyFile|rm|unlink|rename|truncate))\b"
     r"|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]"
-    r"|\.write\s*\("
+    r"|\.\s*open\s*\([^)]*['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]"
+    r"|\.write(?:lines)?\s*\("
 )
 
 _REDIRECT_TARGET_RE = re.compile(
@@ -1929,9 +2070,9 @@ def _segment_mutates_paper_viewer_dangerously(seg: str) -> bool:
 
     # Case B: Non-destructive copy/write strictly targeting `*_zh.json` companion files
     if _ZH_COMPANION_RE.search(seg):
-        # Every explicit `.json` filename referenced in the segment must be a `*_zh.json` companion
-        json_names = _ANY_JSON_LITERAL_RE.findall(seg)
-        if not json_names or any(not fn.lower().endswith("_zh.json") for fn in json_names):
+        # Every explicit filename literal referenced in the segment must be a `*_zh.json` companion
+        file_names = _ANY_FILE_LITERAL_RE.findall(seg)
+        if not file_names or any(not fn.lower().endswith("_zh.json") for fn in file_names):
             return True
         if redirects_pv:
             for m in _REDIRECT_TARGET_RE.finditer(seg_low):
@@ -2033,18 +2174,19 @@ def _inspect_tex_edit_or_write(
 
         root_tp = _lock_root_tex_for(lp, ldata)
         try:
-            target_rel = fpath.relative_to(root_tp.parent).as_posix()
+            target_rel = _norm_rel_key(fpath.relative_to(root_tp.parent).as_posix())
         except ValueError:
-            target_rel = fpath.name
+            target_rel = _norm_rel_key(fpath.name)
+        root_name_key = _norm_rel_key(root_tp.name)
 
         by_sub: dict[str, list[dict]] = {}
         for cid, entry in raw_locks.items():
             if not isinstance(entry, dict):
                 continue
-            entry_rel = str(entry.get("tex_rel") or root_tp.name).replace("\\", "/")
+            entry_rel = _norm_rel_key(str(entry.get("tex_rel") or root_tp.name))
             if entry_rel == target_rel or (fpath == root_tp and not entry.get("tex_rel")):
                 merged_locks[cid] = entry
-            elif fpath == root_tp and entry_rel != root_tp.name:
+            elif entry_rel != target_rel and entry_rel != root_name_key:
                 by_sub.setdefault(entry_rel, []).append(entry)
 
         for srel, sentries in by_sub.items():
@@ -2060,8 +2202,8 @@ def _inspect_tex_edit_or_write(
             return []
         dropped: list[dict] = []
         for root_tp, srel, sentries in root_subfile_locks:
-            before_rels = _active_input_rels(before_txt, root_tp)
-            after_rels = _active_input_rels(after_txt, root_tp)
+            before_rels = _active_input_rels(before_txt, root_tp, cur_dir=fpath.parent)
+            after_rels = _active_input_rels(after_txt, root_tp, cur_dir=fpath.parent)
             if srel in before_rels and srel not in after_rels:
                 dropped.extend(sentries)
         return dropped
@@ -2241,8 +2383,23 @@ def inspect_pre_tool_use(data: dict) -> dict:
                     srel = str(entry["tex_rel"]).replace("\\", "/")
                     protected_names[Path(srel).name.lower()] = srel
             for seg in segments:
+                seg_mutates_any = bool(_DESTRUCTIVE_CMD_RE.search(seg)) and not (
+                    _SAFE_READER_START_RE.match(seg.lower()) and not _DESTRUCTIVE_CMD_RE.search(seg)
+                )
+                glob_tokens = [
+                    tok.strip("\"'")
+                    for tok in re.split(r"\s+", seg)
+                    if "*" in tok or "?" in tok
+                ] if seg_mutates_any else []
                 for pat_low, disp_name in protected_names.items():
-                    if _segment_mutates_target(seg, pat_low):
+                    hit_glob = False
+                    if glob_tokens:
+                        for gt in glob_tokens:
+                            gt_base = Path(gt.replace("\\", "/")).name.lower()
+                            if gt_base and fnmatch.fnmatch(pat_low, gt_base):
+                                hit_glob = True
+                                break
+                    if _segment_mutates_target(seg, pat_low) or hit_glob:
                         mode = ldata.get("mode", "deny")
                         decision = "force_ask" if mode == "force_ask" else "deny"
                         return {

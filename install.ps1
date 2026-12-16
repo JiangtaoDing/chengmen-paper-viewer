@@ -68,8 +68,83 @@ function Assert-AllowedAssetUrl([string]$Url, [string]$ManifestOriginUrl) {
     }
 }
 
+function Assert-UriAllowed([System.Uri]$UriObj, [string[]]$AllowedHosts, [bool]$AllowLocalHttp) {
+    $h = $UriObj.Host.ToLowerInvariant()
+    if ($UriObj.Scheme -eq "http") {
+        if ($AllowLocalHttp -and ($h -eq "127.0.0.1" -or $h -eq "localhost")) { return }
+        throw "Refused non-HTTPS URL: $($UriObj.AbsoluteUri)"
+    }
+    if ($UriObj.Scheme -ne "https") {
+        throw "Refused non-HTTPS URL: $($UriObj.AbsoluteUri)"
+    }
+    if ($AllowLocalHttp -and ($h -eq "127.0.0.1" -or $h -eq "localhost")) { return }
+    if ($AllowedHosts -notcontains $h) {
+        throw "Refused untrusted host '$h' in URL: $($UriObj.AbsoluteUri)"
+    }
+}
+
+function Invoke-SafeDownload([string]$Url, [string]$OutFile, [string[]]$AllowedHosts, [bool]$AllowLocalHttp, [int]$TimeoutSec, [long]$MaxBytes) {
+    $curUri = New-Object System.Uri($Url)
+    for ($hop = 0; $hop -le 5; $hop++) {
+        Assert-UriAllowed -UriObj $curUri -AllowedHosts $AllowedHosts -AllowLocalHttp $AllowLocalHttp
+        $req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($curUri)
+        $req.Method = "GET"
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = $TimeoutSec * 1000
+        $req.ReadWriteTimeout = $TimeoutSec * 1000
+        $req.UserAgent = "chengmen-installer/1.1"
+        $resp = $null
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        } catch [System.Net.WebException] {
+            if ($_.Exception.Response) {
+                $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+            } else {
+                throw
+            }
+        }
+        try {
+            $code = [int]$resp.StatusCode
+            if ($code -in @(301, 302, 303, 307, 308)) {
+                $loc = $resp.Headers["Location"]
+                if (-not $loc) { throw "Redirect without Location header from $($curUri.AbsoluteUri)" }
+                if ($hop -ge 5) { throw "Too many redirects from $Url" }
+                $curUri = New-Object System.Uri($curUri, $loc)
+                continue
+            }
+            if ($code -lt 200 -or $code -ge 300) {
+                throw "HTTP $code downloading $($curUri.AbsoluteUri)"
+            }
+            if ($resp.ContentLength -gt $MaxBytes) {
+                throw "Remote payload exceeds size limit ($($resp.ContentLength) > $MaxBytes bytes)"
+            }
+            $inStream = $resp.GetResponseStream()
+            $outStream = [System.IO.File]::Create($OutFile)
+            try {
+                $buf = New-Object byte[] 65536
+                [long]$total = 0
+                while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $read
+                    if ($total -gt $MaxBytes) {
+                        throw "Download exceeded size cap ($MaxBytes bytes)"
+                    }
+                    $outStream.Write($buf, 0, $read)
+                }
+            } finally {
+                $outStream.Dispose()
+                if ($inStream) { $inStream.Dispose() }
+            }
+            return
+        } finally {
+            if ($resp) { $resp.Close() }
+        }
+    }
+    throw "Too many redirects from $Url"
+}
+
 function Resolve-CandidateUrls([string]$TargetUrl, [string]$CustomMirror) {
-    $list = New-Object System.Collections.Generic.List[string]
+    $list = New-Object System.Collections.Generic.List[hashtable]
+    $seen = New-Object System.Collections.Generic.HashSet[string]
     $isGithub = $false
     try {
         $tu = [System.Uri]$TargetUrl
@@ -79,24 +154,38 @@ function Resolve-CandidateUrls([string]$TargetUrl, [string]$CustomMirror) {
     if ($CustomMirror -and $isGithub) {
         $m = $CustomMirror.Trim()
         if (-not $m.StartsWith("https://")) { throw "Mirror URL must start with https://" }
-        $list.Add(($m.TrimEnd("/") + "/" + $TargetUrl))
+        $mHost = ([System.Uri]$m).Host.ToLowerInvariant()
+        $candUrl = if ($m.Contains("{url}")) { $m.Replace("{url}", $TargetUrl) } else { $m.TrimEnd("/") + "/" + $TargetUrl }
+        if ($seen.Add($candUrl)) {
+            $list.Add(@{ Url = $candUrl; AllowedHosts = @($AllowedAssetHosts + $mHost) })
+        }
     }
-    $list.Add($TargetUrl)
+    if ($seen.Add($TargetUrl)) {
+        $list.Add(@{ Url = $TargetUrl; AllowedHosts = @($AllowedAssetHosts) })
+    }
     if ($isGithub) {
         foreach ($fb in $DefaultMirrors) {
-            $cand = $fb.TrimEnd("/") + "/" + $TargetUrl
-            if (-not $list.Contains($cand)) { $list.Add($cand) }
+            $fbHost = ([System.Uri]$fb).Host.ToLowerInvariant()
+            $candUrl = $fb.TrimEnd("/") + "/" + $TargetUrl
+            if ($seen.Add($candUrl)) {
+                $list.Add(@{ Url = $candUrl; AllowedHosts = @($AllowedAssetHosts + $fbHost) })
+            }
         }
     }
     return $list
 }
 
-function Fetch-ValidManifest([string[]]$Urls, [string]$OutFile, [string]$ManifestOriginUrl, [int]$TimeoutSec = 15) {
+function Fetch-ValidManifest([object[]]$Candidates, [string]$OutFile, [string]$ManifestOriginUrl, [int]$TimeoutSec = 15) {
+    $mUri = $null
+    try { $mUri = [System.Uri]$ManifestOriginUrl } catch {}
+    $allowLocal = [bool]($mUri -and $mUri.Scheme -eq "http" -and ($mUri.Host -eq "127.0.0.1" -or $mUri.Host -eq "localhost"))
     $lastErr = $null
-    foreach ($u in $Urls) {
+    foreach ($c in $Candidates) {
+        $u = [string]$c.Url
+        $hosts = [string[]]$c.AllowedHosts
         try {
             Write-Host "  -> $u" -ForegroundColor DarkGray
-            Invoke-WebRequest -Uri $u -OutFile $OutFile -TimeoutSec $TimeoutSec -UseBasicParsing -Headers @{ "User-Agent" = "chengmen-installer/1.1" }
+            Invoke-SafeDownload -Url $u -OutFile $OutFile -AllowedHosts $hosts -AllowLocalHttp $allowLocal -TimeoutSec $TimeoutSec -MaxBytes 1048576
             $raw = [System.IO.File]::ReadAllText($OutFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
             $parsed = $raw | ConvertFrom-Json
             if (-not $parsed -or -not $parsed.version -or -not $parsed.asset -or -not $parsed.asset.url -or -not $parsed.asset.sha256) {
@@ -133,7 +222,8 @@ function Install-IntoDir(
     [string]$ReqHash,
     [string]$MirrorUrl,
     [bool]$ConfigureCodex,
-    [string]$PythonExe
+    [string]$PythonExe,
+    [string]$TargetTag = "default"
 ) {
     $DestDir = [System.IO.Path]::GetFullPath($DestDir)
     $DataDir = [System.IO.Path]::GetFullPath($DataDir)
@@ -162,7 +252,13 @@ function Install-IntoDir(
 
     Write-Host "      Installing to $DestDir ..." -ForegroundColor Green
     if ((Test-Path $DestDir) -and $OldVer) {
-        $BackupId = "v${OldVer}_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+        $BaseBackupId = "v${OldVer}_" + (Get-Date -Format "yyyyMMdd_HHmmss") + "_${TargetTag}"
+        $BackupId = $BaseBackupId
+        $bkIdx = 1
+        while (Test-Path -LiteralPath (Join-Path $DataDir ("updates\backups\" + $BackupId))) {
+            $BackupId = "${BaseBackupId}_${bkIdx}"
+            $bkIdx++
+        }
         $BackupDir = Join-Path $DataDir ("updates\backups\" + $BackupId)
         $BackupFilesDir = Join-Path $BackupDir "files"
         New-Item -ItemType Directory -Path $BackupFilesDir -Force | Out-Null
@@ -232,7 +328,7 @@ function Install-IntoDir(
                         "--data-dir",
                         $DataDir.Replace("\", "/"),
                         "--host-mode",
-                        "agent"
+                        "auto"
                     )
                 }
             }
@@ -352,7 +448,7 @@ New-Item -ItemType Directory -Path $TmpRoot -Force | Out-Null
 try {
     Write-Host "[2/5] Fetching release manifest..." -ForegroundColor Green
     $ManifestFile = Join-Path $TmpRoot "manifest.json"
-    $Manifest = Fetch-ValidManifest -Urls (Resolve-CandidateUrls $ManifestUrl $Mirror) -OutFile $ManifestFile -ManifestOriginUrl $ManifestUrl -TimeoutSec 15
+    $Manifest = Fetch-ValidManifest -Candidates (Resolve-CandidateUrls $ManifestUrl $Mirror) -OutFile $ManifestFile -ManifestOriginUrl $ManifestUrl -TimeoutSec 15
     $Ver = [string]$Manifest.version
     $AssetUrl = ([string]$Manifest.asset.url).Trim()
     $ExpectedSha = ([string]$Manifest.asset.sha256).Trim().ToLowerInvariant()
@@ -362,10 +458,15 @@ try {
     Write-Host "[3/5] Downloading release archive & verifying SHA-256..." -ForegroundColor Green
     $ZipFile = Join-Path $TmpRoot ("chengmen-paper-viewer-v$Ver.zip")
     $DownloadedUrl = $null
-    foreach ($u in (Resolve-CandidateUrls $AssetUrl $Mirror)) {
+    $mUriObj = $null
+    try { $mUriObj = [System.Uri]$ManifestUrl } catch {}
+    $AllowLocalAssetHttp = [bool]($mUriObj -and $mUriObj.Scheme -eq "http" -and ($mUriObj.Host -eq "127.0.0.1" -or $mUriObj.Host -eq "localhost"))
+    foreach ($c in (Resolve-CandidateUrls $AssetUrl $Mirror)) {
+        $u = [string]$c.Url
+        $hosts = [string[]]$c.AllowedHosts
         try {
             Write-Host "  -> $u" -ForegroundColor DarkGray
-            Invoke-WebRequest -Uri $u -OutFile $ZipFile -TimeoutSec 60 -UseBasicParsing -Headers @{ "User-Agent" = "chengmen-installer/1.1" }
+            Invoke-SafeDownload -Url $u -OutFile $ZipFile -AllowedHosts $hosts -AllowLocalHttp $AllowLocalAssetHttp -TimeoutSec 60 -MaxBytes 52428800
             $ActualSha = (Get-FileHash -LiteralPath $ZipFile -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualSha -eq $ExpectedSha) {
                 $DownloadedUrl = $u
@@ -388,13 +489,21 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipCheck = [System.IO.Compression.ZipFile]::OpenRead($ZipFile)
     try {
+        [long]$TotalUncompressed = 0
         foreach ($ent in $zipCheck.Entries) {
             $eName = $ent.FullName.Replace("\", "/")
+            if ($eName -eq "" -or $eName -eq "." -or $eName -eq "./") { continue }
             if ($eName.StartsWith("/") -or $eName.Contains(":") -or ($eName.Split("/") -contains "..")) {
                 throw "Zip-Slip path traversal detected in archive entry: $($ent.FullName)"
             }
+            $TotalUncompressed += [long]$ent.Length
+            if ($TotalUncompressed -gt 209715200) {
+                throw "Release archive exceeds maximum uncompressed size limit (200 MiB)."
+            }
             $dstCand = [System.IO.Path]::GetFullPath((Join-Path $UnpackDir $ent.FullName))
-            if (-not $dstCand.StartsWith($UnpackResolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $dstNorm = $dstCand.TrimEnd("\")
+            $rootNorm = $UnpackResolved.TrimEnd("\")
+            if ($dstNorm -ne $rootNorm -and (-not $dstCand.StartsWith($UnpackResolved, [System.StringComparison]::OrdinalIgnoreCase))) {
                 throw "Zip-Slip target escapes unpack directory: $($ent.FullName)"
             }
         }
@@ -428,11 +537,14 @@ try {
     $InstalledDirs = New-Object System.Collections.Generic.List[string]
 
     if ($InstallDir) {
+        if ($Target -eq "all") {
+            throw "Cannot combine -InstallDir with -Target all. Specify -Target antigravity or -Target codex."
+        }
         $isCodex = ($Target -eq "codex")
         Install-IntoDir -DestDir $InstallDir -DataDir $(if ($isCodex) { $CodexDataDir } else { $AgyDataDir }) `
             -SrcRoot $SrcRoot -NewRelSet $NewRelSet -Ver $Ver -ChannelName ([string]$Manifest.channel) `
             -ExpectedSha $ExpectedSha -DownloadedUrl $DownloadedUrl -ReqHash ([string]$Manifest.requirements_hash) `
-            -MirrorUrl $Mirror -ConfigureCodex $isCodex -PythonExe $PythonCmd
+            -MirrorUrl $Mirror -ConfigureCodex $isCodex -PythonExe $PythonCmd -TargetTag $(if ($isCodex) { "codex" } else { "antigravity" })
         $InstalledDirs.Add($InstallDir)
     } else {
         if ($Target -eq "antigravity" -or $Target -eq "all") {
@@ -440,7 +552,7 @@ try {
             Install-IntoDir -DestDir $agyDir -DataDir $AgyDataDir `
                 -SrcRoot $SrcRoot -NewRelSet $NewRelSet -Ver $Ver -ChannelName ([string]$Manifest.channel) `
                 -ExpectedSha $ExpectedSha -DownloadedUrl $DownloadedUrl -ReqHash ([string]$Manifest.requirements_hash) `
-                -MirrorUrl $Mirror -ConfigureCodex $false -PythonExe $PythonCmd
+                -MirrorUrl $Mirror -ConfigureCodex $false -PythonExe $PythonCmd -TargetTag "antigravity"
             $InstalledDirs.Add($agyDir)
         }
         if ($Target -eq "codex" -or $Target -eq "all") {
@@ -448,7 +560,7 @@ try {
             Install-IntoDir -DestDir $codexDir -DataDir $CodexDataDir `
                 -SrcRoot $SrcRoot -NewRelSet $NewRelSet -Ver $Ver -ChannelName ([string]$Manifest.channel) `
                 -ExpectedSha $ExpectedSha -DownloadedUrl $DownloadedUrl -ReqHash ([string]$Manifest.requirements_hash) `
-                -MirrorUrl $Mirror -ConfigureCodex $true -PythonExe $PythonCmd
+                -MirrorUrl $Mirror -ConfigureCodex $true -PythonExe $PythonCmd -TargetTag "codex"
             $InstalledDirs.Add($codexDir)
         }
     }
