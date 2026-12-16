@@ -682,6 +682,101 @@ def _infer_item_kind(it: dict) -> str:
     return ""
 
 
+_PARA_END_CHARS = frozenset(".?!:;)]}\u201d\"'\u3002\uff01\uff1f\uff1a\uff1b")
+
+
+def _find_anchor_line_in_block(
+    line_texts: list[str],
+    panc: str,
+    min_li: int = 0,
+) -> tuple[int, int] | None:
+    """Locate the first line index >= min_li where normalized anchor `panc` begins,
+    returning `(line_idx, local_offset_in_line)` while preserving cross-line hyphenation."""
+    if not line_texts or not panc or min_li >= len(line_texts):
+        return None
+    n_lines = len(line_texts)
+    tail_i = _norm("\n".join(line_texts[min_li:]))
+    if panc not in tail_i:
+        return None
+    for i in range(min_li, n_lines):
+        pos = tail_i.find(panc)
+        if pos < 0:
+            return None
+        tail_next = _norm("\n".join(line_texts[i + 1:])) if (i + 1) < n_lines else ""
+        delta = max(0, len(tail_i) - len(tail_next))
+        if pos < delta:
+            return (i, pos)
+        tail_i = tail_next
+    return None
+
+
+def _is_clean_paragraph_break(
+    lines: list[tuple[float, float, float, float, str, float]],
+    split_li: int,
+    local_pos: int,
+) -> bool:
+    """Return True when `split_li > 0` looks like a genuine paragraph/item start rather than
+    a mid-sentence wrapped continuation line."""
+    if split_li <= 0 or split_li >= len(lines) or local_pos > 64:
+        return False
+    prev_idx = split_li - 1
+    while prev_idx >= 0 and not lines[prev_idx][4].strip():
+        prev_idx -= 1
+    if prev_idx < 0:
+        return False
+    prev_raw = lines[prev_idx][4].rstrip()
+    if prev_raw.endswith(("-", "\u00ad")):
+        return False
+
+    blk_x1 = max(ln[2] for ln in lines)
+    prev_ends_cleanly = (
+        prev_raw[-1] in _PARA_END_CHARS
+        or lines[prev_idx][2] < blk_x1 - 24.0
+    )
+    if not prev_ends_cleanly:
+        return False
+
+    cur_raw = lines[split_li][4].lstrip()
+    if not cur_raw:
+        return False
+    if cur_raw[0].islower() and not (local_pos == 0 and prev_raw[-1] in _PARA_END_CHARS):
+        return False
+    return True
+
+
+def _is_clean_leading_split(
+    lines: list[tuple[float, float, float, float, str, float]],
+    split_li: int,
+    local_pos: int,
+    body_fs: float,
+    sec_heading_re: re.Pattern[str],
+) -> bool:
+    """Return True when lines[0:split_li] represent a genuine preceding paragraph/continuation
+    (not a section/standard heading or mid-sentence wrap) that should be split from lines[split_li:]."""
+    if not _is_clean_paragraph_break(lines, split_li, local_pos):
+        return False
+    pre_lines = lines[:split_li]
+    pre_txt = "\n".join(ln[4] for ln in pre_lines)
+    pre_ntxt = _norm(pre_txt)
+    if not pre_ntxt:
+        return False
+    w_sum = 0.0
+    c_sum = 0
+    for ln in pre_lines:
+        n_ch = len(ln[4].strip())
+        if n_ch > 0 and ln[5] > 0.0:
+            w_sum += ln[5] * n_ch
+            c_sum += n_ch
+    pre_fs = (w_sum / c_sum) if c_sum > 0 else 0.0
+    if len(pre_ntxt) <= 90 and (
+        pre_ntxt in _STANDARD_HEADINGS
+        or bool(sec_heading_re.match(pre_ntxt))
+        or (pre_fs > 0.0 and pre_fs >= body_fs + 0.45)
+    ):
+        return False
+    return True
+
+
 def build_regions(
     pdf_path: Path,
     pdf_mtime: float,
@@ -717,6 +812,8 @@ def build_regions(
             hrules_per_page: list[list[tuple[float, float, float]]] = []
             framed_boxes_per_page: list[list[tuple[float, float, float, float]]] = []
             words_by_page_bno: dict[tuple[int, int], list[tuple]] = {}
+            block_lines_by_page_bno: dict[tuple[int, int], list[tuple[float, float, float, float, str, float]]] = {}
+            next_synth_bno_per_page: list[int] = []
             body_fs_samples: list[float] = []
 
             for p_idx, page in enumerate(doc):
@@ -770,23 +867,43 @@ def build_regions(
 
                 dict_blks = page.get_text("dict").get("blocks", [])
                 fs_by_bbox: dict[tuple[float, float, float, float], float] = {}
+                lines_by_bbox: dict[tuple[float, float, float, float], list[tuple[float, float, float, float, str, float]]] = {}
                 for db in dict_blks:
                     if db.get("type") != 0:
                         continue
                     w_sum, c_sum = 0.0, 0
                     txt_parts: list[str] = []
+                    line_entries: list[tuple[float, float, float, float, str, float]] = []
                     for ln in db.get("lines", []):
+                        lw_sum, lc_sum = 0.0, 0
+                        l_parts: list[str] = []
                         for sp in ln.get("spans", []):
-                            st_txt = sp.get("text", "").strip()
+                            raw_sp = sp.get("text", "")
+                            l_parts.append(raw_sp)
+                            st_txt = raw_sp.strip()
                             if st_txt:
                                 n_ch = len(st_txt)
-                                w_sum += float(sp.get("size", 0.0)) * n_ch
+                                sp_fs = float(sp.get("size", 0.0))
+                                w_sum += sp_fs * n_ch
                                 c_sum += n_ch
+                                lw_sum += sp_fs * n_ch
+                                lc_sum += n_ch
                                 txt_parts.append(st_txt)
+                        lx0, ly0, lx1, ly1 = ln["bbox"]
+                        line_entries.append((
+                            float(lx0),
+                            float(ly0),
+                            float(lx1),
+                            float(ly1),
+                            "".join(l_parts),
+                            (lw_sum / lc_sum) if lc_sum > 0 else 0.0,
+                        ))
                     if c_sum > 0:
                         fs_val = w_sum / c_sum
                         bx0, by0, bx1, by1 = db["bbox"]
-                        fs_by_bbox[(round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1))] = fs_val
+                        bkey = (round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1))
+                        fs_by_bbox[bkey] = fs_val
+                        lines_by_bbox[bkey] = line_entries
                         if (
                             c_sum >= 120
                             and by0 >= ph * 0.08
@@ -810,8 +927,11 @@ def build_regions(
                                 body_fs_samples.append(fs_val)
 
                 blks = []
+                max_bno_on_page = -1
                 for b in page.get_text("blocks"):
                     x0, y0, x1, y1, txt, bno, btype = b
+                    if int(bno) > max_bno_on_page:
+                        max_bno_on_page = int(bno)
                     if btype != 0:
                         continue
                     if _is_margin_line_number(x0, x1, txt, pw, body_left_x):
@@ -823,17 +943,36 @@ def build_regions(
                     ntxt = _norm(txt)
                     if not ntxt:
                         continue
-                    bfs = fs_by_bbox.get((round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)), 0.0)
+                    bkey = (round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1))
+                    bfs = fs_by_bbox.get(bkey, 0.0)
+                    blines = lines_by_bbox.get(bkey)
+                    if blines is None:
+                        for (dx0, dy0, dx1, dy1), cand_lines in lines_by_bbox.items():
+                            if (
+                                abs(dx0 - x0) <= 0.6
+                                and abs(dy0 - y0) <= 0.6
+                                and abs(dx1 - x1) <= 0.6
+                                and abs(dy1 - y1) <= 0.6
+                            ):
+                                blines = cand_lines
+                                if bfs == 0.0:
+                                    bfs = fs_by_bbox.get((dx0, dy0, dx1, dy1), 0.0)
+                                break
+                    if blines is not None:
+                        block_lines_by_page_bno[(p_idx, int(bno))] = blines
                     blks.append((x0, y0, x1, y1, txt, ntxt, int(bno), bfs))
                 raw_blocks_per_page.append(blks)
 
                 for w in page_words:
                     wx0, wy0, wx1, wy1, wstr, bno, lno, wno = w
+                    if int(bno) > max_bno_on_page:
+                        max_bno_on_page = int(bno)
                     if _is_margin_line_number(wx0, wx1, str(wstr), pw, body_left_x):
                         continue
                     words_by_page_bno.setdefault((p_idx, int(bno)), []).append(
                         (p_idx, float(wx0), float(wy0), float(wx1), float(wy1), str(wstr), int(bno), int(lno), int(wno))
                     )
+                next_synth_bno_per_page.append(max_bno_on_page + 1)
 
             if body_fs_samples:
                 body_fs_samples.sort()
@@ -1132,13 +1271,15 @@ def build_regions(
                 if len(b[5]) <= 24 and ref_heading_re.match(b[5])
             }
 
-            # Global two-tier monotonic anchor assignment:
+            # Global two-tier monotonic anchor assignment with line-accurate splitting of
+            # merged PDF prose blocks (e.g. adjacent \noindent paragraphs or cross-page
+            # continuations merged by PyMuPDF into a single text block):
             #   Tier 0: exact block prefix (`ntxt.startswith(panc)`)
             #   Tier 1: near-start match (`0 < pos <= 64`, e.g. inline section/paragraph heading prefix)
             #   Tier 2: deep mid-block substring (`len(panc) >= 12`, `pos > 64`), only used when an item
             #           has no Tier 0/1 match anywhere — preventing mid-paragraph echoes (such as a phrase
             #           in Abstract repeating an Introduction paragraph opener) from hijacking earlier blocks.
-            block_start_item: dict[int, str] = {}
+            block_line_items: dict[int, dict[int, str]] = {}
             prose_page_hints: dict[str, int] = {
                 it["id"]: int(it.get("page", 0) or 0) for it in prose_items
             }
@@ -1166,18 +1307,49 @@ def build_regions(
                                 t2.append((2, pos, k))
                 return t01, t2
 
+            def _find_valid_line_match(
+                k: int,
+                panc: str,
+                min_li: int = 0,
+                max_local_pos: int = 64,
+                require_para_break: bool = False,
+            ) -> tuple[int, int] | None:
+                p_i, blk = prose_stream[k]
+                blines = block_lines_by_page_bno.get((p_i, blk[6]))
+                if not blines:
+                    return None
+                ltexts = [ln[4] for ln in blines]
+                search_li = min_li
+                while search_li < len(ltexts):
+                    hit = _find_anchor_line_in_block(ltexts, panc, search_li)
+                    if hit is None:
+                        return None
+                    li, local_pos = hit
+                    if local_pos <= max_local_pos:
+                        if li == 0 or (
+                            _is_clean_paragraph_break(blines, li, local_pos)
+                            if require_para_break
+                            else not (
+                                next((lt.rstrip() for lt in reversed(ltexts[:li]) if lt.strip()), "")
+                                .endswith(("-", "\u00ad"))
+                            )
+                        ):
+                            return (li, local_pos)
+                    search_li = li + 1
+                return None
+
             cand_cache: dict[str, tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]] = {
                 pid: _scan_anchor_candidates(panc) for pid, panc in ordered_prose
             }
-            assigned_k_by_pid: dict[str, int] = {}
+            assigned_loc_by_pid: dict[str, tuple[int, int]] = {}
             cursor_k = (title_start_idx + 1) if title_start_idx is not None else 0
 
             # Pass 1: monotonically place all items with Tier 0/1 matches first
-            for pid, _ in ordered_prose:
+            for pid, panc in ordered_prose:
                 t01, _ = cand_cache[pid]
                 if not t01:
                     continue
-                avail = [c for c in t01 if c[2] not in block_start_item]
+                avail = [c for c in t01 if c[2] not in block_line_items]
                 if not avail:
                     continue
                 after = [c for c in avail if c[2] >= cursor_k]
@@ -1185,43 +1357,152 @@ def build_regions(
                 t0_pool = [c for c in pool if c[0] == 0]
                 best = min(t0_pool, key=lambda c: c[2]) if t0_pool else min(pool, key=lambda c: (c[1], c[2]))
                 best_k = best[2]
-                block_start_item[best_k] = pid
-                assigned_k_by_pid[pid] = best_k
+                best_li = 0
+                if best[0] > 0:
+                    m = _find_valid_line_match(best_k, panc, 0)
+                    if m is not None and m[0] > 0:
+                        p_i, blk = prose_stream[best_k]
+                        blines = block_lines_by_page_bno.get((p_i, blk[6]), [])
+                        if _is_clean_leading_split(blines, m[0], m[1], body_fs, sec_heading_re):
+                            best_li = m[0]
+                block_line_items.setdefault(best_k, {})[best_li] = pid
+                assigned_loc_by_pid[pid] = (best_k, best_li)
                 if best_k >= cursor_k and (best[0] == 0 or (best_k - cursor_k) <= 25):
                     cursor_k = best_k + 1
 
-            # Pass 2: place remaining Tier-2-only items inside the window of neighboring placed items
-            for idx_p, (pid, _) in enumerate(ordered_prose):
-                if pid in assigned_k_by_pid:
+            # Pass 2: place remaining items inside the monotonic window of neighboring placed items,
+            # allowing line-level splits inside merged blocks (both shared blocks and leading continuations)
+            for idx_p, (pid, panc) in enumerate(ordered_prose):
+                if pid in assigned_loc_by_pid:
                     continue
-                _, t2 = cand_cache[pid]
-                if not t2:
+                t01, t2 = cand_cache[pid]
+                all_cands = t01 + t2
+                if not all_cands:
                     continue
                 lo_k = (title_start_idx + 1) if title_start_idx is not None else 0
+                lo_li = 0
+                prev_pid_found: str | None = None
                 for j in range(idx_p - 1, -1, -1):
                     prev_pid = ordered_prose[j][0]
-                    if prev_pid in assigned_k_by_pid:
-                        lo_k = assigned_k_by_pid[prev_pid] + 1
+                    if prev_pid in assigned_loc_by_pid:
+                        pk, pli = assigned_loc_by_pid[prev_pid]
+                        lo_k, lo_li = pk, pli + 1
+                        prev_pid_found = prev_pid
                         break
                 hi_k = len(prose_stream)
+                hi_li = 0
                 for j in range(idx_p + 1, len(ordered_prose)):
                     next_pid = ordered_prose[j][0]
-                    if next_pid in assigned_k_by_pid:
-                        hi_k = assigned_k_by_pid[next_pid]
+                    if next_pid in assigned_loc_by_pid:
+                        nk, nli = assigned_loc_by_pid[next_pid]
+                        hi_k, hi_li = nk, nli
                         break
-                avail = [c for c in t2 if c[2] not in block_start_item]
-                in_window = [c for c in avail if lo_k <= c[2] < hi_k]
+
+                resolved: list[tuple[int, int, int, bool]] = []  # (k, li, local_pos, is_split)
+                for _tier, pos, k in all_cands:
+                    if k < lo_k:
+                        continue
+                    min_li = lo_li if k == lo_k else 0
+                    existing_lines = block_line_items.get(k)
+                    p_i, blk = prose_stream[k]
+                    blines = block_lines_by_page_bno.get((p_i, blk[6]))
+                    if existing_lines:
+                        if not blines:
+                            continue
+                        m = _find_valid_line_match(k, panc, min_li, require_para_break=True)
+                        if m is not None and m[0] not in existing_lines:
+                            resolved.append((k, m[0], m[1], True))
+                    else:
+                        m = _find_valid_line_match(k, panc, min_li) if blines else None
+                        if (
+                            m is not None
+                            and m[0] > 0
+                            and blines is not None
+                            and _is_clean_leading_split(blines, m[0], m[1], body_fs, sec_heading_re)
+                        ):
+                            resolved.append((k, m[0], m[1], True))
+                        elif min_li == 0:
+                            resolved.append((k, 0, pos, False))
+
+                in_window = [c for c in resolved if (c[0], c[1]) < (hi_k, hi_li)]
                 if not in_window:
                     hint_pg = prose_page_hints.get(pid, 0)
+                    lo_on_p0 = (lo_k < len(prose_stream) and prose_stream[lo_k][0] == 0)
                     in_window = [
-                        c for c in avail
-                        if c[2] >= lo_k and not (hint_pg >= 2 and prose_stream[c[2]][0] == 0)
+                        c for c in resolved
+                        if not (
+                            hint_pg >= 2
+                            and prose_stream[c[0]][0] == 0
+                            and not (
+                                c[3]
+                                and c[2] <= 16
+                                and lo_on_p0
+                                and prev_pid_found not in (None, "Abstract")
+                            )
+                        )
                     ]
                 if in_window:
-                    best = min(in_window, key=lambda c: (c[2], c[1]))
-                    best_k = best[2]
-                    block_start_item[best_k] = pid
-                    assigned_k_by_pid[pid] = best_k
+                    best = min(in_window, key=lambda c: (c[0], c[1], c[2]))
+                    best_k, best_li = best[0], best[1]
+                    block_line_items.setdefault(best_k, {})[best_li] = pid
+                    assigned_loc_by_pid[pid] = (best_k, best_li)
+
+            # Materialize line-level splits into prose_stream, block_start_item, and words_by_page_bno
+            split_prose_stream: list[tuple[int, tuple[float, float, float, float, str, str, int, float]]] = []
+            block_start_item: dict[int, str] = {}
+            new_title_start_idx: int | None = None
+            new_ref_indices: set[int] = set()
+            for k, (p_idx, b) in enumerate(prose_stream):
+                line_map = block_line_items.get(k)
+                split_lines = sorted(li for li in line_map if li > 0) if line_map else []
+                blines = block_lines_by_page_bno.get((p_idx, b[6]))
+                if not split_lines or not blines:
+                    nk = len(split_prose_stream)
+                    split_prose_stream.append((p_idx, b))
+                    if k == title_start_idx:
+                        new_title_start_idx = nk
+                    if k in ref_indices:
+                        new_ref_indices.add(nk)
+                    if line_map and 0 in line_map:
+                        block_start_item[nk] = line_map[0]
+                    continue
+
+                bounds = [0] + [li for li in split_lines if li < len(blines)] + [len(blines)]
+                orig_words = words_by_page_bno.get((p_idx, b[6]), [])
+                for seg_start, seg_end in zip(bounds[:-1], bounds[1:]):
+                    seg_lines = blines[seg_start:seg_end]
+                    if not seg_lines:
+                        continue
+                    sx0 = min(ln[0] for ln in seg_lines)
+                    sy0 = min(ln[1] for ln in seg_lines)
+                    sx1 = max(ln[2] for ln in seg_lines)
+                    sy1 = max(ln[3] for ln in seg_lines)
+                    stxt = "\n".join(ln[4] for ln in seg_lines)
+                    sntxt = _norm(stxt)
+                    sw_sum, sc_sum = 0.0, 0
+                    for ln in seg_lines:
+                        n_ch = len(ln[4].strip())
+                        if n_ch > 0 and ln[5] > 0.0:
+                            sw_sum += ln[5] * n_ch
+                            sc_sum += n_ch
+                    sfs = (sw_sum / sc_sum) if sc_sum > 0 else b[7]
+                    sub_bno = next_synth_bno_per_page[p_idx]
+                    next_synth_bno_per_page[p_idx] += 1
+                    sub_words = [
+                        (w[0], w[1], w[2], w[3], w[4], w[5], sub_bno, w[7], w[8])
+                        for w in orig_words
+                        if seg_start <= w[7] < seg_end
+                    ]
+                    if sub_words:
+                        words_by_page_bno[(p_idx, sub_bno)] = sub_words
+                    nk = len(split_prose_stream)
+                    split_prose_stream.append((p_idx, (sx0, sy0, sx1, sy1, stxt, sntxt, sub_bno, sfs)))
+                    if line_map and seg_start in line_map:
+                        block_start_item[nk] = line_map[seg_start]
+
+            prose_stream = split_prose_stream
+            title_start_idx = new_title_start_idx
+            ref_indices = new_ref_indices
 
             for k, (p_idx, b) in enumerate(prose_stream):
                 ntxt = b[5]
@@ -1279,23 +1560,47 @@ def build_regions(
                         ],
                     })
 
+            prose_reg_rows: list[list[Any]] = []
+            pad_x, pad_y = 4.0, 2.5
             for (pid, p_idx), rlist in item_page_rects.items():
                 pw, ph = page_dims[p_idx]
                 merged = _merge_rects_by_column(rlist, pw)
                 for x0, y0, x1, y1 in merged:
-                    pad_x, pad_y = 4.0, 2.5
                     col_rank = 0 if (x0 < pw * 0.35 and x1 > pw * 0.65) else (1 if (x0 + x1) / 2.0 < pw / 2.0 else 2)
-                    regions.append({
-                        "id": pid,
-                        "page": p_idx + 1,
-                        "col": col_rank,
-                        "rect": [
-                            round(max(0.0, (x0 - pad_x) / pw), 4),
-                            round(max(0.0, (y0 - pad_y) / ph), 4),
-                            round(min(1.0, (x1 + pad_x) / pw), 4),
-                            round(min(1.0, (y1 + pad_y) / ph), 4),
-                        ],
-                    })
+                    prose_reg_rows.append([pid, p_idx, col_rank, x0, y0, x1, y1, y0 - pad_y, y1 + pad_y])
+
+            # Prevent pad_y from creating overlap between vertically non-overlapping adjacent paragraphs in the same column
+            by_page_col: dict[tuple[int, int], list[list[Any]]] = {}
+            for row in prose_reg_rows:
+                by_page_col.setdefault((row[1], row[2]), []).append(row)
+            for grp in by_page_col.values():
+                grp.sort(key=lambda r: (r[4], r[6]))
+                for idx_g in range(len(grp) - 1):
+                    prev_r = grp[idx_g]
+                    cur_r = grp[idx_g + 1]
+                    if (
+                        prev_r[0] != cur_r[0]
+                        and prev_r[6] <= cur_r[4]
+                        and min(prev_r[5], cur_r[5]) > max(prev_r[3], cur_r[3])
+                        and prev_r[8] > cur_r[7]
+                    ):
+                        mid_y = (prev_r[6] + cur_r[4]) / 2.0
+                        prev_r[8] = mid_y
+                        cur_r[7] = mid_y
+
+            for pid, p_idx, col_rank, x0, _y0, x1, _y1, py0, py1 in prose_reg_rows:
+                pw, ph = page_dims[p_idx]
+                regions.append({
+                    "id": pid,
+                    "page": p_idx + 1,
+                    "col": col_rank,
+                    "rect": [
+                        round(max(0.0, (x0 - pad_x) / pw), 4),
+                        round(max(0.0, py0 / ph), 4),
+                        round(min(1.0, (x1 + pad_x) / pw), 4),
+                        round(min(1.0, py1 / ph), 4),
+                    ],
+                })
 
             regions.sort(key=lambda r: (r["page"], r["col"], r["rect"][1], r["rect"][0]))
             for r in regions:

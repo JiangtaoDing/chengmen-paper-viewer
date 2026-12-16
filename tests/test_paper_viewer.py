@@ -3723,6 +3723,229 @@ class TestRegionMatchingAndSynctexSync(unittest.TestCase):
         self.assertEqual(len(sents["1-P1"]["en_sents"]), 2)
         self.assertEqual(len(sents["1-P4"]["en_sents"]), 2)
 
+    def test_merged_noindent_blocks_split_same_page_and_cross_page_continuation(self):
+        """Regression test for two-column LaTeX PDFs where PyMuPDF merges adjacent \\noindent
+        paragraphs (same-page and cross-page continuations) into a single text block."""
+        pdf_path = self.tmp / "merged_noindent.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 90), "Auditable Input Authority in Verifiable Learning", fontsize=15)
+        p1.insert_text((54, 155), "Abstract", fontsize=11)
+        p1.insert_textbox(
+            pymupdf.Rect(54, 175, 294, 380),
+            "Verifiable federated learning protocols check server arithmetic via cryptographic proofs. "
+            "We analyze input-selection authority and build an enclaveless certification stack.",
+            fontsize=9.5,
+        )
+        # Page 1 right column: ONE merged block containing 1-P3 followed immediately by the first lines of 1-P4
+        p1_right_text = (
+            "Unfortunately, prior work leaves this input-authority gap both unexamined and unclosed. "
+            "On the attack side, rule-violating server attacks tamper with aggregated weights, which proofs reject. "
+            "Two questions therefore remain open in commodity deployments.\n"
+            "This work. Our core insight is that cryptographic proofs protect federated training only when who decides inputs is separated from"
+        )
+        p1.insert_textbox(pymupdf.Rect(318, 460, 558, 700), p1_right_text, fontsize=9.5)
+
+        p2 = doc.new_page(width=612, height=792)
+        # Page 2 left column: ONE merged block containing 1-P4 continuation + 1-P6 bullet + 1-P8 bullet
+        p2_left_text = (
+            "who runs aggregation. To answer both questions, we exploit this gap and build AuthGate. "
+            "Our contributions are threefold:\n"
+            "\u2022 Input-Authority Formalization and Native Exploits. We formalize the two-tier gap in Section 2 "
+            "and craft proof-compliant attacks across both channels without forging any proof.\n"
+            "\u2022 Formal Attack-Defense Limits. We prove tight bounds in Section 5 on oversampling tail picking "
+            "and dropout-inflation trade-offs under bounded churn."
+        )
+        p2.insert_textbox(pymupdf.Rect(54, 85, 294, 480), p2_left_text, fontsize=9.5)
+        p2.insert_text((54, 520), "2. System Model", fontsize=11)
+        p2.insert_textbox(
+            pymupdf.Rect(54, 540, 294, 650),
+            "We position our threat model against deployed verifiable aggregation families.",
+            fontsize=9.5,
+        )
+        doc.save(str(pdf_path))
+        doc.close()
+
+        # Verify PyMuPDF actually merged the adjacent paragraphs into single blocks
+        verify_doc = pymupdf.open(str(pdf_path))
+        try:
+            p1_merged = [
+                b for b in verify_doc[0].get_text("blocks")
+                if "unfortunately, prior work" in b[4].lower() and "this work. our core insight" in b[4].lower()
+            ]
+            p2_merged = [
+                b for b in verify_doc[1].get_text("blocks")
+                if "who runs aggregation" in b[4].lower()
+                and "input-authority formalization" in b[4].lower()
+                and "formal attack-defense limits" in b[4].lower()
+            ]
+            self.assertEqual(len(p1_merged), 1, "Expected PyMuPDF to merge 1-P3 and 1-P4 into one block on page 1")
+            self.assertEqual(len(p2_merged), 1, "Expected PyMuPDF to merge 1-P4 cont, 1-P6, and 1-P8 into one block on page 2")
+        finally:
+            verify_doc.close()
+
+        items = [
+            {"id": "Title", "page": 1, "anchor": "Auditable Input Authority in Verifiable Learning", "zh": "标题。"},
+            {"id": "Abstract", "page": 1, "anchor": "Verifiable federated learning protocols check", "zh": "摘要一。摘要二。"},
+            {"id": "1-P3", "page": 1, "anchor": "Unfortunately, prior work leaves this input-authority gap", "zh": "现有工作局限一。现有工作局限二。现有工作局限三。"},
+            # Deliberately stale page=2 hint while 1-P4 starts at the bottom of page 1
+            {"id": "1-P4", "page": 2, "anchor": "This work. Our core insight is that cryptographic proofs", "zh": "本文核心洞察。本文回答两个问题。本文贡献有三。"},
+            {"id": "1-P6", "page": 2, "anchor": "Input-Authority Formalization and Native Exploits.", "zh": "贡献一：输入权限形式化与原生攻击。"},
+            {"id": "1-P8", "page": 2, "anchor": "Formal Attack-Defense Limits.", "zh": "贡献二：形式化攻防界限。"},
+            {"id": "2-P1", "page": 2, "anchor": "We position our threat model against deployed", "zh": "系统模型概述。"},
+        ]
+        paper_viewer._region_cache.clear()
+        st = pdf_path.stat()
+        regions, sents = paper_viewer.build_regions(pdf_path, st.st_mtime, 1.0, items)
+
+        by_id: dict[str, list[dict]] = {}
+        for r in regions:
+            by_id.setdefault(r["id"], []).append(r)
+
+        for expected_id in ("Title", "Abstract", "1-P3", "1-P4", "1-P6", "1-P8", "2-P1"):
+            self.assertIn(expected_id, by_id, f"Missing matched region for {expected_id}: {regions}")
+
+        # Page 1: 1-P3 and 1-P4 must be distinct, strictly ordered, non-overlapping regions
+        p1_p3 = [r for r in by_id["1-P3"] if r["page"] == 1]
+        p1_p4 = [r for r in by_id["1-P4"] if r["page"] == 1]
+        self.assertEqual(len(p1_p3), 1)
+        self.assertEqual(len(p1_p4), 1)
+        self.assertLessEqual(p1_p3[0]["rect"][3], p1_p4[0]["rect"][1], f"1-P3 and 1-P4 overlap on p1: {p1_p3} vs {p1_p4}")
+        self.assertFalse([r for r in by_id["1-P3"] if r["page"] == 2], "1-P3 must not spill onto page 2")
+
+        # Page 2: 1-P4 continuation, 1-P6, and 1-P8 must be distinct, ordered, non-overlapping regions
+        p2_p4 = [r for r in by_id["1-P4"] if r["page"] == 2]
+        p2_p6 = [r for r in by_id["1-P6"] if r["page"] == 2]
+        p2_p8 = [r for r in by_id["1-P8"] if r["page"] == 2]
+        self.assertEqual(len(p2_p4), 1, f"1-P4 must carry its cross-page continuation onto page 2: {by_id['1-P4']}")
+        self.assertEqual(len(p2_p6), 1)
+        self.assertEqual(len(p2_p8), 1)
+        self.assertLessEqual(p2_p4[0]["rect"][3], p2_p6[0]["rect"][1], f"p2 1-P4 overlaps 1-P6: {p2_p4} vs {p2_p6}")
+        self.assertLessEqual(p2_p6[0]["rect"][3], p2_p8[0]["rect"][1], f"p2 1-P6 overlaps 1-P8: {p2_p6} vs {p2_p8}")
+
+        # Sentence-level isolation: words must be partitioned per split sub-block
+        p3_txt = " ".join(s["text"] for s in sents["1-P3"]["en_sents"]).lower()
+        p4_txt = " ".join(s["text"] for s in sents["1-P4"]["en_sents"]).lower()
+        p6_txt = " ".join(s["text"] for s in sents["1-P6"]["en_sents"]).lower()
+        p8_txt = " ".join(s["text"] for s in sents["1-P8"]["en_sents"]).lower()
+        self.assertNotIn("this work", p3_txt)
+        self.assertIn("this work", p4_txt)
+        self.assertIn("who runs aggregation", p4_txt)
+        self.assertNotIn("input-authority formalization", p4_txt)
+        self.assertIn("input-authority formalization", p6_txt)
+        self.assertNotIn("formal attack-defense limits", p6_txt)
+        self.assertIn("formal attack-defense limits", p8_txt)
+        p4_sent_pages = {rr["page"] for s in sents["1-P4"]["en_sents"] for rr in s["rects"]}
+        self.assertEqual(p4_sent_pages, {1, 2}, f"1-P4 sentences must span pages 1 and 2: {p4_sent_pages}")
+
+    def test_merged_block_with_short_first_paragraph_and_hyphenated_anchor(self):
+        """Merged block where para 1 is <64 chars (so para 2 falls in Tier 1) and para 2 wraps with a hyphen."""
+        pdf_path = self.tmp / "short_first_hyphen.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 90), "Short Merged Paragraph Study", fontsize=15)
+        merged_txt = (
+            "Each round runs two stages.\n"
+            "\u2022 Reference and aggregation. The server derives a ref-\n"
+            "erence update from root data and combines delivered vectors."
+        )
+        p1.insert_textbox(pymupdf.Rect(54, 160, 294, 340), merged_txt, fontsize=9.5)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        items = [
+            {"id": "Title", "page": 1, "anchor": "Short Merged Paragraph Study", "zh": "标题。"},
+            {"id": "2.1-P1", "page": 1, "anchor": "Each round runs two stages.", "zh": "每轮包含两阶段。"},
+            {"id": "2.1-P2", "page": 1, "anchor": "Reference and aggregation. The server derives a reference update", "zh": "参考与聚合阶段。"},
+        ]
+        paper_viewer._region_cache.clear()
+        st = pdf_path.stat()
+        regions, sents = paper_viewer.build_regions(pdf_path, st.st_mtime, 1.0, items)
+
+        p1_reg = [r for r in regions if r["id"] == "2.1-P1"]
+        p2_reg = [r for r in regions if r["id"] == "2.1-P2"]
+        self.assertEqual(len(p1_reg), 1)
+        self.assertEqual(len(p2_reg), 1)
+        self.assertLessEqual(p1_reg[0]["rect"][3], p2_reg[0]["rect"][1])
+        self.assertNotIn("reference and aggregation", " ".join(s["text"] for s in sents["2.1-P1"]["en_sents"]).lower())
+        self.assertIn("reference update", " ".join(s["text"] for s in sents["2.1-P2"]["en_sents"]).lower())
+
+    def test_merged_block_preserves_heading_float_references_and_resists_echo(self):
+        """Splitting must keep merged headings attached, ignore mid-paragraph echoes, and preserve floats/References."""
+        pdf_path = self.tmp / "heading_echo_float.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 90), "Preserving Headings and Floats Under Block Splits", fontsize=15)
+        p1.insert_textbox(
+            pymupdf.Rect(54, 150, 294, 340),
+            "Abstract\n"
+            "We study verification limits in distributed optimization. "
+            "Specifically, post-hoc roster monitors cannot detect pure reference steering in practice.",
+            fontsize=9.5,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(318, 120, 558, 220),
+            "Figure 1: Architecture overview of the proposed verification gate.",
+            fontsize=9.0,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(318, 260, 558, 520),
+            "2. Related Work\n"
+            "We position our defense against concrete verifiable learning systems across three axes.\n"
+            "\u2022 Post-hoc roster monitors. Statistical monitors inspect only signed committee logs and miss reference edits.",
+            fontsize=9.5,
+        )
+        p1.insert_text((318, 560), "References", fontsize=11)
+        p1.insert_textbox(
+            pymupdf.Rect(318, 580, 558, 660),
+            "[1] A. Author. Verifiable federated learning systems. In CCS, 2025.",
+            fontsize=8.5,
+        )
+        doc.save(str(pdf_path))
+        doc.close()
+
+        items = [
+            {"id": "Title", "page": 1, "anchor": "Preserving Headings and Floats Under Block Splits", "zh": "标题。"},
+            {"id": "Abstract", "page": 1, "anchor": "We study verification limits in distributed optimization.", "zh": "摘要一。摘要二。"},
+            {"id": "Fig1", "page": 1, "anchor": "Figure 1:", "zh": "图一：架构总览。"},
+            {"id": "2-P1", "page": 1, "anchor": "We position our defense against concrete verifiable", "zh": "相关工作总览。"},
+            {"id": "2-P2", "page": 1, "anchor": "Post-hoc roster monitors.", "zh": "事后名册监控的局限。"},
+        ]
+        paper_viewer._region_cache.clear()
+        st = pdf_path.stat()
+        regions, sents = paper_viewer.build_regions(pdf_path, st.st_mtime, 1.0, items)
+
+        by_id = {r["id"]: r for r in regions}
+        for expected_id in ("Title", "Abstract", "Fig1", "2-P1", "2-P2"):
+            self.assertIn(expected_id, by_id, f"Missing {expected_id}: {regions}")
+
+        # 2-P2 must match in right column (x0 > 0.45), NOT hijack the echo inside Abstract (left column)
+        self.assertGreater(by_id["2-P2"]["rect"][0], 0.45, f"2-P2 hijacked left-column Abstract echo: {by_id['2-P2']}")
+        self.assertLess(by_id["Abstract"]["rect"][2], 0.52)
+        self.assertLessEqual(by_id["2-P1"]["rect"][3], by_id["2-P2"]["rect"][1])
+        # References must not be absorbed into 2-P2
+        self.assertNotIn("verifiable federated learning systems", " ".join(s["text"] for s in sents["2-P2"]["en_sents"]).lower())
+
+    def test_find_anchor_line_in_block_hyphenation_and_local_offsets(self):
+        lines = [
+            "First paragraph ends cleanly.",
+            "\u2022 Reference and aggregation. The server derives a ref-",
+            "erence update from root data.",
+            "",
+            "Formal attack-defense limits. We prove tight bounds.",
+        ]
+        self.assertEqual(
+            paper_viewer._find_anchor_line_in_block(lines, "reference and aggregation. the server derives a reference update"),
+            (1, 2),
+        )
+        self.assertEqual(
+            paper_viewer._find_anchor_line_in_block(lines, "formal attack-defense limits."),
+            (4, 0),
+        )
+        self.assertIsNone(
+            paper_viewer._find_anchor_line_in_block(lines, "first paragraph", min_li=1),
+        )
+
     def test_viewer_html_double_click_syncs_zh_and_passes_node_check(self):
         html = paper_viewer.render_viewer_html(mode="mcp-app")
         self.assertIn("function syncPdfHitToZh(", html)
