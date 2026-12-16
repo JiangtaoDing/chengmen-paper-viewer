@@ -1,6 +1,6 @@
 {
   "name": "chengmen-paper-viewer",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Live bilingual vector-SVG LaTeX paper viewer, paragraph lock guard, companion alignment validator, and local/LAN collaborative IDE for Antigravity, OpenAI Codex, and Claude Code.",
   "author": {
     "name": "Jiangtao Ding",

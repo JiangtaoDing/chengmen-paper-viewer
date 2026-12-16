@@ -4,9 +4,10 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -2086,6 +2087,263 @@ test('v1.1.1 security & resilience: RBAC open_browser/diff/venue confinement, ex
       await srv.close();
     }
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.2 sidecar live HTTP: Antigravity gateway/plugin Host & Origin compatibility + DNS-rebinding defense', async () => {
+  const sidecarPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'sidecars', 'paper_viewer', 'server.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'chengmen_sidecar_v112_'));
+
+  const reservePort = async () => {
+    const probeSrv = createServer();
+    try {
+      await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+      return probeSrv.address().port;
+    } finally {
+      await new Promise((r) => probeSrv.close(r));
+    }
+  };
+
+  const stopChildCleanly = async (child) => {
+    if (!child || child.exitCode !== null) return;
+    const exitP = once(child, 'exit').catch(() => {});
+    try { child.kill(); } catch {}
+    await Promise.race([exitP, new Promise((r) => setTimeout(r, 2500))]);
+    if (child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+      await Promise.race([exitP, new Promise((r) => setTimeout(r, 1000))]);
+    }
+  };
+
+  const rawReq = (port, method, path, headers = {}, bodyStr = null, { setHost = true } = {}) => new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      { host: '127.0.0.1', port, method, path, headers, agent: false, setHost, timeout: 5000 },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolveReq({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf-8') }));
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('HTTP request timed out')));
+    req.on('error', rejectReq);
+    if (bodyStr !== null) req.write(bodyStr);
+    req.end();
+  });
+
+  const waitReady = async (port) => {
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await rawReq(port, 'GET', '/healthz', { Host: `127.0.0.1:${port}` });
+        if (r.status === 200) return true;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  };
+
+  let child1 = null;
+  let child2 = null;
+  try {
+    // --- Sub-case A: UI_TOKEN configured (normal Antigravity host) ---
+    const scPort = await reservePort();
+    const altPort = scPort > 60000 ? scPort - 111 : scPort + 111;
+    const uiTok = 'v112_test_ui_token_secret';
+    child1 = spawn(process.execPath, [sidecarPath], {
+      env: {
+        ...process.env,
+        ANTIGRAVITY_SIDECAR_WEB_PORT: String(scPort),
+        ANTIGRAVITY_SIDECAR_UI_TOKEN: uiTok,
+        PLUGIN_DATA: join(tmp, 'data1'),
+      },
+      stdio: 'ignore',
+    });
+    assert.equal(await waitReady(scPort), true, 'Sidecar server (with UI_TOKEN) failed to start');
+
+    // 1. Antigravity gateway proxy with different loopback port, plugin:// host, *.localhost & remote host w/ UI_TOKEN
+    for (const h of [
+      `127.0.0.1:${altPort}`,
+      `localhost:${altPort}`,
+      `[::1]:${altPort}`,
+      `[::ffff:127.0.0.1]:${altPort}`,
+      'chengmen-paper-viewer',
+      'chengmen-paper-viewer.paper_viewer',
+      `chengmen-paper-viewer.localhost:${altPort}`,
+      'paper_viewer.chengmen-paper-viewer',
+    ]) {
+      const r = await rawReq(scPort, 'GET', '/healthz', { Host: h });
+      assert.equal(r.status, 200, `Expected 200 for Antigravity/loopback Host=${h}, got ${r.status}: ${r.body}`);
+    }
+    const rRemoteTok = await rawReq(scPort, 'GET', `/healthz?token=${uiTok}`, { Host: 'remote-ide.example.com' });
+    assert.equal(rRemoteTok.status, 200, 'Authenticated remote Antigravity gateway must be allowed');
+
+    // 2. Missing, malformed & DNS-rebinding Host headers WITHOUT valid token MUST be rejected
+    const rNoHost = await rawReq(scPort, 'GET', '/healthz', {}, null, { setHost: false });
+    assert.ok(rNoHost.status === 400 || rNoHost.status === 403, `Missing Host must be rejected (got ${rNoHost.status})`);
+    for (const badHost of [
+      '   ',
+      `evil.com:${scPort}`,
+      `chengmen-paper-viewer.evil.com:${scPort}`,
+      `127.0.0.1.nip.io:${scPort}`,
+      `localhost.attacker.org:${scPort}`,
+      '127.0.0.1@evil.com',
+      '127.0.0.1:99999',
+      '127.0.0.1:0',
+      `::1:${scPort}`,
+      `[localhost]:${scPort}`,
+      `.localhost:${scPort}`,
+      `evil.local:${scPort}`,
+      `attacker:${scPort}`,
+    ]) {
+      const r = await rawReq(scPort, 'GET', '/healthz', { Host: badHost }, null, { setHost: false });
+      assert.equal(r.status, 403, `Bad/DNS-rebinding Host=${JSON.stringify(badHost)} must be blocked with 403 (got ${r.status})`);
+    }
+
+    // 3. Static /preload.js loads even behind a remote gateway Host
+    const rPreload = await rawReq(scPort, 'GET', '/preload.js', { Host: 'remote-ide.example.com' });
+    assert.equal(rPreload.status, 200);
+
+    // 4. POST /_sidecar/* accepts plugin://, gateway loopback port, IPv6-mapped loopback & SafeContentFrame Origin: null with UI_TOKEN
+    for (const orig of [
+      'plugin://chengmen-paper-viewer',
+      `http://127.0.0.1:${altPort}`,
+      `http://[::ffff:127.0.0.1]:${altPort}`,
+      'null',
+    ]) {
+      const r = await rawReq(
+        scPort,
+        'POST',
+        '/_sidecar/get-conversation-metadata',
+        {
+          Host: `127.0.0.1:${altPort}`,
+          Origin: orig,
+          'Content-Type': 'application/json',
+          'X-Sidecar-Token': uiTok,
+        },
+        '{}',
+      );
+      assert.equal(r.status, 400, `Expected 400 (passed auth, missing conversationId) for Origin=${orig}, got ${r.status}: ${r.body}`);
+    }
+
+    // Real Chromium SafeContentFrame sends Origin: null + Sec-Fetch-Site: cross-site + X-Sidecar-Token
+    const rSafeFrame = await rawReq(
+      scPort,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      {
+        Host: `127.0.0.1:${altPort}`,
+        Origin: 'null',
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'application/json',
+        'X-Sidecar-Token': uiTok,
+      },
+      '{}',
+    );
+    assert.equal(rSafeFrame.status, 400, 'Authenticated SafeContentFrame (Origin: null + cross-site + token) must pass auth');
+
+    const rSafeFrameNoTok = await rawReq(
+      scPort,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      {
+        Host: `127.0.0.1:${altPort}`,
+        Origin: 'null',
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'application/json',
+      },
+      '{}',
+    );
+    assert.equal(rSafeFrameNoTok.status, 401, 'Unauthenticated Origin: null + cross-site must be rejected');
+
+    // 5. Sec-Fetch-Site: cross-site on HTTP origin, bare plugin://, cross-origin w/o token -> 401; non-JSON -> 415
+    const rCrossSite = await rawReq(
+      scPort,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      {
+        Host: `127.0.0.1:${scPort}`,
+        Origin: `http://127.0.0.1:${altPort}`,
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'application/json',
+        'X-Sidecar-Token': uiTok,
+      },
+      '{}',
+    );
+    assert.equal(rCrossSite.status, 401, 'Sec-Fetch-Site: cross-site must be rejected on HTTP origins');
+
+    const rBareScheme = await rawReq(
+      scPort,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      {
+        Host: `127.0.0.1:${scPort}`,
+        Origin: 'plugin://',
+        'Content-Type': 'application/json',
+      },
+      '{}',
+    );
+    assert.equal(rBareScheme.status, 401, 'Bare plugin:// without host must be rejected');
+
+    const rBadAuth = await rawReq(
+      scPort,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      { Host: `127.0.0.1:${scPort}`, Origin: 'https://evil.com', 'Content-Type': 'application/json' },
+      '{}',
+    );
+    assert.equal(rBadAuth.status, 401);
+
+    const rBadCt = await rawReq(
+      scPort,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      { Host: `127.0.0.1:${scPort}`, Origin: 'plugin://chengmen-paper-viewer', 'Content-Type': 'text/plain', 'X-Sidecar-Token': uiTok },
+      '{}',
+    );
+    assert.equal(rBadCt.status, 415);
+
+    await stopChildCleanly(child1);
+    child1 = null;
+
+    // --- Sub-case B: UI_TOKEN unset -> headerless & Origin: null MUST fail closed (401) ---
+    const scPort2 = await reservePort();
+    const altPort2 = scPort2 > 60000 ? scPort2 - 111 : scPort2 + 111;
+    const envNoTok = { ...process.env, ANTIGRAVITY_SIDECAR_WEB_PORT: String(scPort2), PLUGIN_DATA: join(tmp, 'data2') };
+    delete envNoTok.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    delete envNoTok.ANTIGRAVITY_SIDECAR_AUTH_TOKEN;
+    delete envNoTok.ANTIGRAVITY_SIDECAR_WEB_TOKEN;
+    child2 = spawn(process.execPath, [sidecarPath], { env: envNoTok, stdio: 'ignore' });
+    assert.equal(await waitReady(scPort2), true, 'Sidecar server (without UI_TOKEN) failed to start');
+
+    const rHeaderless = await rawReq(
+      scPort2,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      { Host: `127.0.0.1:${scPort2}`, 'Content-Type': 'application/json' },
+      '{}',
+    );
+    assert.equal(rHeaderless.status, 401, 'Headerless POST /_sidecar/* without UI_TOKEN must fail closed');
+
+    const rNullNoTok = await rawReq(
+      scPort2,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      { Host: `127.0.0.1:${scPort2}`, Origin: 'null', 'Content-Type': 'application/json' },
+      '{}',
+    );
+    assert.equal(rNullNoTok.status, 401, 'Origin: null without UI_TOKEN must fail closed');
+
+    const rSameLoop = await rawReq(
+      scPort2,
+      'POST',
+      '/_sidecar/get-conversation-metadata',
+      { Host: `127.0.0.1:${scPort2}`, Origin: `http://127.0.0.1:${altPort2}`, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+      '{}',
+    );
+    assert.equal(rSameLoop.status, 400, 'Same-origin loopback without UI_TOKEN should pass auth and reach endpoint validation');
+  } finally {
+    await stopChildCleanly(child1);
+    await stopChildCleanly(child2);
     rmSync(tmp, { recursive: true, force: true });
   }
 });

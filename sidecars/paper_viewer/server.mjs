@@ -216,19 +216,103 @@ function safeTokenEqual(a, b) {
   return timingSafeEqual(ba, bb);
 }
 
-function isValidLoopbackHost(req) {
-  const rawHost = String(req.headers.host || '').trim().toLowerCase();
-  if (!rawHost) return false;
-  const actualPort = server.address()?.port || PORT;
-  const allowed = new Set([
-    `127.0.0.1:${actualPort}`,
-    `localhost:${actualPort}`,
-    `[::1]:${actualPort}`,
-    '127.0.0.1',
-    'localhost',
-    '[::1]',
-  ]);
-  return allowed.has(rawHost);
+function isValidPortStr(portStr) {
+  if (!/^\d{1,5}$/.test(portStr)) return false;
+  const n = Number(portStr);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function extractHostnameFromHostHeader(rawHost) {
+  const s = String(rawHost || '').trim().toLowerCase();
+  if (!s || /[\s/\\@#?]/.test(s)) return '';
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']');
+    if (close < 0) return '';
+    const inner = s.slice(1, close);
+    if (!inner || !inner.includes(':') || inner.includes('[') || inner.includes(']')) return '';
+    const rest = s.slice(close + 1);
+    if (rest) {
+      if (!rest.startsWith(':') || !isValidPortStr(rest.slice(1))) return '';
+    }
+    return inner;
+  }
+  if (s.includes('[') || s.includes(']')) return '';
+  const colon = s.indexOf(':');
+  if (colon >= 0) {
+    if (s.lastIndexOf(':') !== colon) return '';
+    const portPart = s.slice(colon + 1);
+    if (!isValidPortStr(portPart)) return '';
+    return s.slice(0, colon);
+  }
+  return s;
+}
+
+const DNS_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+const INTERNAL_PREFIX_RE = /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/;
+
+function hasValidSubdomain(host, suffix, { allowUnderscore = false } = {}) {
+  if (!host.endsWith(suffix)) return false;
+  const prefix = host.slice(0, -suffix.length);
+  const re = allowUnderscore ? INTERNAL_PREFIX_RE : DNS_PREFIX_RE;
+  return Boolean(prefix) && re.test(prefix);
+}
+
+function isLoopbackHostname(host) {
+  if (!host) return false;
+  if (
+    host === '127.0.0.1'
+    || host === 'localhost'
+    || host === '::1'
+    || host === '::ffff:127.0.0.1'
+    || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
+    || /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(host)
+  ) {
+    return true;
+  }
+  return hasValidSubdomain(host, '.localhost');
+}
+
+function isInternalSidecarHostname(host) {
+  if (isLoopbackHostname(host)) return true;
+  if (
+    host === 'chengmen-paper-viewer'
+    || host === 'paper_viewer'
+    || host === 'chengmen-paper-viewer.paper_viewer'
+  ) {
+    return true;
+  }
+  return (
+    hasValidSubdomain(host, '.internal', { allowUnderscore: true })
+    || hasValidSubdomain(host, '.antigravity', { allowUnderscore: true })
+    || hasValidSubdomain(host, '.sidecar', { allowUnderscore: true })
+    || hasValidSubdomain(host, '.chengmen-paper-viewer', { allowUnderscore: true })
+  );
+}
+
+function hasValidAuthToken(req, url) {
+  const rpcHdr = typeof req.headers['x-chengmen-token'] === 'string' ? req.headers['x-chengmen-token'].trim() : '';
+  if (rpcHdr && safeTokenEqual(rpcHdr, RPC_TOKEN)) {
+    return true;
+  }
+  if (UI_TOKEN) {
+    const hdr = req.headers['x-sidecar-token'];
+    const provided =
+      (typeof hdr === 'string' ? hdr.trim() : '') || (url ? (url.searchParams.get('token') || '').trim() : '');
+    if (provided && safeTokenEqual(provided, UI_TOKEN)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidLoopbackHost(req, url) {
+  // Requests carrying Antigravity's authenticated UI_TOKEN or per-instance RPC_TOKEN
+  // cannot be forged by DNS-rebinding pages (covers local & remote Antigravity gateways).
+  if (hasValidAuthToken(req, url)) return true;
+  const host = extractHostnameFromHostHeader(req.headers.host);
+  if (isInternalSidecarHostname(host)) return true;
+  console.warn(`[chengmen-sidecar] rejected Host header: ${JSON.stringify(req.headers.host || '')} path=${JSON.stringify(req.url || '')}`);
+  return false;
 }
 
 function retirePythonWorker(proc) {
@@ -487,61 +571,77 @@ function readBody(req, limitBytes = 12 * 1024 * 1024) {
   });
 }
 
-function isSidecarOriginAllowed(req) {
-  const actualPort = server.address()?.port || PORT;
-  const origin = String(req.headers.origin || '').trim().toLowerCase();
-  if (origin) {
-    const exactSameOrigin = new Set([
-      `http://127.0.0.1:${actualPort}`,
-      `http://localhost:${actualPort}`,
-      `http://[::1]:${actualPort}`,
-    ]);
-    if (exactSameOrigin.has(origin)) return true;
-    if (/^(vscode-webview|antigravity):\/\//.test(origin)) return true;
+const IDE_SCHEME_ORIGIN_RE = /^(plugin|vscode-webview|antigravity):\/\/([a-z0-9._-]+)(?::(\d{1,5}))?$/;
+
+function isIdeSchemeOrigin(rawOrigin) {
+  const origin = String(rawOrigin || '').trim().toLowerCase();
+  const m = IDE_SCHEME_ORIGIN_RE.exec(origin);
+  if (!m) return false;
+  if (m[3] !== undefined && !isValidPortStr(m[3])) return false;
+  return true;
+}
+
+function isLoopbackHttpOrigin(rawOrigin) {
+  const origin = String(rawOrigin || '').trim().toLowerCase();
+  if (!origin) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return isLoopbackHostname(u.hostname.replace(/^\[|\]$/g, ''));
+    }
+  } catch {
     return false;
   }
+  return false;
+}
+
+function isSidecarOriginAllowed(req, hasValidToken = false) {
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
   const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  // Custom IDE webview protocols (plugin://, vscode-webview://, antigravity://)
+  if (origin && isIdeSchemeOrigin(origin)) return true;
+  // SafeContentFrame blob: documents have opaque Origin: null (Chromium sends Sec-Fetch-Site: cross-site)
+  // and authenticate via X-Sidecar-Token / X-Chengmen-Token.
+  if (origin === 'null' && hasValidToken) return true;
+  // Never allow browser cross-site requests on HTTP(S) or unauthenticated opaque origins
   if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  if (origin) {
+    if (isLoopbackHttpOrigin(origin)) return true;
+    // Remote Antigravity hosts forward same-origin HTTPS requests with X-Sidecar-Token
+    if (hasValidToken) return true;
     return false;
   }
   return true;
 }
 
 function isSidecarTokenValid(req, url) {
-  const rpcHdr = typeof req.headers['x-chengmen-token'] === 'string' ? req.headers['x-chengmen-token'].trim() : '';
-  if (rpcHdr && safeTokenEqual(rpcHdr, RPC_TOKEN)) {
+  if (hasValidAuthToken(req, url)) {
     return true;
   }
   if (UI_TOKEN) {
-    const hdr = req.headers['x-sidecar-token'];
-    const provided =
-      (typeof hdr === 'string' ? hdr.trim() : '') || (url.searchParams.get('token') || '').trim();
-    return safeTokenEqual(provided, UI_TOKEN);
+    return false;
   }
-  // When UI_TOKEN is unset, fail closed for any cross-origin / non-same-origin request
-  const actualPort = server.address()?.port || PORT;
+  // When UI_TOKEN is unset, fail closed for any cross-origin / headerless request
   const origin = String(req.headers.origin || '').trim().toLowerCase();
-  const referer = String(req.headers.referer || '').trim().toLowerCase();
-  const sameOrigins = [
-    `http://127.0.0.1:${actualPort}`,
-    `http://localhost:${actualPort}`,
-    `http://[::1]:${actualPort}`,
-  ];
   if (origin) {
-    return sameOrigins.includes(origin);
+    return isIdeSchemeOrigin(origin) || isLoopbackHttpOrigin(origin);
   }
+  const referer = String(req.headers.referer || '').trim().toLowerCase();
   if (referer) {
-    return sameOrigins.some((o) => referer === o || referer.startsWith(o + '/'));
+    try {
+      const u = new URL(referer);
+      return isLoopbackHttpOrigin(u.origin) || isIdeSchemeOrigin(`${u.protocol}//${u.host}`);
+    } catch {
+      return false;
+    }
   }
   return false;
 }
 
 const server = createServer(async (req, res) => {
   try {
-  if (!isValidLoopbackHost(req)) {
-    sendJson(res, 403, { ok: false, error: 'Forbidden: invalid Host header' });
-    return;
-  }
   let url;
   try {
     url = new URL(req.url || '/', `http://${BIND_HOST}:${PORT}`);
@@ -557,6 +657,11 @@ const server = createServer(async (req, res) => {
       'Cache-Control': 'no-store',
     });
     res.end(PRELOAD_JS);
+    return;
+  }
+
+  if (!isValidLoopbackHost(req, url)) {
+    sendJson(res, 403, { ok: false, error: 'Forbidden: invalid Host header' });
     return;
   }
 
@@ -635,7 +740,8 @@ const server = createServer(async (req, res) => {
       sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
       return;
     }
-    if (!isSidecarOriginAllowed(req) || !isSidecarTokenValid(req, url)) {
+    const authed = hasValidAuthToken(req, url);
+    if (!isSidecarOriginAllowed(req, authed) || !isSidecarTokenValid(req, url)) {
       sendJson(res, 401, { ok: false, error: 'unauthorized' });
       return;
     }
