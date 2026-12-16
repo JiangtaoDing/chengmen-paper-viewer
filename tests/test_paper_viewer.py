@@ -3945,6 +3945,255 @@ class TestRegionMatchingAndSynctexSync(unittest.TestCase):
         self.assertIsNone(
             paper_viewer._find_anchor_line_in_block(lines, "first paragraph", min_li=1),
         )
+        # Soft-hyphen (\u00ad) cross-line normalization & negative min_li clamping
+        soft_lines = ["Intro sentence ends.", "A soft\u00ad", "hyphenated anchor starts here."]
+        self.assertEqual(
+            paper_viewer._find_anchor_line_in_block(soft_lines, "a softhyphenated anchor", min_li=-5),
+            (1, 0),
+        )
+        # O(log L) speed on a 250-line block (must finish well under 0.25s for 20 calls)
+        big_lines = [f"Line {idx} discusses regular optimization dynamics in detail." for idx in range(250)]
+        big_lines[210] = "Target milestone anchor appears cleanly near the bottom."
+        t0 = time.monotonic()
+        for _ in range(20):
+            hit = paper_viewer._find_anchor_line_in_block(big_lines, "target milestone anchor appears cleanly")
+            self.assertEqual(hit, (210, 0))
+        self.assertLess(time.monotonic() - t0, 0.25)
+
+    def test_v1010_hardened_block_split_headings_echoes_pad_y_and_waiver(self):
+        """Hardening regressions on top of PR #9:
+        1) Full-width line-wrap echoes inside Abstract / 1-P1 must NOT chop page-1 paragraphs.
+        2) IEEE Roman, unnumbered body-size, Theorem, Appendix headings & sentence-2 anchors stay attached.
+        3) Pass 2 clean splits beat unverified mid-sentence Tier-2 echoes; Pass 1 short merged blocks
+           do not hijack distant Tier-1 echoes.
+        4) Single-column short-line & tight-leaded pad_y overlap clamping.
+        5) Actual Pass-2 `not in_window` waiver on reflowed page-1 paragraph."""
+        # --- Case 1: Full-width line-wrap echo inside Abstract / 1-P1 vs real page-2 merged item ---
+        pdf1 = self.tmp / "fullwidth_wrap_echo.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 90), "Full-Width Wrap Echo Resistance", fontsize=15)
+        p1.insert_textbox(
+            pymupdf.Rect(54, 150, 294, 340),
+            "Abstract\n"
+            "We analyze communication protocols in federated learning [12]. "
+            "Empirical evaluation across six datasets reveals severe vulnerability gaps in prior work.",
+            fontsize=9.5,
+        )
+        # Craft 1-P1 so line 1 fills near column width and ends in "[12].", wrapping directly onto the echo
+        p1.insert_textbox(
+            pymupdf.Rect(54, 360, 294, 560),
+            "1. Introduction\n"
+            "Recent cryptographic verification frameworks enforce arithmetic integrity across distributed workers [12]. "
+            "Empirical evaluation across six datasets reveals severe vulnerability gaps in practice.",
+            fontsize=9.5,
+        )
+        p2 = doc.new_page(width=612, height=792)
+        p2.insert_textbox(
+            pymupdf.Rect(54, 90, 294, 340),
+            "Earlier baseline methods inspect only signed transcripts.\n"
+            "Empirical evaluation across six datasets reveals severe vulnerability gaps in commodity deployments.",
+            fontsize=9.5,
+        )
+        doc.save(str(pdf1))
+        doc.close()
+
+        items1 = [
+            {"id": "Title", "page": 1, "anchor": "Full-Width Wrap Echo Resistance", "zh": "标题。"},
+            {"id": "Abstract", "page": 1, "anchor": "We analyze communication protocols in federated learning", "zh": "摘要。"},
+            {"id": "1-P1", "page": 1, "anchor": "Recent cryptographic verification frameworks enforce", "zh": "引言一。"},
+            {"id": "1-P2", "page": 2, "anchor": "Empirical evaluation across six datasets reveals severe", "zh": "引言二。"},
+        ]
+        paper_viewer._region_cache.clear()
+        regions1, sents1 = paper_viewer.build_regions(pdf1, pdf1.stat().st_mtime, 1.0, items1)
+        by_id1: dict[str, list[dict]] = {}
+        for r in regions1:
+            by_id1.setdefault(r["id"], []).append(r)
+        self.assertEqual([r["page"] for r in by_id1["1-P2"]], [2], f"1-P2 must land on page 2, not chop p1: {by_id1}")
+        p1_abs_txt = " ".join(s["text"] for s in sents1["Abstract"]["en_sents"]).lower()
+        p1_intro_txt = " ".join(s["text"] for s in sents1["1-P1"]["en_sents"]).lower()
+        self.assertIn("empirical evaluation", p1_abs_txt, "Abstract must stay intact")
+        self.assertIn("empirical evaluation", p1_intro_txt, "1-P1 must stay intact")
+
+        # --- Case 2: IEEE Roman, unnumbered body-size, Theorem, Appendix headings & sentence-2 anchor ---
+        pdf2 = self.tmp / "headings_preserved.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 80), "Preserving Diverse Academic Headings", fontsize=15)
+        p1.insert_textbox(
+            pymupdf.Rect(54, 120, 294, 210),
+            "Opening section introduces the overall study cleanly.",
+            fontsize=9.5,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(54, 225, 294, 330),
+            "II. RELATED WORK\nPrior surveys categorize communication bottlenecks along three dimensions.",
+            fontsize=9.5,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(54, 345, 294, 450),
+            "Experimental Setup\nAll benchmarks execute on frozen checkpoints with fixed seeds.",
+            fontsize=9.5,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(54, 465, 294, 575),
+            "Theorem 1 (Minimax Bound).\nEvery estimator incurs excess risk bounded below by the divergence.",
+            fontsize=9.5,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(318, 120, 558, 230),
+            "Appendix A: Additional Proofs\nWe defer auxiliary concentration inequalities to this appendix.",
+            fontsize=9.5,
+        )
+        # Single paragraph whose anchor starts at sentence 2 (within 64 chars)
+        p1.insert_textbox(
+            pymupdf.Rect(318, 250, 558, 370),
+            "We pause to note a caveat.\nOur convergence bound requires bounded variance across rounds.",
+            fontsize=9.5,
+        )
+        doc.save(str(pdf2))
+        doc.close()
+
+        items2 = [
+            {"id": "Title", "page": 1, "anchor": "Preserving Diverse Academic Headings", "zh": "标题。"},
+            {"id": "1-P1", "page": 1, "anchor": "Opening section introduces the overall study", "zh": "第一节。"},
+            {"id": "2-P1", "page": 1, "anchor": "Prior surveys categorize communication bottlenecks", "zh": "相关工作。"},
+            {"id": "3-P1", "page": 1, "anchor": "All benchmarks execute on frozen checkpoints", "zh": "实验设置。"},
+            {"id": "Thm1", "page": 1, "anchor": "Every estimator incurs excess risk bounded below", "zh": "定理一。"},
+            {"id": "AppA", "page": 1, "anchor": "We defer auxiliary concentration inequalities", "zh": "附录A。"},
+            {"id": "Caveat", "page": 1, "anchor": "Our convergence bound requires bounded variance", "zh": "注意事项。"},
+        ]
+        paper_viewer._region_cache.clear()
+        _, sents2 = paper_viewer.build_regions(pdf2, pdf2.stat().st_mtime, 1.0, items2)
+        self.assertNotIn("related work", " ".join(s["text"] for s in sents2["1-P1"]["en_sents"]).lower())
+        self.assertIn("related work", " ".join(s["text"] for s in sents2["2-P1"]["en_sents"]).lower())
+        self.assertNotIn("experimental setup", " ".join(s["text"] for s in sents2["2-P1"]["en_sents"]).lower())
+        self.assertIn("experimental setup", " ".join(s["text"] for s in sents2["3-P1"]["en_sents"]).lower())
+        self.assertNotIn("theorem 1", " ".join(s["text"] for s in sents2["3-P1"]["en_sents"]).lower())
+        self.assertIn("theorem 1", " ".join(s["text"] for s in sents2["Thm1"]["en_sents"]).lower())
+        self.assertNotIn("appendix a", " ".join(s["text"] for s in sents2["Thm1"]["en_sents"]).lower())
+        self.assertIn("appendix a", " ".join(s["text"] for s in sents2["AppA"]["en_sents"]).lower())
+        self.assertNotIn("we pause to note", " ".join(s["text"] for s in sents2["AppA"]["en_sents"]).lower())
+        self.assertIn("we pause to note", " ".join(s["text"] for s in sents2["Caveat"]["en_sents"]).lower())
+
+        # --- Case 3: Pass 2 clean split beats mid-sentence Tier-2 echo & Pass 1 short merged block ---
+        pdf3 = self.tmp / "pass1_pass2_ranking.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 80), "Ranking Clean Splits Against Distant Echoes", fontsize=15)
+        # Merged short 2.1-P1 (<64 chars) + 2.1-P2 (bullet)
+        p1.insert_textbox(
+            pymupdf.Rect(54, 130, 294, 240),
+            "Each round runs two stages.\n"
+            "\u2022 Reference selection. The server samples an anchor set cleanly.",
+            fontsize=9.5,
+        )
+        # Unclaimed continuation block with a mid-sentence Tier-2 echo (>64 chars in) of 2.2-P2
+        p1.insert_textbox(
+            pymupdf.Rect(54, 260, 294, 410),
+            "continued analysis of round stability over heterogeneous clients and noisy channels across all epochs; "
+            "note that adaptive clipping budgets matter only under heavy tail noise.",
+            fontsize=9.5,
+        )
+        # Next block has >64-char first paragraph (so 2.2-P2 enters Pass 2 t2) followed by clean bullet split
+        p1.insert_textbox(
+            pymupdf.Rect(54, 430, 294, 580),
+            "We summarize the key design knobs for verifiable federated aggregation across all deployment regimes below:\n"
+            "- Adaptive clipping budgets. Thresholds scale dynamically per round.",
+            fontsize=9.5,
+        )
+        # Distant Section 5 block with Tier-1 echo of 2.1-P2
+        p1.insert_textbox(
+            pymupdf.Rect(318, 130, 558, 260),
+            "5. Discussion\nReference selection interacts strongly with privacy accounting in Section 5.",
+            fontsize=9.5,
+        )
+        doc.save(str(pdf3))
+        doc.close()
+
+        items3 = [
+            {"id": "Title", "page": 1, "anchor": "Ranking Clean Splits Against Distant Echoes", "zh": "标题。"},
+            {"id": "2.1-P1", "page": 1, "anchor": "Each round runs two stages.", "zh": "第一段。"},
+            {"id": "2.1-P2", "page": 1, "anchor": "Reference selection.", "zh": "第二段。"},
+            {"id": "2.2-P1", "page": 1, "anchor": "We summarize the key design knobs for verifiable", "zh": "第三段。"},
+            {"id": "2.2-P2", "page": 1, "anchor": "Adaptive clipping budgets", "zh": "第四段。"},
+            {"id": "5-P1", "page": 1, "anchor": "Reference selection interacts strongly with privacy", "zh": "讨论。"},
+        ]
+        paper_viewer._region_cache.clear()
+        regions3, _ = paper_viewer.build_regions(pdf3, pdf3.stat().st_mtime, 1.0, items3)
+        by_id3 = {r["id"]: r for r in regions3}
+        # 2.1-P2 must stay in left column (x0 < 0.45), NOT hijack right-column Section 5
+        self.assertLess(by_id3["2.1-P2"]["rect"][0], 0.45, f"2.1-P2 hijacked Section 5: {by_id3}")
+        self.assertGreater(by_id3["5-P1"]["rect"][0], 0.45, f"5-P1 missing from Section 5: {by_id3}")
+        # 2.2-P2 must pick clean bullet split below 2.2-P1, NOT the earlier mid-sentence Tier-2 echo
+        self.assertGreaterEqual(by_id3["2.2-P2"]["rect"][1], by_id3["2.2-P1"]["rect"][3] - 0.001)
+
+        # --- Case 4: Single-column short-line pad_y overlap clamping ---
+        pdf4 = self.tmp / "single_col_clamp.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((72, 80), "Single Column Clamping Check", fontsize=15)
+        p1.insert_textbox(
+            pymupdf.Rect(72, 140, 540, 220),
+            "This full-width single-column paragraph spans all the way across the page from left margin to right margin cleanly.\n"
+            "Short follow-up line.",
+            fontsize=10.0,
+        )
+        doc.save(str(pdf4))
+        doc.close()
+
+        items4 = [
+            {"id": "Title", "page": 1, "anchor": "Single Column Clamping Check", "zh": "标题。"},
+            {"id": "1-P1", "page": 1, "anchor": "This full-width single-column paragraph spans", "zh": "第一段。"},
+            {"id": "1-P2", "page": 1, "anchor": "Short follow-up line.", "zh": "第二段。"},
+        ]
+        paper_viewer._region_cache.clear()
+        regions4, _ = paper_viewer.build_regions(pdf4, pdf4.stat().st_mtime, 1.0, items4)
+        by_id4 = {r["id"]: r for r in regions4}
+        self.assertIn("1-P1", by_id4)
+        self.assertIn("1-P2", by_id4)
+        self.assertLessEqual(by_id4["1-P1"]["rect"][3], by_id4["1-P2"]["rect"][1], f"Single-col overlap: {by_id4}")
+        self.assertLess(by_id4["1-P1"]["rect"][1], by_id4["1-P1"]["rect"][3])
+        self.assertLess(by_id4["1-P2"]["rect"][1], by_id4["1-P2"]["rect"][3])
+
+        # --- Case 5: Actual Pass-2 `not in_window` waiver on reflowed page-1 paragraph ---
+        pdf5 = self.tmp / "reflow_waiver.pdf"
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((54, 80), "Reflowed Page-One Waiver Verification", fontsize=15)
+        p1.insert_textbox(
+            pymupdf.Rect(54, 140, 294, 240),
+            "Early note placed before the merged block.",
+            fontsize=9.5,
+        )
+        p1.insert_textbox(
+            pymupdf.Rect(54, 260, 294, 440),
+            "First body paragraph on page one discusses verification protocol assumptions in full detail cleanly.\n"
+            "- Reflowed item moved onto page one cleanly.",
+            fontsize=9.5,
+        )
+        p2 = doc.new_page(width=612, height=792)
+        p2.insert_textbox(
+            pymupdf.Rect(54, 90, 294, 200),
+            "Closing remarks on page two summarize future directions.",
+            fontsize=9.5,
+        )
+        doc.save(str(pdf5))
+        doc.close()
+
+        # Deliberately place 1-P3 on block 1 (before 1-P1 on block 2) and make 1-P1 >64 chars
+        # so 1-P2 enters Pass 2 with hi_k < lo_k -> genuinely executes `if not in_window:`!
+        items5 = [
+            {"id": "Title", "page": 1, "anchor": "Reflowed Page-One Waiver Verification", "zh": "标题。"},
+            {"id": "1-P1", "page": 1, "anchor": "First body paragraph on page one discusses verification", "zh": "首段。"},
+            {"id": "1-P2", "page": 2, "anchor": "Reflowed item moved onto page one", "zh": "回流段。"},
+            {"id": "1-P3", "page": 1, "anchor": "Early note placed before the merged block.", "zh": "前置段。"},
+            {"id": "2-P1", "page": 2, "anchor": "Closing remarks on page two summarize", "zh": "结语。"},
+        ]
+        paper_viewer._region_cache.clear()
+        regions5, _ = paper_viewer.build_regions(pdf5, pdf5.stat().st_mtime, 1.0, items5)
+        p2_regs5 = [r for r in regions5 if r["id"] == "1-P2"]
+        self.assertEqual([r["page"] for r in p2_regs5], [1], f"Reflowed page-1 item must survive `not in_window` waiver on p1: {regions5}")
 
     def test_viewer_html_double_click_syncs_zh_and_passes_node_check(self):
         html = paper_viewer.render_viewer_html(mode="mcp-app")

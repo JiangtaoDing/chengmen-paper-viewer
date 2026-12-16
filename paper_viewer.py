@@ -446,7 +446,8 @@ def _norm(text: str) -> str:
     s = text.lower()
     s = s.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
     s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
-    s = re.sub(r"-\s+", "", s)
+    s = re.sub(r"[-\u00ad]\s+", "", s)
+    s = s.replace("\u00ad", "")
     s = re.sub(r"\s+", " ", s)
     return s.strip()
 
@@ -683,6 +684,36 @@ def _infer_item_kind(it: dict) -> str:
 
 
 _PARA_END_CHARS = frozenset(".?!:;)]}\u201d\"'\u3002\uff01\uff1f\uff1a\uff1b")
+_BULLET_START_RE = re.compile(
+    r"^(?:[\u2022\u2219\uf0b7\u25aa\u25e6\u2023\u25cf\u25cb\u25b8\u25b9\u2043\u27a2\u00b7\u2013\u2014*]|-\s+|\([0-9a-zivxlcdm]{1,4}\)\s+|\d{1,2}\.\s+)",
+    re.IGNORECASE,
+)
+_ROMAN_HEADING_RAW_RE = re.compile(r"^(?:[IVXLCDM]+(?:-[A-Z0-9]+)?\.|[IVXLCDM]{2,}\.?)\s+\S")
+_ENV_OR_APPENDIX_HEADING_RE = re.compile(
+    r"^(?:appendix\s+[a-z0-9]+(?:\.\d+)*[:.\s]|(?:theorem|lemma|proposition|corollary|definition|remark|assumption|claim|example|proof|algorithm|problem|observation)\b)"
+)
+_CJK_HEADING_RAW_RE = re.compile(r"^(?:第[一二三四五六七八九十百0-9]+[章节部分条]|[一二三四五六七八九十]+[、.．]|附\s*录)")
+_LINE_STYLE_BOLD_LEAD = 1
+_LINE_STYLE_ALL_BOLD = 2
+
+
+def _span_is_bold(span: dict) -> bool:
+    try:
+        if int(span.get("flags", 0)) & 16:
+            return True
+    except Exception:
+        pass
+    font = str(span.get("font") or "").lower()
+    if not font:
+        return False
+    return (
+        "bold" in font
+        or "demi" in font
+        or "semibold" in font
+        or "heavy" in font
+        or "black" in font
+        or bool(re.search(r"(?:^|[-_+])(?:bx|bf|sb|bd|cmbx|nimbusromno9l-medi|lmbx)\d*", font))
+    )
 
 
 def _find_anchor_line_in_block(
@@ -691,27 +722,56 @@ def _find_anchor_line_in_block(
     min_li: int = 0,
 ) -> tuple[int, int] | None:
     """Locate the first line index >= min_li where normalized anchor `panc` begins,
-    returning `(line_idx, local_offset_in_line)` while preserving cross-line hyphenation."""
-    if not line_texts or not panc or min_li >= len(line_texts):
+    returning `(line_idx, local_offset_in_line)` in O(log L) _norm calls while
+    preserving cross-line hyphenation."""
+    if not line_texts or not panc:
         return None
     n_lines = len(line_texts)
-    tail_i = _norm("\n".join(line_texts[min_li:]))
-    if panc not in tail_i:
+    start_li = max(0, int(min_li))
+    if start_li >= n_lines:
         return None
-    for i in range(min_li, n_lines):
-        pos = tail_i.find(panc)
-        if pos < 0:
-            return None
-        tail_next = _norm("\n".join(line_texts[i + 1:])) if (i + 1) < n_lines else ""
-        delta = max(0, len(tail_i) - len(tail_next))
-        if pos < delta:
-            return (i, pos)
-        tail_i = tail_next
-    return None
+    tail_min = _norm("\n".join(line_texts[start_li:]) + "\n")
+    pos_all = tail_min.find(panc)
+    if pos_all < 0:
+        return None
+    total_len = len(tail_min)
+    # offset_start(i) = total_len - len(_norm("\n".join(line_texts[i:]) + "\n")) is monotonically non-decreasing.
+    lo, hi = start_li, n_lines - 1
+    best_i = start_li
+    best_off = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if mid == start_li:
+            off = 0
+        else:
+            off = max(0, total_len - len(_norm("\n".join(line_texts[mid:]) + "\n")))
+        if off <= pos_all:
+            best_i = mid
+            best_off = off
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (best_i, max(0, pos_all - best_off))
+
+
+def _line_style_flags(ln: tuple) -> int:
+    return int(ln[6]) if len(ln) > 6 else 0
+
+
+def _median_line_gap(lines: list[tuple]) -> float:
+    gaps = [
+        lines[i][1] - lines[i - 1][3]
+        for i in range(1, len(lines))
+        if lines[i][4].strip() and lines[i - 1][4].strip()
+    ]
+    if not gaps:
+        return 0.0
+    gaps.sort()
+    return gaps[len(gaps) // 2]
 
 
 def _is_clean_paragraph_break(
-    lines: list[tuple[float, float, float, float, str, float]],
+    lines: list[tuple],
     split_li: int,
     local_pos: int,
 ) -> bool:
@@ -728,52 +788,119 @@ def _is_clean_paragraph_break(
     if prev_raw.endswith(("-", "\u00ad")):
         return False
 
-    blk_x1 = max(ln[2] for ln in lines)
-    prev_ends_cleanly = (
-        prev_raw[-1] in _PARA_END_CHARS
-        or lines[prev_idx][2] < blk_x1 - 24.0
-    )
-    if not prev_ends_cleanly:
-        return False
-
     cur_raw = lines[split_li][4].lstrip()
     if not cur_raw:
         return False
     if cur_raw[0].islower() and not (local_pos == 0 and prev_raw[-1] in _PARA_END_CHARS):
         return False
-    return True
+
+    blk_x0 = min(ln[0] for ln in lines if ln[4].strip())
+    blk_x1 = max(ln[2] for ln in lines if ln[4].strip())
+    prev_is_short = lines[prev_idx][2] < blk_x1 - 24.0
+    if prev_is_short:
+        return True
+
+    # Full-width preceding line: punctuation alone is NOT sufficient (natural wrapped sentences
+    # frequently end at the right margin with `.` or `[12].`). Require an explicit structural
+    # paragraph-start cue on `split_li`.
+    if prev_raw[-1] not in _PARA_END_CHARS:
+        return False
+
+    has_bullet = bool(_BULLET_START_RE.match(cur_raw))
+    has_colon_intro = prev_raw[-1] in (":", "\uff1a")
+    has_indent = lines[split_li][0] > blk_x0 + 6.0
+    med_gap = _median_line_gap(lines)
+    has_vgap = (lines[split_li][1] - lines[prev_idx][3]) > (med_gap + 1.5)
+    cur_flags = _line_style_flags(lines[split_li])
+    prev_flags = _line_style_flags(lines[prev_idx])
+    has_bold_runin = bool(
+        (cur_flags & _LINE_STYLE_BOLD_LEAD)
+        and not (prev_flags & _LINE_STYLE_ALL_BOLD)
+        and local_pos <= 4
+    )
+    return has_bullet or has_colon_intro or has_indent or has_vgap or has_bold_runin
 
 
 def _is_clean_leading_split(
-    lines: list[tuple[float, float, float, float, str, float]],
+    lines: list[tuple],
     split_li: int,
     local_pos: int,
     body_fs: float,
     sec_heading_re: re.Pattern[str],
+    *,
+    require_continuation_cue: bool = False,
 ) -> bool:
     """Return True when lines[0:split_li] represent a genuine preceding paragraph/continuation
-    (not a section/standard heading or mid-sentence wrap) that should be split from lines[split_li:]."""
+    (not a section/standard/Roman/theorem/bold/unnumbered heading or mid-sentence wrap)
+    that should be split from lines[split_li:]."""
     if not _is_clean_paragraph_break(lines, split_li, local_pos):
         return False
-    pre_lines = lines[:split_li]
+    pre_lines = [ln for ln in lines[:split_li] if ln[4].strip()]
+    if not pre_lines:
+        return False
     pre_txt = "\n".join(ln[4] for ln in pre_lines)
+    pre_raw_stripped = pre_txt.strip()
     pre_ntxt = _norm(pre_txt)
     if not pre_ntxt:
         return False
+
     w_sum = 0.0
     c_sum = 0
+    all_bold = True
     for ln in pre_lines:
         n_ch = len(ln[4].strip())
-        if n_ch > 0 and ln[5] > 0.0:
-            w_sum += ln[5] * n_ch
-            c_sum += n_ch
+        if n_ch > 0:
+            if ln[5] > 0.0:
+                w_sum += ln[5] * n_ch
+                c_sum += n_ch
+            if not (_line_style_flags(ln) & _LINE_STYLE_ALL_BOLD):
+                all_bold = False
     pre_fs = (w_sum / c_sum) if c_sum > 0 else 0.0
-    if len(pre_ntxt) <= 90 and (
+
+    # Keep merged section/subsection/Roman/theorem/appendix/CJK/bold/unnumbered headings attached
+    if len(pre_ntxt) <= 110 and (
         pre_ntxt in _STANDARD_HEADINGS
         or bool(sec_heading_re.match(pre_ntxt))
+        or bool(_ROMAN_HEADING_RAW_RE.match(pre_raw_stripped))
+        or bool(_ENV_OR_APPENDIX_HEADING_RE.match(pre_ntxt))
+        or bool(_CJK_HEADING_RAW_RE.match(pre_raw_stripped))
         or (pre_fs > 0.0 and pre_fs >= body_fs + 0.45)
+        or (all_bold and len(pre_lines) <= 2)
     ):
         return False
+
+    # A single short non-sentence title-case line without terminal punctuation is an unnumbered heading
+    last_pre_raw = pre_lines[-1][4].rstrip()
+    if (
+        len(pre_lines) == 1
+        and len(pre_ntxt) <= 64
+        and last_pre_raw[-1] not in _PARA_END_CHARS
+        and pre_raw_stripped[0].isupper()
+    ):
+        return False
+
+    if require_continuation_cue:
+        # In Pass 1 (Tier-1 anchor within first 64 chars of an unclaimed block), only split off
+        # leading line(s) when there is positive evidence they are a prior paragraph/continuation
+        # rather than sentence 1 of the same paragraph.
+        cur_raw = lines[split_li][4].lstrip()
+        blk_x0 = min(ln[0] for ln in lines if ln[4].strip())
+        med_gap = _median_line_gap(lines)
+        prev_idx = split_li - 1
+        while prev_idx >= 0 and not lines[prev_idx][4].strip():
+            prev_idx -= 1
+        starts_mid_sentence = bool(pre_raw_stripped and pre_raw_stripped[0].islower())
+        cur_is_bullet = bool(_BULLET_START_RE.match(cur_raw))
+        cur_is_indented = lines[split_li][0] > blk_x0 + 6.0
+        cur_has_vgap = prev_idx >= 0 and (lines[split_li][1] - lines[prev_idx][3]) > (med_gap + 1.5)
+        cur_has_bold_lead = bool(
+            (_line_style_flags(lines[split_li]) & _LINE_STYLE_BOLD_LEAD)
+            and not all_bold
+            and local_pos <= 4
+        )
+        if not (starts_mid_sentence or cur_is_bullet or cur_is_indented or cur_has_vgap or cur_has_bold_lead):
+            return False
+
     return True
 
 
@@ -812,7 +939,7 @@ def build_regions(
             hrules_per_page: list[list[tuple[float, float, float]]] = []
             framed_boxes_per_page: list[list[tuple[float, float, float, float]]] = []
             words_by_page_bno: dict[tuple[int, int], list[tuple]] = {}
-            block_lines_by_page_bno: dict[tuple[int, int], list[tuple[float, float, float, float, str, float]]] = {}
+            block_lines_by_page_bno: dict[tuple[int, int], list[tuple[float, float, float, float, str, float, int]]] = {}
             next_synth_bno_per_page: list[int] = []
             body_fs_samples: list[float] = []
 
@@ -865,23 +992,34 @@ def build_regions(
                     [(float(w[0]), str(w[4])) for w in page_words], pw
                 )
 
-                dict_blks = page.get_text("dict").get("blocks", [])
+                dict_blks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_BLOCKS).get("blocks", [])
+                fs_by_bno: dict[int, float] = {}
+                lines_by_bno: dict[int, list[tuple[float, float, float, float, str, float, int]]] = {}
                 fs_by_bbox: dict[tuple[float, float, float, float], float] = {}
-                lines_by_bbox: dict[tuple[float, float, float, float], list[tuple[float, float, float, float, str, float]]] = {}
+                lines_by_bbox: dict[tuple[float, float, float, float], list[tuple[float, float, float, float, str, float, int]]] = {}
                 for db in dict_blks:
                     if db.get("type") != 0:
                         continue
                     w_sum, c_sum = 0.0, 0
                     txt_parts: list[str] = []
-                    line_entries: list[tuple[float, float, float, float, str, float]] = []
+                    line_entries: list[tuple[float, float, float, float, str, float, int]] = []
                     for ln in db.get("lines", []):
                         lw_sum, lc_sum = 0.0, 0
                         l_parts: list[str] = []
+                        lead_bold: bool | None = None
+                        all_sp_bold = True
+                        has_nonempty_sp = False
                         for sp in ln.get("spans", []):
                             raw_sp = sp.get("text", "")
                             l_parts.append(raw_sp)
                             st_txt = raw_sp.strip()
                             if st_txt:
+                                has_nonempty_sp = True
+                                sp_bold = _span_is_bold(sp)
+                                if lead_bold is None:
+                                    lead_bold = sp_bold
+                                if not sp_bold:
+                                    all_sp_bold = False
                                 n_ch = len(st_txt)
                                 sp_fs = float(sp.get("size", 0.0))
                                 w_sum += sp_fs * n_ch
@@ -890,6 +1028,11 @@ def build_regions(
                                 lc_sum += n_ch
                                 txt_parts.append(st_txt)
                         lx0, ly0, lx1, ly1 = ln["bbox"]
+                        sflags = 0
+                        if lead_bold:
+                            sflags |= _LINE_STYLE_BOLD_LEAD
+                        if has_nonempty_sp and all_sp_bold:
+                            sflags |= _LINE_STYLE_ALL_BOLD
                         line_entries.append((
                             float(lx0),
                             float(ly0),
@@ -897,10 +1040,15 @@ def build_regions(
                             float(ly1),
                             "".join(l_parts),
                             (lw_sum / lc_sum) if lc_sum > 0 else 0.0,
+                            sflags,
                         ))
                     if c_sum > 0:
                         fs_val = w_sum / c_sum
                         bx0, by0, bx1, by1 = db["bbox"]
+                        db_num = db.get("number")
+                        if db_num is not None:
+                            fs_by_bno[int(db_num)] = fs_val
+                            lines_by_bno[int(db_num)] = line_entries
                         bkey = (round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1))
                         fs_by_bbox[bkey] = fs_val
                         lines_by_bbox[bkey] = line_entries
@@ -943,9 +1091,12 @@ def build_regions(
                     ntxt = _norm(txt)
                     if not ntxt:
                         continue
+                    bno_i = int(bno)
                     bkey = (round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1))
-                    bfs = fs_by_bbox.get(bkey, 0.0)
-                    blines = lines_by_bbox.get(bkey)
+                    bfs = fs_by_bno.get(bno_i, fs_by_bbox.get(bkey, 0.0))
+                    blines = lines_by_bno.get(bno_i)
+                    if blines is None:
+                        blines = lines_by_bbox.get(bkey)
                     if blines is None:
                         for (dx0, dy0, dx1, dy1), cand_lines in lines_by_bbox.items():
                             if (
@@ -959,8 +1110,8 @@ def build_regions(
                                     bfs = fs_by_bbox.get((dx0, dy0, dx1, dy1), 0.0)
                                 break
                     if blines is not None:
-                        block_lines_by_page_bno[(p_idx, int(bno))] = blines
-                    blks.append((x0, y0, x1, y1, txt, ntxt, int(bno), bfs))
+                        block_lines_by_page_bno[(p_idx, bno_i)] = blines
+                    blks.append((x0, y0, x1, y1, txt, ntxt, bno_i, bfs))
                 raw_blocks_per_page.append(blks)
 
                 for w in page_words:
@@ -1305,6 +1456,9 @@ def build_regions(
                                 t01.append((1, pos, k))
                             elif len(panc) >= 12:
                                 t2.append((2, pos, k))
+                            elif len(panc) >= 6:
+                                # Short anchors (e.g. "Proof.", "Case 1:") are only eligible for strict line-start splits
+                                t2.append((3, pos, k))
                 return t01, t2
 
             def _find_valid_line_match(
@@ -1313,19 +1467,20 @@ def build_regions(
                 min_li: int = 0,
                 max_local_pos: int = 64,
                 require_para_break: bool = False,
+                excluded_lines: dict[int, str] | set[int] | None = None,
             ) -> tuple[int, int] | None:
                 p_i, blk = prose_stream[k]
                 blines = block_lines_by_page_bno.get((p_i, blk[6]))
                 if not blines:
                     return None
                 ltexts = [ln[4] for ln in blines]
-                search_li = min_li
+                search_li = max(0, int(min_li))
                 while search_li < len(ltexts):
                     hit = _find_anchor_line_in_block(ltexts, panc, search_li)
                     if hit is None:
                         return None
                     li, local_pos = hit
-                    if local_pos <= max_local_pos:
+                    if local_pos <= max_local_pos and (not excluded_lines or li not in excluded_lines):
                         if li == 0 or (
                             _is_clean_paragraph_break(blines, li, local_pos)
                             if require_para_break
@@ -1350,6 +1505,42 @@ def build_regions(
                 if not t01:
                     continue
                 avail = [c for c in t01 if c[2] not in block_line_items]
+
+                # Handle a short first paragraph (<64 chars) merged with this paragraph in the
+                # immediately preceding occupied block: split it in place rather than jumping to a
+                # distant later Tier-1 echo.
+                prev_occ_k = cursor_k - 1
+                has_near_t0 = any(
+                    c[0] == 0 and cursor_k <= c[2] <= cursor_k + 6 for c in avail
+                )
+                if (
+                    not has_near_t0
+                    and prev_occ_k >= 0
+                    and prev_occ_k in block_line_items
+                    and any(c[2] == prev_occ_k for c in t01)
+                ):
+                    occ_lines = block_line_items[prev_occ_k]
+                    is_abstract_with_fwd = (
+                        "Abstract" in occ_lines.values()
+                        and any(c[2] >= cursor_k for c in avail)
+                    )
+                    if not is_abstract_with_fwd and not (
+                        prose_page_hints.get(pid, 0) >= 2
+                        and prose_stream[prev_occ_k][0] == 0
+                        and "Abstract" in occ_lines.values()
+                    ):
+                        m_occ = _find_valid_line_match(
+                            prev_occ_k,
+                            panc,
+                            min_li=max(occ_lines) + 1,
+                            require_para_break=True,
+                            excluded_lines=occ_lines,
+                        )
+                        if m_occ is not None:
+                            occ_lines[m_occ[0]] = pid
+                            assigned_loc_by_pid[pid] = (prev_occ_k, m_occ[0])
+                            continue
+
                 if not avail:
                     continue
                 after = [c for c in avail if c[2] >= cursor_k]
@@ -1363,7 +1554,9 @@ def build_regions(
                     if m is not None and m[0] > 0:
                         p_i, blk = prose_stream[best_k]
                         blines = block_lines_by_page_bno.get((p_i, blk[6]), [])
-                        if _is_clean_leading_split(blines, m[0], m[1], body_fs, sec_heading_re):
+                        if _is_clean_leading_split(
+                            blines, m[0], m[1], body_fs, sec_heading_re, require_continuation_cue=True
+                        ):
                             best_li = m[0]
                 block_line_items.setdefault(best_k, {})[best_li] = pid
                 assigned_loc_by_pid[pid] = (best_k, best_li)
@@ -1398,22 +1591,29 @@ def build_regions(
                         hi_k, hi_li = nk, nli
                         break
 
+                hint_pg = prose_page_hints.get(pid, 0)
                 resolved: list[tuple[int, int, int, bool]] = []  # (k, li, local_pos, is_split)
-                for _tier, pos, k in all_cands:
+                for tier, pos, k in all_cands:
                     if k < lo_k:
                         continue
                     min_li = lo_li if k == lo_k else 0
                     existing_lines = block_line_items.get(k)
                     p_i, blk = prose_stream[k]
                     blines = block_lines_by_page_bno.get((p_i, blk[6]))
+                    max_lpos = 4 if tier == 3 else 64
                     if existing_lines:
                         if not blines:
                             continue
-                        m = _find_valid_line_match(k, panc, min_li, require_para_break=True)
-                        if m is not None and m[0] not in existing_lines:
+                        # Never let a later-page item split inside Abstract on page 1
+                        if hint_pg >= 2 and p_i == 0 and "Abstract" in existing_lines.values():
+                            continue
+                        m = _find_valid_line_match(
+                            k, panc, min_li, max_local_pos=max_lpos, require_para_break=True, excluded_lines=existing_lines
+                        )
+                        if m is not None:
                             resolved.append((k, m[0], m[1], True))
                     else:
-                        m = _find_valid_line_match(k, panc, min_li) if blines else None
+                        m = _find_valid_line_match(k, panc, min_li, max_local_pos=max_lpos) if blines else None
                         if (
                             m is not None
                             and m[0] > 0
@@ -1421,28 +1621,40 @@ def build_regions(
                             and _is_clean_leading_split(blines, m[0], m[1], body_fs, sec_heading_re)
                         ):
                             resolved.append((k, m[0], m[1], True))
-                        elif min_li == 0:
+                        elif min_li == 0 and tier != 3:
                             resolved.append((k, 0, pos, False))
 
                 in_window = [c for c in resolved if (c[0], c[1]) < (hi_k, hi_li)]
+                # When hint_pg >= 2 and a valid candidate already exists on page >= 2 inside the window,
+                # prefer page >= 2 over splitting/echoing a page-1 block.
+                if hint_pg >= 2 and in_window:
+                    non_p0_win = [c for c in in_window if prose_stream[c[0]][0] > 0]
+                    if non_p0_win:
+                        in_window = non_p0_win
                 if not in_window:
-                    hint_pg = prose_page_hints.get(pid, 0)
                     lo_on_p0 = (lo_k < len(prose_stream) and prose_stream[lo_k][0] == 0)
+                    has_non_p0_resolved = any(prose_stream[c[0]][0] > 0 for c in resolved)
                     in_window = [
                         c for c in resolved
                         if not (
                             hint_pg >= 2
                             and prose_stream[c[0]][0] == 0
                             and not (
-                                c[3]
+                                not has_non_p0_resolved
+                                and c[3]
                                 and c[2] <= 16
                                 and lo_on_p0
                                 and prev_pid_found not in (None, "Abstract")
+                                and "Abstract" not in (block_line_items.get(c[0]) or {}).values()
                             )
                         )
                     ]
                 if in_window:
-                    best = min(in_window, key=lambda c: (c[0], c[1], c[2]))
+                    # Prefer clean line-level splits & block-start matches over unverified mid-block Tier-2 echoes
+                    best = min(
+                        in_window,
+                        key=lambda c: (0 if (c[3] or c[2] <= 64) else 1, c[0], c[1], c[2]),
+                    )
                     best_k, best_li = best[0], best[1]
                     block_line_items.setdefault(best_k, {})[best_li] = pid
                     assigned_loc_by_pid[pid] = (best_k, best_li)
@@ -1488,10 +1700,11 @@ def build_regions(
                     sfs = (sw_sum / sc_sum) if sc_sum > 0 else b[7]
                     sub_bno = next_synth_bno_per_page[p_idx]
                     next_synth_bno_per_page[p_idx] += 1
+                    is_last_seg = (seg_end >= len(blines))
                     sub_words = [
                         (w[0], w[1], w[2], w[3], w[4], w[5], sub_bno, w[7], w[8])
                         for w in orig_words
-                        if seg_start <= w[7] < seg_end
+                        if w[7] >= seg_start and (is_last_seg or w[7] < seg_end)
                     ]
                     if sub_words:
                         words_by_page_bno[(p_idx, sub_bno)] = sub_words
@@ -1569,24 +1782,30 @@ def build_regions(
                     col_rank = 0 if (x0 < pw * 0.35 and x1 > pw * 0.65) else (1 if (x0 + x1) / 2.0 < pw / 2.0 else 2)
                     prose_reg_rows.append([pid, p_idx, col_rank, x0, y0, x1, y1, y0 - pad_y, y1 + pad_y])
 
-            # Prevent pad_y from creating overlap between vertically non-overlapping adjacent paragraphs in the same column
-            by_page_col: dict[tuple[int, int], list[list[Any]]] = {}
+            # Prevent pad_y from creating or inflating overlap between vertically adjacent paragraphs
+            # that share horizontal extent on the same page (handles single-column short lines & two-column layouts).
+            by_page: dict[int, list[list[Any]]] = {}
             for row in prose_reg_rows:
-                by_page_col.setdefault((row[1], row[2]), []).append(row)
-            for grp in by_page_col.values():
+                by_page.setdefault(row[1], []).append(row)
+            for grp in by_page.values():
                 grp.sort(key=lambda r: (r[4], r[6]))
-                for idx_g in range(len(grp) - 1):
+                for idx_g in range(len(grp)):
                     prev_r = grp[idx_g]
-                    cur_r = grp[idx_g + 1]
-                    if (
-                        prev_r[0] != cur_r[0]
-                        and prev_r[6] <= cur_r[4]
-                        and min(prev_r[5], cur_r[5]) > max(prev_r[3], cur_r[3])
-                        and prev_r[8] > cur_r[7]
-                    ):
-                        mid_y = (prev_r[6] + cur_r[4]) / 2.0
-                        prev_r[8] = mid_y
-                        cur_r[7] = mid_y
+                    for j_g in range(idx_g + 1, len(grp)):
+                        cur_r = grp[j_g]
+                        if cur_r[4] > prev_r[6] + 2.0 * pad_y + 1.0:
+                            break
+                        if prev_r[0] == cur_r[0]:
+                            continue
+                        if min(prev_r[5], cur_r[5]) <= max(prev_r[3], cur_r[3]):
+                            continue
+                        if prev_r[6] <= cur_r[4] + 2.0 * pad_y and prev_r[8] > cur_r[7]:
+                            mid_y = (prev_r[6] + cur_r[4]) / 2.0
+                            new_prev_y1 = max(prev_r[4], min(prev_r[8], mid_y))
+                            new_cur_y0 = min(cur_r[6], max(cur_r[7], mid_y))
+                            if new_prev_y1 <= new_cur_y0:
+                                prev_r[8] = new_prev_y1
+                                cur_r[7] = new_cur_y0
 
             for pid, p_idx, col_rank, x0, _y0, x1, _y1, py0, py1 in prose_reg_rows:
                 pw, ph = page_dims[p_idx]
