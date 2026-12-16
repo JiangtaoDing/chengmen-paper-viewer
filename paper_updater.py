@@ -40,6 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,8 @@ REQUIRED_RELEASE_FILES: tuple[str, ...] = (
 HOST_RELOAD_PREFIXES: tuple[str, ...] = (
     "hooks.json",
     "mcp_config.json",
+    ".mcp.json",
+    ".codex-plugin/",
     "sidecars/paper_viewer/sidecar.json",
     "rules/",
     "skills/",
@@ -100,6 +103,7 @@ HOST_RELOAD_PREFIXES: tuple[str, ...] = (
 LEGACY_MANAGED_TOP_FILES: frozenset[str] = frozenset({
     "plugin.json",
     "mcp_config.json",
+    ".mcp.json",
     "hooks.json",
     "mcp_server.py",
     "paper_viewer.py",
@@ -118,6 +122,7 @@ LEGACY_MANAGED_TOP_FILES: frozenset[str] = frozenset({
 })
 
 LEGACY_MANAGED_DIRS: tuple[str, ...] = (
+    ".codex-plugin",
     "assets",
     "rules",
     "skills",
@@ -373,17 +378,21 @@ def _build_candidate_urls(
     *,
     mirror_prefix: str = "",
     use_builtin_fallbacks: bool = True,
+    allow_custom_primary_host: bool = False,
+    trusted_custom_hosts: set[str] | None = None,
 ) -> tuple[list[tuple[str, bool]], set[str]]:
     """Return ordered list of ``(url, via_mirror)`` candidates and allowed hosts."""
     candidates: list[tuple[str, bool]] = []
     extra_hosts: set[str] = set()
+    if trusted_custom_hosts:
+        extra_hosts.update(h.lower() for h in trusted_custom_hosts if h)
     primary = str(primary_url or "").strip()
     if not primary:
         return candidates, extra_hosts
 
-    # Allow custom primary host when overridden via env/param for lab intranet or tests
+    # Only allow a non-GitHub primary host when explicitly opted in by local config/env
     p_host = (urllib.parse.urlparse(primary).hostname or "").lower()
-    if p_host:
+    if allow_custom_primary_host and p_host:
         extra_hosts.add(p_host)
 
     clean_mirror = ""
@@ -771,6 +780,106 @@ def _list_existing_managed_files(plugin_root: Path) -> set[str]:
     return managed
 
 
+def _merge_customized_mcp_json(existing_bytes: bytes, incoming_bytes: bytes) -> bytes | None:
+    """Preserve machine-local Codex `.mcp.json` overrides (python path, cwd, --data-dir) across updates."""
+    try:
+        old_obj = json.loads(existing_bytes.decode("utf-8-sig"))
+        new_obj = json.loads(incoming_bytes.decode("utf-8-sig"))
+    except Exception:
+        return None
+    if not isinstance(old_obj, dict) or not isinstance(new_obj, dict):
+        return None
+    old_servers = old_obj.get("mcpServers")
+    new_servers = new_obj.get("mcpServers")
+    if not isinstance(old_servers, dict) or not isinstance(new_servers, dict):
+        return None
+    old_srv = old_servers.get("chengmen_viewer")
+    new_srv = new_servers.get("chengmen_viewer")
+    if not isinstance(old_srv, dict) or not isinstance(new_srv, dict):
+        return None
+
+    old_cmd = str(old_srv.get("command") or "").strip()
+    old_cwd = str(old_srv.get("cwd") or "").strip()
+    old_args = [str(a) for a in (old_srv.get("args") or [])] if isinstance(old_srv.get("args"), list) else []
+    new_args = [str(a) for a in (new_srv.get("args") or [])] if isinstance(new_srv.get("args"), list) else []
+
+    has_custom_cmd = bool(old_cmd and (os.path.isabs(old_cmd) or "/" in old_cmd or "\\" in old_cmd))
+    has_custom_cwd = bool(old_cwd)
+    has_data_dir = "--data-dir" in old_args
+    has_abs_script = any(
+        (os.path.isabs(a) or "/" in a or "\\" in a) and a.replace("\\", "/").endswith("mcp_server.py")
+        for a in old_args
+    )
+    if not (has_custom_cmd or has_custom_cwd or has_data_dir or has_abs_script):
+        return None
+
+    merged_srv = dict(new_srv)
+    if old_cmd:
+        merged_srv["command"] = old_cmd
+    if old_cwd:
+        merged_srv["cwd"] = old_cwd
+    if isinstance(old_srv.get("env"), dict):
+        merged_env = dict(new_srv.get("env") or {}) if isinstance(new_srv.get("env"), dict) else {}
+        merged_env.update(old_srv["env"])
+        merged_srv["env"] = merged_env
+
+    # Preserve existing custom args while adopting any new flag pairs introduced by the incoming release (e.g. --host-mode)
+    merged_args = list(old_args)
+    i = 0
+    while i < len(new_args):
+        tok = new_args[i]
+        if tok.startswith("--") and tok not in merged_args:
+            merged_args.append(tok)
+            if i + 1 < len(new_args) and not new_args[i + 1].startswith("-"):
+                merged_args.append(new_args[i + 1])
+                i += 2
+                continue
+        i += 1
+    merged_srv["args"] = merged_args
+
+    merged_root = dict(new_obj)
+    merged_servers = dict(new_servers)
+    merged_servers["chengmen_viewer"] = merged_srv
+    merged_root["mcpServers"] = merged_servers
+    return (json.dumps(merged_root, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _normalize_mcp_json_for_reload_hash(path: Path) -> str:
+    """Hash structural `.mcp.json` fields while ignoring machine-local path overrides."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return sha256_text_normalized(path)
+    if not isinstance(raw, dict) or not isinstance(raw.get("mcpServers"), dict):
+        return sha256_text_normalized(path)
+    norm_servers: dict[str, Any] = {}
+    for sname, scfg in raw["mcpServers"].items():
+        if not isinstance(scfg, dict):
+            norm_servers[sname] = scfg
+            continue
+        if sname != "chengmen_viewer":
+            norm_servers[sname] = scfg
+            continue
+        raw_args = [str(a) for a in (scfg.get("args") or [])] if isinstance(scfg.get("args"), list) else []
+        norm_args: list[str] = []
+        idx = 0
+        while idx < len(raw_args):
+            tok = raw_args[idx]
+            if tok == "--data-dir":
+                idx += 2
+                continue
+            if tok.replace("\\", "/").endswith("mcp_server.py"):
+                norm_args.append("mcp_server.py")
+            else:
+                norm_args.append(tok)
+            idx += 1
+        norm_servers[sname] = {
+            "args": norm_args,
+            "env": scfg.get("env") if isinstance(scfg.get("env"), dict) else {},
+        }
+    return sha256_bytes(json.dumps(norm_servers, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
 def _prune_empty_parents(path: Path, stop_root: Path) -> None:
     cur = path.parent
     stop = stop_root.resolve()
@@ -832,8 +941,18 @@ class PaperUpdater:
             st = self._default_state()
             if not self.state_path.is_file():
                 return st
+            raw_text: str | None = None
+            for attempt in range(4):
+                try:
+                    raw_text = self.state_path.read_text(encoding="utf-8-sig")
+                    break
+                except (PermissionError, OSError):
+                    if attempt < 3:
+                        time.sleep(0.025 * (attempt + 1))
+            if raw_text is None:
+                return st
             try:
-                raw = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
+                raw = json.loads(raw_text)
                 if not isinstance(raw, dict):
                     return st
                 for k in (
@@ -876,11 +995,34 @@ class PaperUpdater:
             return DEFAULT_BETA_MANIFEST_URL
         return DEFAULT_MANIFEST_URL
 
+    @staticmethod
+    def _backup_sort_key(backup_dir: Path, meta: dict[str, Any] | None = None) -> tuple[float, int, str]:
+        ts = 0.0
+        if isinstance(meta, dict):
+            raw_iso = str(meta.get("created_at") or "").strip()
+            if raw_iso:
+                try:
+                    dt = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ts = dt.timestamp()
+                except Exception:
+                    ts = 0.0
+        try:
+            meta_p = backup_dir / "backup_meta.json"
+            st = meta_p.stat() if meta_p.is_file() else backup_dir.stat()
+            mtime_ns = int(st.st_mtime_ns)
+            if ts <= 0.0:
+                ts = float(st.st_mtime)
+        except OSError:
+            mtime_ns = 0
+        return (ts, mtime_ns, backup_dir.name)
+
     def list_backups(self) -> list[dict[str, Any]]:
         if not self.backups_dir.is_dir():
             return []
-        entries: list[dict[str, Any]] = []
-        for d in sorted(self.backups_dir.iterdir(), key=lambda p: p.name, reverse=True):
+        ranked: list[tuple[tuple[float, int, str], dict[str, Any]]] = []
+        for d in self.backups_dir.iterdir():
             if not d.is_dir():
                 continue
             meta_p = d / "backup_meta.json"
@@ -889,26 +1031,46 @@ class PaperUpdater:
             try:
                 meta = json.loads(meta_p.read_text(encoding="utf-8-sig"))
                 if isinstance(meta, dict):
-                    entries.append({
-                        "backup_id": d.name,
-                        "from_version": str(meta.get("from_version") or ""),
-                        "to_version": str(meta.get("to_version") or ""),
-                        "created_at": str(meta.get("created_at") or ""),
-                        "file_count": len(meta.get("backed_up_files") or []),
-                    })
+                    ranked.append((
+                        self._backup_sort_key(d, meta),
+                        {
+                            "backup_id": d.name,
+                            "from_version": str(meta.get("from_version") or ""),
+                            "to_version": str(meta.get("to_version") or ""),
+                            "created_at": str(meta.get("created_at") or ""),
+                            "file_count": len(meta.get("backed_up_files") or []),
+                        },
+                    ))
             except Exception:
                 continue
-        return entries
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        return [entry for _, entry in ranked]
 
     def _prune_old_backups(self) -> None:
         if not self.backups_dir.is_dir():
             return
-        all_dirs = [d for d in sorted(self.backups_dir.iterdir(), key=lambda p: p.name, reverse=True) if d.is_dir()]
-        valid_dirs = [d for d in all_dirs if (d / "backup_meta.json").is_file()]
-        legacy_dirs = [d for d in all_dirs if not (d / "backup_meta.json").is_file()]
-        for old in valid_dirs[MAX_BACKUPS:]:
+        valid_ranked: list[tuple[tuple[float, int, str], Path]] = []
+        legacy_ranked: list[tuple[tuple[float, int, str], Path]] = []
+        for d in self.backups_dir.iterdir():
+            if not d.is_dir():
+                continue
+            meta_p = d / "backup_meta.json"
+            if meta_p.is_file():
+                meta: dict[str, Any] | None = None
+                try:
+                    raw = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict):
+                        meta = raw
+                except Exception:
+                    meta = None
+                valid_ranked.append((self._backup_sort_key(d, meta), d))
+            else:
+                legacy_ranked.append((self._backup_sort_key(d, None), d))
+        valid_ranked.sort(key=lambda pair: pair[0], reverse=True)
+        legacy_ranked.sort(key=lambda pair: pair[0], reverse=True)
+        for _, old in valid_ranked[MAX_BACKUPS:]:
             shutil.rmtree(old, ignore_errors=True)
-        for old in legacy_dirs[MAX_BACKUPS:]:
+        for _, old in legacy_ranked[MAX_BACKUPS:]:
             shutil.rmtree(old, ignore_errors=True)
 
     def get_status(self) -> dict[str, Any]:
@@ -1064,6 +1226,7 @@ class PaperUpdater:
             manifest_url,
             mirror_prefix=st["mirror_url"],
             use_builtin_fallbacks=use_fallbacks,
+            allow_custom_primary_host=bool(self._explicit_manifest_url),
         )
 
         last_err = ""
@@ -1119,7 +1282,13 @@ class PaperUpdater:
         res["error"] = st["last_error"]
         return res
 
-    def _apply_git_update(self, target_version: str, install: dict[str, Any]) -> dict[str, Any]:
+    def _apply_git_update(
+        self,
+        target_version: str,
+        install: dict[str, Any],
+        *,
+        auto_pip: bool = False,
+    ) -> dict[str, Any]:
         if install.get("git_dirty"):
             raise RuntimeError("Git 工作区存在未提交改动，已拒绝自动更新。")
 
@@ -1168,6 +1337,13 @@ class PaperUpdater:
         )
         new_host_hashes = self._snapshot_host_config_hashes()
         new_collab_hashes = self._snapshot_collab_server_hashes()
+        pip_required = bool(prev_req_hash and new_req_hash and prev_req_hash != new_req_hash)
+        pip_synced = False
+        pip_error = ""
+        if pip_required and auto_pip:
+            pip_synced, pip_error = self._maybe_sync_pip()
+            if pip_synced:
+                pip_required = False
         return {
             "ok": True,
             "mode": "git",
@@ -1177,8 +1353,9 @@ class PaperUpdater:
             "server_mjs_changed": prev_server_hash != new_server_hash,
             "collab_server_changed": prev_collab_hashes != new_collab_hashes,
             "requires_host_reload": prev_host_hashes != new_host_hashes,
-            "pip_required": bool(prev_req_hash and new_req_hash and prev_req_hash != new_req_hash),
-            "pip_synced": False,
+            "pip_required": pip_required,
+            "pip_synced": pip_synced,
+            "pip_error": pip_error,
         }
 
     def _snapshot_collab_server_hashes(self) -> dict[str, str]:
@@ -1201,7 +1378,10 @@ class PaperUpdater:
             if any(rel == p or rel.startswith(p) for p in HOST_RELOAD_PREFIXES):
                 fp = self.plugin_root / rel
                 if fp.is_file():
-                    out[rel] = sha256_text_normalized(fp)
+                    if rel == ".mcp.json":
+                        out[rel] = _normalize_mcp_json_for_reload_hash(fp)
+                    else:
+                        out[rel] = sha256_text_normalized(fp)
         # Track plugin.json structural fields while ignoring pure version bumps
         pj = read_plugin_manifest(self.plugin_root)
         if pj:
@@ -1271,7 +1451,10 @@ class PaperUpdater:
 
             # Git install path (only when worktree is clean)
             if install["mode"] == "git":
-                res = self._apply_git_update(target_ver, install)
+                try:
+                    res = self._apply_git_update(target_ver, install, auto_pip=auto_pip)
+                except RuntimeError as exc:
+                    return {"ok": False, "error": str(exc)}
                 st["last_update"] = {
                     "from_version": res["previous_version"],
                     "to_version": res["new_version"],
@@ -1292,11 +1475,23 @@ class PaperUpdater:
             asset = manifest["asset"]
             expected_sha = asset["sha256"]
             use_fallbacks = not bool(self._explicit_manifest_url)
+            trusted_manifest_hosts: set[str] = set()
+            if self._explicit_manifest_url:
+                m_host = (urllib.parse.urlparse(self._explicit_manifest_url).hostname or "").lower()
+                if m_host:
+                    trusted_manifest_hosts.add(m_host)
             candidates, extra_hosts = _build_candidate_urls(
                 asset["url"],
                 mirror_prefix=st["mirror_url"],
                 use_builtin_fallbacks=use_fallbacks,
+                allow_custom_primary_host=False,
+                trusted_custom_hosts=trusted_manifest_hosts,
             )
+            if not is_allowed_download_url(asset["url"], extra_allowed_hosts=extra_hosts):
+                return {
+                    "ok": False,
+                    "error": f"拒绝从不受信任的地址下载更新包：{asset['url']}",
+                }
 
             self.staging_dir.mkdir(parents=True, exist_ok=True)
             stage_zip = self.staging_dir / f"chengmen-paper-viewer-v{target_ver}.zip"
@@ -1360,7 +1555,12 @@ class PaperUpdater:
                 prev_collab_hashes = self._snapshot_collab_server_hashes()
 
                 # Create snapshot backup BEFORE mutating any live file
-                backup_id = f"v{local_ver}_{_now_stamp()}"
+                base_backup_id = f"v{local_ver}_{_now_stamp()}"
+                backup_id = base_backup_id
+                suffix_idx = 1
+                while (self.backups_dir / backup_id).exists():
+                    backup_id = f"{base_backup_id}_{suffix_idx}"
+                    suffix_idx += 1
                 backup_dir = self.backups_dir / backup_id
                 backup_files_dir = backup_dir / "files"
                 backup_files_dir.mkdir(parents=True, exist_ok=True)
@@ -1392,7 +1592,12 @@ class PaperUpdater:
                     for rel in new_rel_files:
                         src_new = unpacked_root / rel
                         dst_live = self.plugin_root / rel
-                        _atomic_write_bytes(dst_live, src_new.read_bytes())
+                        payload_bytes = src_new.read_bytes()
+                        if rel == ".mcp.json" and dst_live.is_file():
+                            merged_mcp = _merge_customized_mcp_json(dst_live.read_bytes(), payload_bytes)
+                            if merged_mcp is not None:
+                                payload_bytes = merged_mcp
+                        _atomic_write_bytes(dst_live, payload_bytes)
                         written_rels.append(rel)
 
                     # Clean stale managed files removed in the new release
@@ -1452,6 +1657,8 @@ class PaperUpdater:
                     except Exception as rb_exc:
                         rollback_ok = False
                         rollback_err = str(rb_exc)
+                    if rollback_ok:
+                        shutil.rmtree(backup_dir, ignore_errors=True)
                     return {
                         "ok": False,
                         "rolled_back": rollback_ok,
@@ -1530,6 +1737,19 @@ class PaperUpdater:
         if not _UPDATE_EXEC_LOCK.acquire(blocking=False):
             return {"ok": False, "error": "已有更新任务正在执行，请稍候。"}
         try:
+            install = detect_install_info(self.plugin_root)
+            if install["dev_protected"]:
+                return {
+                    "ok": False,
+                    "dev_protected": True,
+                    "error": install["reason"] or "当前目录处于开发保护状态，已拒绝回滚覆写。",
+                }
+            if install["mode"] == "git":
+                return {
+                    "ok": False,
+                    "error": "Git 克隆安装模式请直接使用 git checkout / git reset 回滚。",
+                }
+
             backups = self.list_backups()
             if not backups:
                 return {"ok": False, "error": "没有可回滚的历史备份。"}
@@ -1559,7 +1779,11 @@ class PaperUpdater:
             )
             prev_collab_hashes = self._snapshot_collab_server_hashes()
 
-            for rel in added_files:
+            current_managed = _list_existing_managed_files(self.plugin_root)
+            to_remove = (current_managed - set(backed_up)) | set(added_files)
+            for rel in sorted(to_remove):
+                if rel == ".chengmen_install.json":
+                    continue
                 fp = self.plugin_root / rel
                 if fp.is_file():
                     fp.unlink()

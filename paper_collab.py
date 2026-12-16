@@ -1318,11 +1318,28 @@ def build_diff_pdf_for(
 
         out_pdf = diff_pdf_path_for(p)
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(built_pdf, out_pdf)
+        tmp_out = out_pdf.parent / f".{out_pdf.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            shutil.copy2(built_pdf, tmp_out)
+            os.replace(tmp_out, out_pdf)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
 
     page_count = 0
-    with pymupdf.open(str(out_pdf)) as doc:
-        page_count = len(doc)
+    pdf_bytes = out_pdf.read_bytes()
+    pv_mod = sys.modules.get("paper_viewer")
+    mupdf_lock = getattr(pv_mod, "_mupdf_lock", None) if pv_mod is not None else None
+    if mupdf_lock is not None:
+        with mupdf_lock:
+            with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+                page_count = len(doc)
+    else:
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            page_count = len(doc)
 
     elapsed = round(time.monotonic() - t0, 2)
     return {
@@ -1955,6 +1972,24 @@ class LanRoomManager:
             "shared_rooms": self._list_shared_rooms_locked(),
         }
 
+    def _flush_running_locked(self, timeout: float = 1.5) -> bool:
+        """Best-effort flush of dirty OT buffers on the live collab_server before termination."""
+        if self._port <= 0 or not self._admin_token:
+            return False
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=max(0.4, float(timeout)))
+        try:
+            conn.request("POST", "/api/admin/flush", headers={"X-Admin-Token": self._admin_token})
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status == 200
+        except Exception:
+            return False
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _maybe_hot_upgrade_server_locked(
         self,
         store_dir: Path,
@@ -2006,6 +2041,9 @@ class LanRoomManager:
         prev_active = self._active_pdf
         prev_pid = self._proc.pid if self._proc is not None else self._detached_pid
         self._last_upgrade_restart_at = now_m
+
+        # Flush any buffered OT edits before terminating outdated server
+        self._flush_running_locked(timeout=1.5)
 
         # Terminate outdated server without clearing room_tokens_vault.json or losing extra rooms in collab_rooms.json
         if self._proc is not None and self._proc.poll() is None:
@@ -2512,40 +2550,41 @@ class LanRoomManager:
                         rid_all = str((r_obj or {}).get("roomId") or "")
                         if rid_all:
                             self._delete_room_on_running_locked(rid_all)
+            # Flush any pending OT edits before stopping the server process
+            self._flush_running_locked(timeout=1.5)
             proc = self._proc
             detached_pid = self._detached_pid
             self._reset_locked()
-        extra_pids: set[int] = set()
-        if detached_pid > 0:
-            extra_pids.add(detached_pid)
-        for fname, is_json in (("lan_server.json", True), ("lan_server.pid", False)):
-            fp = store_dir / fname
-            if fp.is_file():
+            extra_pids: set[int] = set()
+            if detached_pid > 0:
+                extra_pids.add(detached_pid)
+            for fname, is_json in (("lan_server.json", True), ("lan_server.pid", False)):
+                fp = store_dir / fname
+                if fp.is_file():
+                    try:
+                        if is_json:
+                            obj = json.loads(fp.read_text(encoding="utf-8"))
+                            if isinstance(obj, dict) and int(obj.get("pid") or 0) > 0:
+                                extra_pids.add(int(obj["pid"]))
+                        else:
+                            v = int(fp.read_text(encoding="utf-8").strip())
+                            if v > 0:
+                                extra_pids.add(v)
+                    except Exception:
+                        pass
+            if proc is not None and proc.poll() is None:
+                extra_pids.discard(proc.pid)
                 try:
-                    if is_json:
-                        obj = json.loads(fp.read_text(encoding="utf-8"))
-                        if isinstance(obj, dict) and int(obj.get("pid") or 0) > 0:
-                            extra_pids.add(int(obj["pid"]))
-                    else:
-                        v = int(fp.read_text(encoding="utf-8").strip())
-                        if v > 0:
-                            extra_pids.add(v)
+                    proc.terminate()
+                    proc.wait(timeout=3)
                 except Exception:
-                    pass
-        if proc is not None and proc.poll() is None:
-            extra_pids.discard(proc.pid)
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        for pid in extra_pids:
-            self._terminate_pid(pid)
-        self._clear_runtime_manifest_files(store_dir)
-        with self._lock:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for pid in extra_pids:
+                self._terminate_pid(pid)
+            self._clear_runtime_manifest_files(store_dir)
             self._prune_persisted_rooms_store_locked(
                 store_dir,
                 remove_pdf=pdf_path if pdf_path else None,
@@ -2867,10 +2906,21 @@ def collab_http_proxy(
                 break
         return {"ok": False, "status": 0, "data": {}, "error": f"无法连接协同房间 ({host}:{port}): {last_exc}"}
 
-    # Public/domain collab servers: standard opener with connect/read timeout
+    # Public/domain collab servers: strict no-redirect opener to prevent SSRF & X-Collab-Token leakage
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req_obj, fp, code, msg, hdrs, newurl):
+            raise urllib.error.HTTPError(
+                req_obj.full_url,
+                code,
+                f"Blocked HTTP redirect ({code}) in collab_http_proxy",
+                hdrs,
+                fp,
+            )
+
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     req = urllib.request.Request(raw_url, data=body_bytes, headers=headers, method=meth)
     try:
-        with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+        with opener.open(req, timeout=read_timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip() else {}
             return {"ok": True, "status": resp.status, "data": data}

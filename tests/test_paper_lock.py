@@ -1070,6 +1070,22 @@ class TestCliAndPowerShellLauncher(unittest.TestCase):
                 })
                 self.assertEqual(out["decision"], "allow", f"Expected ALLOW for: {cmd}")
 
+    def test_v110_split_shell_segments_windows_trailing_backslash_and_posix_escapes(self) -> None:
+        # L4: Windows trailing-backslash quoted dir path must NOT swallow subsequent command segment
+        segs_win = paper_lock._split_shell_segments('cd "G:\\dir\\"; rm -f paper/main.tex')
+        self.assertEqual(segs_win, ['cd "G:\\dir\\"', 'rm -f paper/main.tex'])
+
+        segs_win_and = paper_lock._split_shell_segments('cd "C:\\work\\sub\\" && echo hi > main.tex')
+        self.assertEqual(segs_win_and, ['cd "C:\\work\\sub\\"', 'echo hi > main.tex'])
+
+        # Even backslashes before quote closes double quotes in POSIX too
+        segs_even = paper_lock._split_shell_segments('echo "foo\\\\" && rm main.tex')
+        self.assertEqual(segs_even, ['echo "foo\\\\"', 'rm main.tex'])
+
+        # Genuine POSIX escaped quotes inside double quotes remain intact (no false split)
+        segs_posix = paper_lock._split_shell_segments('python -c "x = \\"a\\"; y = \\"b\\"" ; echo done')
+        self.assertEqual(segs_posix, ['python -c "x = \\"a\\"; y = \\"b\\""', 'echo done'])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

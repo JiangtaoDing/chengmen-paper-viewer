@@ -55,13 +55,24 @@ function resolvePythonExe() {
     return process.env.CHENGMEN_PYTHON.trim();
   }
   const candidates = [];
+  if (process.env.VIRTUAL_ENV) {
+    candidates.push(
+      join(process.env.VIRTUAL_ENV, 'Scripts', 'python.exe'),
+      join(process.env.VIRTUAL_ENV, 'bin', 'python3'),
+      join(process.env.VIRTUAL_ENV, 'bin', 'python'),
+    );
+  }
   if (process.env.CONDA_PREFIX) {
     candidates.push(
       join(process.env.CONDA_PREFIX, 'python.exe'),
       join(process.env.CONDA_PREFIX, 'bin', 'python'),
     );
   }
-  candidates.push('python', 'python3');
+  if (process.platform === 'win32') {
+    candidates.push('python', 'python3');
+  } else {
+    candidates.push('python3', 'python');
+  }
   for (const cand of candidates) {
     try {
       execFileSync(cand, ['-c', 'import pymupdf'], {
@@ -74,7 +85,7 @@ function resolvePythonExe() {
       // try next candidate
     }
   }
-  return 'python';
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 const PYTHON_EXE = resolvePythonExe();
@@ -241,7 +252,11 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
     || (curFp !== pyProcCodeFingerprint)
     || (forceIfStale && Boolean(curViewerHash) && curViewerHash !== pyProcViewerHash);
   if (pyProc && !pyProc.killed && pyProc.exitCode === null) {
-    if (!isStale || (!forceIfStale && pendingRpc.size > 0)) {
+    if (!isStale) {
+      return pyProc;
+    }
+    if (pendingRpc.size > 0) {
+      workerNeedsRestart = true;
       return pyProc;
     }
     try {
@@ -256,7 +271,7 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
   pyProcViewerHash = viewerHashComputed ? curViewerHash : getViewerContentHash();
   const child = spawn(
     PYTHON_EXE,
-    ['-B', MCP_SERVER_PY, '--data-dir', DATA_DIR],
+    ['-B', MCP_SERVER_PY, '--data-dir', DATA_DIR, '--host-mode', 'app'],
     {
       cwd: PLUGIN_ROOT,
       env: {
@@ -270,6 +285,9 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
       windowsHide: true,
     },
   );
+  if (child.stdin) {
+    child.stdin.on('error', () => {});
+  }
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   rl.on('line', (line) => {
@@ -282,6 +300,9 @@ function ensurePythonWorker({ forceIfStale = false } = {}) {
         pendingRpc.delete(msg.id);
         clearTimeout(entry.timer);
         entry.resolve(msg);
+        if (workerNeedsRestart && pendingRpc.size === 0) {
+          setImmediate(recyclePythonWorkerIfIdle);
+        }
       }
     } catch (err) {
       console.error('[chengmen-sidecar] invalid JSON from mcp_server.py:', err);
@@ -328,6 +349,9 @@ function callMcpRpc(method, params = {}, timeoutMs = 65000, { forceIfStale = fal
     const id = nextRpcId++;
     const timer = setTimeout(() => {
       pendingRpc.delete(id);
+      if (workerNeedsRestart && pendingRpc.size === 0) {
+        setImmediate(recyclePythonWorkerIfIdle);
+      }
       reject(new Error(`MCP RPC '${method}' timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
@@ -337,6 +361,9 @@ function callMcpRpc(method, params = {}, timeoutMs = 65000, { forceIfStale = fal
       if (err) {
         pendingRpc.delete(id);
         clearTimeout(timer);
+        if (workerNeedsRestart && pendingRpc.size === 0) {
+          setImmediate(recyclePythonWorkerIfIdle);
+        }
         reject(err);
       }
     });
@@ -579,7 +606,10 @@ server.listen(PORT, BIND_HOST, () => {
   console.log(`[chengmen-paper-viewer] sidecar listening on http://${BIND_HOST}:${PORT} (python=${PYTHON_EXE}, data=${DATA_DIR})`);
 });
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   if (pyProc && !pyProc.killed) {
     try {
       pyProc.kill();
@@ -587,6 +617,15 @@ function shutdown() {
       // ignore
     }
   }
+  if (typeof server.closeAllConnections === 'function') {
+    try {
+      server.closeAllConnections();
+    } catch {
+      // ignore
+    }
+  }
+  const forceExit = setTimeout(() => process.exit(0), 1000);
+  if (typeof forceExit.unref === 'function') forceExit.unref();
   server.close(() => process.exit(0));
 }
 

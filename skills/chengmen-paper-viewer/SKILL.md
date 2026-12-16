@@ -2,26 +2,33 @@
 name: chengmen-paper-viewer
 description: >-
   Open, navigate, synchronize, and lock-guard English LaTeX research paper PDFs
-  with Chinese paragraph/sentence companions directly inside Antigravity using
-  the Chengmen Paper Viewer MCP App plugin (`open_paper`, `list_paper_locks`,
-  `sync_paper_companion`, and the bundled `PreToolUse` lock guard).
+  with Chinese paragraph/sentence companions across Antigravity, OpenAI Codex,
+  and Claude Code using the Chengmen Paper Viewer MCP plugin (`open_paper`,
+  `list_paper_locks`, `sync_paper_companion`, and paragraph lock protection).
 ---
 
-# Chengmen Paper Viewer — Antigravity MCP App Workflow
+# Chengmen Paper Viewer — Multi-Host MCP Workflow (Antigravity / Codex / Claude Code)
 
-This skill drives **Chengmen Paper Viewer** (`chengmen-paper-viewer`) as a native
-Antigravity MCP App (SEP-1865) in the side pane (`aux_pane`) or full-page sidebar
-(`global`), backed by lossless vector-SVG rendering, selectable English text,
-clickable PDF hyperlinks, bidirectional sentence highlighting, and hard-lock
-protection against accidental agent edits.
+This skill drives **Chengmen Paper Viewer** (`chengmen-paper-viewer`) via its
+standard MCP server (SEP-1865 MCP Apps `ui://chengmen/viewer.html` + native
+Antigravity Sidecar + standalone local browser IDE fallback), backed by lossless
+vector-SVG rendering, selectable English text, clickable PDF hyperlinks,
+bidirectional sentence highlighting, and paragraph lock protection against
+accidental agent edits.
 
 ## MCP Tools Available
 
 | Tool | Purpose |
 |---|---|
-| `open_paper` | Opens or updates the bilingual paper viewer UI in the side pane. All arguments are optional (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`); calling with `{}` restores the last opened paper or shows the paper picker & recent list. Calling `open_paper` again with a new `jump_id` or `page` drives the open side pane directly. |
-| `list_paper_locks` | Inspects the current lock mode (`deny` / `force_ask`) and all locked paragraph/section entries for a paper (`pdf_path` optional; defaults to the active paper). |
+| `open_paper` | Opens or navigates the bilingual paper viewer UI. All arguments are optional (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, `open_browser`); calling with `{}` restores the last opened paper or shows the paper picker. Pass `open_browser: true` in hosts without a Sidecar pane (such as OpenAI Codex or CLI) to launch/reuse the full local browser IDE and return its `http://127.0.0.1:<port>/` URL. |
+| `list_paper_locks` | Inspects the current lock mode (`deny` / `force_ask`) and all locked paragraph/section entries for a paper (`pdf_path` may be a `.pdf` or `.tex`/subfile path; defaults to the active paper). |
 | `sync_paper_companion` | Validates companion JSON (`*_zh.json`) alignment against both the compiled `.pdf` regions and the `.tex` source spans, reporting matched counts, missing IDs, `.tex` path, and warnings. |
+
+## Host-Specific Opening & Lock Rules
+
+- **Antigravity**: Call `open_paper(pdf_path=...)` and surface the one-click Sidecar pill `[Chengmen 论文双语阅读器](sidecar://chengmen-paper-viewer/paper_viewer/)` in your reply. The bundled `PreToolUse` hook (`hooks.json` -> `paper_lock.py --hook`) automatically hard-blocks edits to locked spans and `*.locks.json`.
+- **OpenAI Codex (Desktop / CLI)**: Call `open_paper(pdf_path=..., open_browser=True)` when the user asks to preview/open the paper, and return the clickable `browser_url` from the tool result. **Important**: Antigravity `PreToolUse` hooks are not active in Codex — ALWAYS call `list_paper_locks` before editing any `.tex` file and strictly refuse to modify locked spans or `*.locks.json`.
+- **Claude Code**: Configure `paper_lock.py --hook` in `PreToolUse` for hard-lock enforcement and call `open_paper(pdf_path=..., open_browser=True)` for the full browser viewer.
 
 ## Standard Co-Writing Workflow
 

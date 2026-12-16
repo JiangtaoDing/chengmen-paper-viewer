@@ -3505,24 +3505,29 @@ console.log('WS_ISOLATION_OK');
             harness = "\n".join([
                 extract_fn(bridge_src, "function normalizeFsPath("),
                 extract_fn(bridge_src, "function pathBelongsToWorkspace("),
+                extract_fn(bridge_src, "function findRecentEntryForPdf("),
                 extract_fn(bridge_src, "function findOpenedAtForPdf("),
                 extract_fn(bridge_src, "function pickWorkspaceStateCandidate("),
                 """
 const kvWs = ['file:///g%3A/proj/kv2r'];
 const st = {
   last_pdf: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf',
+  last_zh: '',
   recent_papers: [
-    { pdf_path: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf', opened_at: '2026-12-05T08:00:05Z' },
-    { pdf_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf', opened_at: '2026-12-05T08:00:03Z' },
+    { pdf_path: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf', zh_path: '', opened_at: '2026-12-05T08:00:05Z' },
+    { pdf_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf', zh_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\custom_zh.json', opened_at: '2026-12-05T08:00:03Z' },
   ],
   project_last_paper: {
-    'g:/proj/kv2r': { pdf_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf', project_root: 'G:\\\\proj\\\\kv2r', opened_at: '2026-12-05T08:00:03Z' },
-    'g:/proj/agri': { pdf_path: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf', project_root: 'G:\\\\proj\\\\agri', opened_at: '2026-12-05T08:00:05Z' },
+    'g:/proj/kv2r': { pdf_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf', zh_path: 'G:\\\\proj\\\\kv2r\\\\paper\\\\custom_zh.json', project_root: 'G:\\\\proj\\\\kv2r', opened_at: '2026-12-05T08:00:03Z' },
+    'g:/proj/agri': { pdf_path: 'G:\\\\proj\\\\agri\\\\paper\\\\agri.pdf', zh_path: '', project_root: 'G:\\\\proj\\\\agri', opened_at: '2026-12-05T08:00:05Z' },
   },
 };
 const cKv = pickWorkspaceStateCandidate(st, kvWs, 'G:\\\\proj\\\\kv2r\\\\paper\\\\main.pdf');
 if (!cKv || !cKv.belongsToMyWs || normalizeFsPath(cKv.pdfPath) !== 'g:/proj/kv2r/paper/main.pdf' || cKv.openedAt !== '2026-12-05T08:00:03Z') {
   throw new Error('KV2R workspace missed its own project_last_paper when global last_pdf belonged to agri: ' + JSON.stringify(cKv));
+}
+if (!cKv.hasZhField || normalizeFsPath(cKv.zhPath) !== 'g:/proj/kv2r/paper/custom_zh.json') {
+  throw new Error('KV2R workspace must preserve its explicit zh_path when global last_pdf belongs to agri: ' + JSON.stringify(cKv));
 }
 const cEmpty = pickWorkspaceStateCandidate(st, ['file:///g%3A/proj/empty_proj'], '');
 if (cEmpty !== null) {
@@ -5101,6 +5106,116 @@ console.log('V109_DEDUP_OK');
                         mgr.start = orig_start
                 finally:
                     mgr.stop(data_dir=store_dir)
+
+    def test_v110_regressions_m1_m4_m5_m9_h3_h4_l2_l6(self):
+        import http.server
+        from unittest import mock
+        import paper_collab
+        import venue_refs
+
+        # 1. H4, L2, L6, M8 UI source regressions in paper_viewer.py & H3 in sidecar_bridge.js
+        pv_src = (ROOT_DIR / "paper_viewer.py").read_text(encoding="utf-8")
+        self.assertIn("threading.Thread(target=_do_standalone_restart, daemon=False).start()", pv_src)
+        self.assertIn('ok = target_pdf.is_file() and (proc_rc == 0 or (not errors and "Output written on" in log_txt))', pv_src)
+        self.assertIn("parsed.protocol !== 'http:' && parsed.protocol !== 'https:'", pv_src)
+        self.assertIn("!install.dev_protected", pv_src)
+        self.assertIn("relaySecret: collabState.relaySecret || ''", pv_src)
+        sb_src = (ROOT_DIR / "sidecars" / "paper_viewer" / "sidecar_bridge.js").read_text(encoding="utf-8")
+        self.assertIn("lastSyncedExplicitZh", sb_src)
+        self.assertNotIn("lastSyncedZhPath.toLowerCase().includes('.paper_viewer')", sb_src)
+
+        # 2. M1: Three tightly stacked paragraphs must NEVER yield negative-height rects after pad_y clamping
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            pdf_p = tp / "tight.pdf"
+            doc = pymupdf.open()
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 100), "Alpha paragraph single short line one.", fontsize=8)
+            pg.insert_text((72, 106), "Beta paragraph single short line two.", fontsize=8)
+            pg.insert_text((72, 112), "Gamma paragraph single short line three.", fontsize=8)
+            doc.save(str(pdf_p))
+            doc.close()
+            items = [
+                {"id": "P1", "anchor": "Alpha paragraph single short line one."},
+                {"id": "P2", "anchor": "Beta paragraph single short line two."},
+                {"id": "P3", "anchor": "Gamma paragraph single short line three."},
+            ]
+            regs, _ = paper_viewer.build_regions(pdf_p, pdf_p.stat().st_mtime, 0.0, items)
+            for r in regs:
+                x0, y0, x1, y1 = r["rect"]
+                self.assertLess(x0, x1, f"Invalid x rect: {r}")
+                self.assertLessEqual(y0, y1, f"Inverted y rect after pad_y clamp: {r}")
+
+        # 3. M4: git_sync_for push from a paper/ subdir with unborn HEAD must unstage forbidden files cleanly
+        if shutil.which("git"):
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                sub = repo / "paper"
+                pv_dir = sub / ".paper_viewer"
+                pv_dir.mkdir(parents=True)
+                subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), capture_output=True, check=True)
+                subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), capture_output=True, check=True)
+                (sub / "main.tex").write_text("\\documentclass{article}\n\\begin{document}Hi\\end{document}\n", encoding="utf-8")
+                pdf_p = sub / "main.pdf"
+                make_test_pdf(pdf_p)
+                (pv_dir / "main.locks.json").write_text('{"mode":"deny","locks":{}}', encoding="utf-8")
+                res_push = paper_viewer.git_sync_for(pdf_p, action="push", message="test")
+                self.assertFalse(res_push["ok"])
+                self.assertIn("已拦截", res_push["error"])
+                # Verify .locks.json is NOT left staged in index!
+                st_out = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(repo), capture_output=True, text=True).stdout
+                self.assertNotIn("locks.json", st_out, f"Forbidden file remained staged: {st_out!r}")
+
+        # 4. M5: collab_http_proxy must reject HTTP 302 redirects on public/domain opener (no token leak / SSRF)
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+            def log_message(self, *_a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Force the public/urllib branch by mocking _is_lan_or_loopback_host -> False
+            with mock.patch.object(paper_collab, "_is_lan_or_loopback_host", return_value=False):
+                red_res = paper_collab.collab_http_proxy(
+                    f"http://127.0.0.1:{srv.server_address[1]}/r/demo/api/relay",
+                    method="POST",
+                    token="secret_tok",
+                    payload={"action": "connect"},
+                    timeout=5.0,
+                )
+            self.assertFalse(red_res["ok"])
+            self.assertEqual(red_res["status"], 302)
+            self.assertIn("Blocked HTTP redirect", red_res["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. M9: venue_refs.py reads UTF-8 BOM files cleanly and survives concurrent saves without clobbering
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            pdir = tp / "paper"
+            pdir.mkdir()
+            pdf_p = pdir / "main.pdf"
+            make_test_pdf(pdf_p)
+            cfg_p = venue_refs.resolve_venue_refs_path(pdf_p)
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_bytes(b"\xef\xbb\xbf" + json.dumps({"target_venue": "ICML 2027", "papers": []}).encode("utf-8"))
+            loaded = venue_refs.get_venue_refs_for(pdf_p)
+            self.assertEqual(loaded["target_venue"], "ICML 2027")
+
+            def _save_worker(i: int) -> None:
+                venue_refs.save_venue_refs_for(pdf_p, {"target_venue": "ICML 2027", "domain_keywords": [f"kw{i}"]})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                list(ex.map(_save_worker, range(12)))
+            final_v = venue_refs.get_venue_refs_for(pdf_p)
+            self.assertEqual(final_v["target_venue"], "ICML 2027")
 
 
 if __name__ == "__main__":

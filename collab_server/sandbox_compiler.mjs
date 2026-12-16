@@ -531,7 +531,7 @@ export class CompileScheduler {
     }
     this.activeUsers.add(slotKey);
     const queuedAt = Date.now();
-    if (this.running >= this.maxConcurrent) {
+    while (this.running >= this.maxConcurrent) {
       await new Promise((resolveWait) => this.waitQueue.push(resolveWait));
     }
     const queuedMs = Date.now() - queuedAt;
@@ -708,8 +708,13 @@ export async function compileDraftPreviewInSandbox({
   if (res.ok && res.pdf_path && existsSync(res.pdf_path)) {
     mkdirSync(userDraftRoot, { recursive: true });
     const tmpPreview = `${previewPdfPath}.tmp.${process.pid}.${Date.now()}`;
-    copyFileSync(res.pdf_path, tmpPreview);
-    renameSync(tmpPreview, previewPdfPath);
+    try {
+      copyFileSync(res.pdf_path, tmpPreview);
+      renameSyncWithRetry(tmpPreview, previewPdfPath);
+    } catch (err) {
+      try { rmSync(tmpPreview, { force: true }); } catch {}
+      throw err;
+    }
     return {
       ...res,
       previewPdfPath,

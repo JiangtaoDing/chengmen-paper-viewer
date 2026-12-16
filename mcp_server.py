@@ -11,15 +11,21 @@ import argparse
 import base64
 from collections import OrderedDict
 import concurrent.futures
+import contextlib
 import gzip
 import hashlib
+import http.client
 import json
 import math
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +90,45 @@ class StateStore:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.state_path = self.data_dir / "state.json"
+        self.lock_path = self.data_dir / ".state.json.lock"
         self._lock = threading.RLock()
+
+    @contextlib.contextmanager
+    def _file_lock(self, timeout: float = 2.0):
+        """Cross-process exclusive lock guarding state.json read-modify-write."""
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        acquired = False
+        while True:
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                try:
+                    os.write(fd, f"{os.getpid()}:{time.time():.3f}\n".encode("ascii"))
+                finally:
+                    os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                try:
+                    age = time.time() - self.lock_path.stat().st_mtime
+                    if age > 10.0:
+                        self.lock_path.unlink()
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            except OSError:
+                break
+        try:
+            yield
+        finally:
+            if acquired:
+                try:
+                    self.lock_path.unlink()
+                except OSError:
+                    pass
 
     @staticmethod
     def _default_state() -> dict[str, Any]:
@@ -99,37 +143,56 @@ class StateStore:
             "ui_state": {},
         }
 
+    def _load_unlocked(self, *, raise_on_io_error: bool = False) -> dict[str, Any]:
+        base = self._default_state()
+        if not self.state_path.exists():
+            return base
+        raw_text: str | None = None
+        last_io_err: OSError | None = None
+        for attempt in range(4):
+            try:
+                raw_text = self.state_path.read_text(encoding="utf-8-sig")
+                last_io_err = None
+                break
+            except (PermissionError, OSError) as exc:
+                last_io_err = exc
+                if attempt < 3:
+                    time.sleep(0.025 * (attempt + 1))
+        if raw_text is None:
+            if raise_on_io_error and last_io_err is not None:
+                raise last_io_err
+            _log(f"Failed to read state.json ({last_io_err}); falling back to defaults.")
+            return base
+        try:
+            raw = json.loads(raw_text)
+            if not isinstance(raw, dict):
+                return base
+            out = dict(base)
+            for k in ("last_pdf", "last_paper_dir", "last_zh"):
+                if isinstance(raw.get(k), str):
+                    out[k] = raw[k]
+            if isinstance(raw.get("recent_papers"), list):
+                out["recent_papers"] = [
+                    r for r in raw["recent_papers"] if isinstance(r, dict) and isinstance(r.get("pdf_path"), str)
+                ][:MAX_RECENT_PAPERS]
+            if isinstance(raw.get("project_last_paper"), dict):
+                out["project_last_paper"] = {
+                    str(k): dict(v)
+                    for k, v in raw["project_last_paper"].items()
+                    if isinstance(v, dict) and isinstance(v.get("pdf_path"), str)
+                }
+            if isinstance(raw.get("project_roots"), list):
+                out["project_roots"] = [str(r) for r in raw["project_roots"] if isinstance(r, str) and r.strip()][:20]
+            if isinstance(raw.get("ui_state"), dict):
+                out["ui_state"] = dict(raw["ui_state"])
+            return out
+        except Exception as exc:
+            _log(f"Failed to parse state.json ({exc}); falling back to defaults.")
+            return base
+
     def load(self) -> dict[str, Any]:
         with self._lock:
-            base = self._default_state()
-            if not self.state_path.exists():
-                return base
-            try:
-                raw = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
-                if not isinstance(raw, dict):
-                    return base
-                out = dict(base)
-                for k in ("last_pdf", "last_paper_dir", "last_zh"):
-                    if isinstance(raw.get(k), str):
-                        out[k] = raw[k]
-                if isinstance(raw.get("recent_papers"), list):
-                    out["recent_papers"] = [
-                        r for r in raw["recent_papers"] if isinstance(r, dict) and isinstance(r.get("pdf_path"), str)
-                    ][:MAX_RECENT_PAPERS]
-                if isinstance(raw.get("project_last_paper"), dict):
-                    out["project_last_paper"] = {
-                        str(k): dict(v)
-                        for k, v in raw["project_last_paper"].items()
-                        if isinstance(v, dict) and isinstance(v.get("pdf_path"), str)
-                    }
-                if isinstance(raw.get("project_roots"), list):
-                    out["project_roots"] = [str(r) for r in raw["project_roots"] if isinstance(r, str) and r.strip()][:20]
-                if isinstance(raw.get("ui_state"), dict):
-                    out["ui_state"] = dict(raw["ui_state"])
-                return out
-            except Exception as exc:
-                _log(f"Failed to read state.json ({exc}); falling back to defaults.")
-                return base
+            return self._load_unlocked(raise_on_io_error=False)
 
     def _write_unlocked(self, state: dict[str, Any]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -176,8 +239,8 @@ class StateStore:
         title_zh: str = "",
         workspace_uris: list[str] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            st = self.load()
+        with self._lock, self._file_lock():
+            st = self._load_unlocked(raise_on_io_error=True)
             pdf_s = str(pdf_path.resolve())
             pdir_s = str(paper_dir.resolve())
             zh_s = str(zh_path.resolve()) if zh_path is not None else ""
@@ -214,8 +277,8 @@ class StateStore:
             return st
 
     def update_project_roots(self, *, add_root: str | None = None, remove_root: str | None = None) -> dict[str, Any]:
-        with self._lock:
-            st = self.load()
+        with self._lock, self._file_lock():
+            st = self._load_unlocked(raise_on_io_error=True)
             collab = paper_viewer._require_collab()
             roots = list(st.get("project_roots") or [])
             if add_root:
@@ -240,8 +303,8 @@ class StateStore:
         last_paper_dir: str | None = None,
         last_zh: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            st = self.load()
+        with self._lock, self._file_lock():
+            st = self._load_unlocked(raise_on_io_error=True)
             if ui_state is not None:
                 if not isinstance(ui_state, dict):
                     raise ValueError("'ui_state' must be a JSON object.")
@@ -278,6 +341,7 @@ _APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 # while preserving standard SEP-1865 `ui.resourceUri` compatibility for `resources/read` & inline views.
 _OPEN_PAPER_META = {
     "ui": {"resourceUri": APP_RESOURCE_URI},
+    "openai/outputTemplate": APP_RESOURCE_URI,
 }
 
 UI_RESOURCE_DESCRIPTOR = {
@@ -310,6 +374,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional active workspace folder URIs so each project window opens its own paper.",
+                },
+                "open_browser": {
+                    "type": "boolean",
+                    "description": "Optional: start or reuse a local loopback web viewer (http://127.0.0.1:<port>) for non-UI hosts such as Codex CLI or Claude Code and return its URL.",
                 },
             },
             "additionalProperties": False,
@@ -892,6 +960,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 _KNOWN_TOOL_NAMES = frozenset(t["name"] for t in TOOL_DEFINITIONS)
 
 
+_VALID_HOST_MODES = frozenset({"auto", "app", "agent"})
+_PUBLIC_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    t for t in TOOL_DEFINITIONS if not t["name"].startswith("app_")
+]
+
+
 # =====================================================================
 # MCP Server Core
 # =====================================================================
@@ -899,12 +973,20 @@ _KNOWN_TOOL_NAMES = frozenset(t["name"] for t in TOOL_DEFINITIONS)
 class ChengmenMcpServer:
     """Stateless-per-call MCP JSON-RPC 2.0 server backed by paper_viewer & paper_lock."""
 
-    def __init__(self, data_dir: Path) -> None:
-        self.store = StateStore(data_dir)
-        self.updater = paper_updater.PaperUpdater(plugin_root=PLUGIN_ROOT, data_dir=data_dir)
+    def __init__(self, data_dir: Path, *, host_mode: str = "auto") -> None:
+        self.data_dir = Path(data_dir).resolve()
+        self.store = StateStore(self.data_dir)
+        self.updater = paper_updater.PaperUpdater(plugin_root=PLUGIN_ROOT, data_dir=self.data_dir)
         self._svg_chunk_lock = threading.RLock()
         self._svg_chunk_cache: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
         self._stdout_lock = threading.Lock()
+        self._browser_lock = threading.Lock()
+        self._browser_procs: list[subprocess.Popen] = []
+        mode = str(host_mode or "auto").strip().lower()
+        if mode not in _VALID_HOST_MODES:
+            mode = "auto"
+        self._configured_host_mode = mode
+        self._effective_host_mode = "agent" if mode == "agent" else "app"
 
     # ---- Path & companion resolution helpers ----
 
@@ -1118,6 +1200,148 @@ class ChengmenMcpServer:
 
     # ---- Tool implementations ----
 
+    def _ensure_browser_viewer(
+        self,
+        pdf_path: Path,
+        paper_dir: Path,
+        explicit_zh: Path | None,
+    ) -> dict[str, Any]:
+        """Start or reuse a detached local loopback paper_viewer.py server for CLI/agent hosts."""
+        reg_path = self.data_dir / "browser_viewers.json"
+        pdf_res = str(pdf_path.resolve())
+        zh_res = str(explicit_zh.resolve()) if explicit_zh is not None else ""
+        key = f"{pdf_res}|{zh_res}"
+
+        def _probe(port: int) -> bool:
+            # Direct loopback HTTPConnection bypasses HTTP_PROXY / WinINET system proxies
+            path_q = f"/api/meta?file={urllib.parse.quote(pdf_path.name)}"
+            conn: http.client.HTTPConnection | None = None
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.6)
+                conn.request("GET", path_q, headers={"Accept": "application/json", "Host": f"127.0.0.1:{port}"})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    resp.read()
+                    return False
+                data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                if not isinstance(data, dict):
+                    return False
+                meta_pdf = str(data.get("pdf_path") or "")
+                if meta_pdf and Path(meta_pdf).resolve() == pdf_path.resolve():
+                    return True
+                return str(data.get("file") or "") == pdf_path.name
+            except Exception:
+                return False
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        with self._browser_lock:
+            registry: dict[str, Any] = {}
+            if reg_path.is_file():
+                try:
+                    raw = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict):
+                        registry = raw
+                except Exception:
+                    registry = {}
+
+            existing = registry.get(key)
+            if isinstance(existing, dict):
+                ex_port = existing.get("port")
+                if isinstance(ex_port, int) and 1024 <= ex_port <= 65535 and _probe(ex_port):
+                    return {
+                        "url": f"http://127.0.0.1:{ex_port}",
+                        "port": ex_port,
+                        "pid": existing.get("pid"),
+                        "reused": True,
+                    }
+
+            last_err = "failed to start local browser viewer"
+            for _attempt in range(3):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    port = int(sock.getsockname()[1])
+
+                cmd = [
+                    sys.executable,
+                    "-B",
+                    str(PLUGIN_ROOT / "paper_viewer.py"),
+                    "--pdf",
+                    str(pdf_path.resolve()),
+                    "--port",
+                    str(port),
+                ]
+                if explicit_zh is not None and explicit_zh.is_file():
+                    cmd.extend(["--zh", str(explicit_zh.resolve())])
+
+                child_env = dict(os.environ)
+                child_env["PLUGIN_DATA"] = str(self.data_dir)
+                popen_kwargs: dict[str, Any] = {
+                    "cwd": str(PLUGIN_ROOT),
+                    "env": child_env,
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "close_fds": True,
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = (
+                        getattr(subprocess, "DETACHED_PROCESS", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    )
+                else:
+                    popen_kwargs["start_new_session"] = True
+
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        last_err = f"paper_viewer.py exited with code {proc.returncode}"
+                        break
+                    if _probe(port):
+                        self._browser_procs = [p for p in self._browser_procs if p.poll() is None][-7:]
+                        self._browser_procs.append(proc)
+                        registry[key] = {
+                            "port": port,
+                            "pid": proc.pid,
+                            "pdf_path": pdf_res,
+                            "paper_dir": str(paper_dir.resolve()),
+                            "zh_path": zh_res,
+                            "started_at": _now_str(),
+                        }
+                        if len(registry) > 8:
+                            for old_k in list(registry.keys())[:-8]:
+                                registry.pop(old_k, None)
+                        try:
+                            self.data_dir.mkdir(parents=True, exist_ok=True)
+                            paper_updater._atomic_write_json(reg_path, registry)
+                        except OSError:
+                            pass
+                        return {
+                            "url": f"http://127.0.0.1:{port}",
+                            "port": port,
+                            "pid": proc.pid,
+                            "reused": False,
+                        }
+                    time.sleep(0.12)
+                if proc.poll() is None:
+                    last_err = f"paper_viewer.py on port {port} did not become ready within 5s"
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+            raise RuntimeError(f"Could not launch local browser viewer: {last_err}")
+
     def _build_open_result(self, args: dict[str, Any], *, allow_empty: bool) -> dict[str, Any]:
         pdf_path, paper_dir, explicit_zh = self._resolve_target(args, allow_empty=allow_empty)
         if pdf_path is None or paper_dir is None:
@@ -1187,6 +1411,7 @@ class ChengmenMcpServer:
             "pdf_path": str(pdf_path.resolve()),
             "paper_dir": str(paper_dir.resolve()),
             "zh_path": str(resolved_zh.resolve()) if resolved_zh is not None else "",
+            "explicit_zh_path": str(explicit_zh.resolve()) if explicit_zh is not None else "",
             "file": pdf_path.name,
             "meta": meta,
             "zh": zh,
@@ -1200,6 +1425,13 @@ class ChengmenMcpServer:
             "ui_state": st["ui_state"],
         }
 
+        browser_info: dict[str, Any] | None = None
+        if bool(args.get("open_browser")):
+            browser_info = self._ensure_browser_viewer(pdf_path, paper_dir, explicit_zh)
+            structured["browser_url"] = browser_info["url"]
+            structured["browser_port"] = browser_info["port"]
+            structured["browser_reused"] = bool(browser_info.get("reused"))
+
         page_cnt = meta.get("page_count") or len(meta.get("pages") or [])
         locked_cnt = len(zh.get("locked_ids") or zh.get("locks") or [])
         item_cnt = len(zh.get("items") or [])
@@ -1208,6 +1440,8 @@ class ChengmenMcpServer:
             f"companion: {'loaded (' + str(item_cnt) + ' items)' if zh.get('available') else 'unavailable'}",
             f"locks: {locked_cnt} ({zh.get('lock_mode') or zh.get('mode') or 'deny'})",
         ]
+        if browser_info is not None:
+            summary_parts.append(f"browser_url={browser_info['url']}")
         if jump_id:
             summary_parts.append(f"jump_id={jump_id}")
         if jump_page is not None:
@@ -1284,16 +1518,52 @@ class ChengmenMcpServer:
 
     def _tool_list_paper_locks(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_pdf = str(args.get("pdf_path") or "").strip()
+        tex_target: Path | None = None
         if raw_pdf and Path(raw_pdf).expanduser().suffix.lower() == ".tex":
-            target = Path(raw_pdf).expanduser().resolve()
+            cand = Path(raw_pdf).expanduser()
+            if not cand.is_absolute() and not cand.exists():
+                st = self.store.load()
+                base_dirs: list[Path] = []
+                if st.get("last_paper_dir"):
+                    base_dirs.append(Path(st["last_paper_dir"]))
+                if st.get("last_pdf"):
+                    base_dirs.append(Path(st["last_pdf"]).parent)
+                for bd in base_dirs:
+                    if bd.is_dir():
+                        try_p = (bd / cand).resolve()
+                        if try_p.exists():
+                            cand = try_p
+                            break
+            target = cand.resolve()
             if not target.exists():
                 raise FileNotFoundError(f"TeX file not found: {target}")
+            tex_target = target
             pdf_path = target.with_suffix(".pdf")
         else:
             pdf_path, _pdir, _zh = self._resolve_target(args, allow_empty=False)
             assert pdf_path is not None
 
         ldata = paper_lock.get_locks_for_pdf(pdf_path)
+        if tex_target is not None and not (ldata.get("locks") or {}) and not Path(ldata.get("lock_path", "")).is_file():
+            st = self.store.load()
+            ws_paths = [p for p in (st.get("last_paper_dir"),) if p]
+            found_lps = paper_lock._find_lock_files_for_tex(
+                tex_target,
+                {"cwd": str(tex_target.parent), "workspacePaths": ws_paths},
+            )
+            if found_lps:
+                lp0 = found_lps[0]
+                try:
+                    raw_lp = json.loads(lp0.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    raw_lp = {}
+                if isinstance(raw_lp, dict):
+                    root_tp = paper_lock._lock_root_tex_for(lp0, raw_lp)
+                    root_dir = lp0.parent.parent if lp0.parent.name == ".paper_viewer" else lp0.parent
+                    pdf_name = str(raw_lp.get("pdf") or "").strip()
+                    cand_pdf = (root_dir / pdf_name).resolve() if pdf_name else root_tp.with_suffix(".pdf")
+                    pdf_path = cand_pdf
+                    ldata = paper_lock.get_locks_for_pdf(pdf_path)
         locks_map = ldata.get("locks") or {}
         lock_summaries = [
             {
@@ -1746,16 +2016,20 @@ class ChengmenMcpServer:
         svg_bytes = svg.encode("utf-8")
         mtime = dp.stat().st_mtime
         if chunk_idx == 0 and len(svg_bytes) <= MAX_PAGE_RESULT_BYTES:
-            return self._tool_ok(
-                f"Rendered Diff SVG page {page_idx + 1}",
-                {"page_idx": page_idx, "svg": svg, "encoding": "svg", "file": dp.name, "mtime": mtime},
-            )
+            structured_t1 = {"page_idx": page_idx, "svg": svg, "encoding": "svg", "file": dp.name, "mtime": mtime}
+            if _json_wire_bytes(structured_t1) <= MAX_PAGE_RESULT_BYTES:
+                return self._tool_ok(
+                    f"Rendered Diff SVG page {page_idx + 1}",
+                    structured_t1,
+                )
         gz_b64 = base64.b64encode(gzip.compress(svg_bytes, compresslevel=6)).decode("ascii")
         if chunk_idx == 0 and len(gz_b64) <= MAX_PAGE_RESULT_BYTES:
-            return self._tool_ok(
-                f"Rendered gzipped Diff SVG page {page_idx + 1}",
-                {"page_idx": page_idx, "svg_gz_b64": gz_b64, "encoding": "svg+gzip", "file": dp.name, "mtime": mtime},
-            )
+            structured_t2 = {"page_idx": page_idx, "svg_gz_b64": gz_b64, "encoding": "svg+gzip", "file": dp.name, "mtime": mtime}
+            if _json_wire_bytes(structured_t2) <= MAX_PAGE_RESULT_BYTES:
+                return self._tool_ok(
+                    f"Rendered gzipped Diff SVG page {page_idx + 1}",
+                    structured_t2,
+                )
         chunk_size = max(1024, int(SVG_CHUNK_B64_CHARS))
         total_chunks = max(1, math.ceil(len(gz_b64) / chunk_size))
         if total_chunks <= MAX_SVG_GZ_CHUNKS:
@@ -1869,7 +2143,7 @@ class ChengmenMcpServer:
         svg_bytes = svg.encode("utf-8")
         mtime = pdf_path.stat().st_mtime
 
-        # Tier 1: Lossless raw SVG when safely under the 1 MiB MCP tool-result cap
+        # Tier 1: Lossless raw SVG when safely under the 1 MiB MCP tool-result cap (wire-byte checked)
         if chunk_idx == 0 and len(svg_bytes) <= MAX_PAGE_RESULT_BYTES:
             structured = {
                 "page_idx": page_idx,
@@ -1878,7 +2152,8 @@ class ChengmenMcpServer:
                 "file": pdf_path.name,
                 "mtime": mtime,
             }
-            return self._tool_ok(f"Rendered SVG for {pdf_path.name} page {page_idx + 1} ({len(svg)} chars)", structured)
+            if _json_wire_bytes(structured) <= MAX_PAGE_RESULT_BYTES:
+                return self._tool_ok(f"Rendered SVG for {pdf_path.name} page {page_idx + 1} ({len(svg)} chars)", structured)
 
         # Tier 2: Lossless single-shot gzip-compressed SVG (typically 3x-10x smaller for vector text/tables)
         gz_b64 = base64.b64encode(gzip.compress(svg_bytes, compresslevel=6)).decode("ascii")
@@ -1890,10 +2165,11 @@ class ChengmenMcpServer:
                 "file": pdf_path.name,
                 "mtime": mtime,
             }
-            return self._tool_ok(
-                f"Rendered gzipped SVG for {pdf_path.name} page {page_idx + 1} ({len(gz_b64)} b64 chars)",
-                structured,
-            )
+            if _json_wire_bytes(structured) <= MAX_PAGE_RESULT_BYTES:
+                return self._tool_ok(
+                    f"Rendered gzipped SVG for {pdf_path.name} page {page_idx + 1} ({len(gz_b64)} b64 chars)",
+                    structured,
+                )
 
         # Tier 3: Lossless chunked gzip-compressed SVG (preserves 100% vector text/tables + full-res embedded textures)
         chunk_size = max(1024, int(SVG_CHUNK_B64_CHARS))
@@ -2155,6 +2431,16 @@ class ChengmenMcpServer:
                 proto = params.get("protocolVersion")
                 if not isinstance(proto, str) or not proto.strip():
                     proto = DEFAULT_PROTOCOL_VERSION
+                if self._configured_host_mode == "auto":
+                    cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+                    cname = str(cinfo.get("name") or "").strip().lower()
+                    caps = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
+                    exts = caps.get("extensions") if isinstance(caps.get("extensions"), dict) else {}
+                    has_mcp_ui = bool(exts.get("io.modelcontextprotocol/ui"))
+                    if not has_mcp_ui and any(tok in cname for tok in ("codex", "claude-code", "claude code")):
+                        self._effective_host_mode = "agent"
+                    else:
+                        self._effective_host_mode = "app"
                 return self._jsonrpc_ok(req_id, {
                     "protocolVersion": proto,
                     "capabilities": {
@@ -2171,7 +2457,12 @@ class ChengmenMcpServer:
                 return self._jsonrpc_ok(req_id, {})
 
             if method == "tools/list":
-                return self._jsonrpc_ok(req_id, {"tools": TOOL_DEFINITIONS})
+                tools_out = (
+                    _PUBLIC_TOOL_DEFINITIONS
+                    if self._effective_host_mode == "agent"
+                    else TOOL_DEFINITIONS
+                )
+                return self._jsonrpc_ok(req_id, {"tools": tools_out})
 
             if method == "resources/list":
                 return self._jsonrpc_ok(req_id, {"resources": [UI_RESOURCE_DESCRIPTOR]})
@@ -2202,6 +2493,12 @@ class ChengmenMcpServer:
                     tool_args = {}
                 if not isinstance(tool_name, str) or tool_name not in _KNOWN_TOOL_NAMES:
                     return self._jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name!r}")
+                if self._effective_host_mode == "agent" and tool_name.startswith("app_"):
+                    return self._jsonrpc_error(
+                        req_id,
+                        -32602,
+                        f"Tool {tool_name!r} is an internal UI tool disabled in agent host mode.",
+                    )
                 if not isinstance(tool_args, dict):
                     return self._jsonrpc_error(req_id, -32602, "Tool 'arguments' must be a JSON object.")
 
@@ -2322,6 +2619,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Persistent plugin data directory (defaults to $PLUGIN_DATA or ~/.chengmen_paper_viewer).",
     )
+    parser.add_argument(
+        "--host-mode",
+        type=str,
+        choices=("auto", "app", "agent"),
+        default=None,
+        help=(
+            "Tool exposure mode: 'app' exposes internal UI app_* tools (Antigravity Sidecar / MCP App), "
+            "'agent' exposes only public tools (open_paper, list_paper_locks, sync_paper_companion) for Codex/Claude Code, "
+            "'auto' detects from MCP initialize clientInfo."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -2333,7 +2641,8 @@ def main(argv: list[str] | None = None) -> int:
         data_dir = Path(os.environ["PLUGIN_DATA"]).expanduser()
     else:
         data_dir = Path.home() / ".chengmen_paper_viewer"
-    server = ChengmenMcpServer(data_dir=data_dir)
+    host_mode = ns.host_mode or os.environ.get("CHENGMEN_HOST_MODE", "auto")
+    server = ChengmenMcpServer(data_dir=data_dir, host_mode=host_mode)
     return server.serve_stdio()
 
 

@@ -1801,8 +1801,8 @@ def build_regions(
                             continue
                         if prev_r[6] <= cur_r[4] + 2.0 * pad_y and prev_r[8] > cur_r[7]:
                             mid_y = (prev_r[6] + cur_r[4]) / 2.0
-                            new_prev_y1 = max(prev_r[4], min(prev_r[8], mid_y))
-                            new_cur_y0 = min(cur_r[6], max(cur_r[7], mid_y))
+                            new_prev_y1 = max(max(prev_r[4], prev_r[7]), min(prev_r[8], mid_y))
+                            new_cur_y0 = min(min(cur_r[6], cur_r[8]), max(cur_r[7], mid_y))
                             if new_prev_y1 <= new_cur_y0:
                                 prev_r[8] = new_prev_y1
                                 cur_r[7] = new_cur_y0
@@ -3093,15 +3093,17 @@ def manage_project_file_for(
         suf = target.suffix.lower()
         size = target.stat().st_size
         if suf == ".pdf":
-            with pymupdf.open(str(target)) as adoc:
-                pcount = len(adoc)
-                if pcount == 0:
-                    raise ValueError("Empty PDF asset.")
-                pg = adoc[0]
-                mat = pymupdf.Matrix(1.6, 1.6)
-                pix = pg.get_pixmap(matrix=mat, alpha=False)
-                png_bytes = pix.tobytes("png")
-                w, h = pix.width, pix.height
+            pdf_bytes = target.read_bytes()
+            with _mupdf_lock:
+                with pymupdf.open(stream=pdf_bytes, filetype="pdf") as adoc:
+                    pcount = len(adoc)
+                    if pcount == 0:
+                        raise ValueError("Empty PDF asset.")
+                    pg = adoc[0]
+                    mat = pymupdf.Matrix(1.6, 1.6)
+                    pix = pg.get_pixmap(matrix=mat, alpha=False)
+                    png_bytes = pix.tobytes("png")
+                    w, h = pix.width, pix.height
             data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
             return {
                 "ok": True, "action": act, "rel": norm_rel, "mime": "application/pdf",
@@ -3642,7 +3644,7 @@ def compile_tex_for(
 
     built_pdf = work_dir / f"{tex_p.stem}.pdf"
     target_pdf = path if path.exists() else built_pdf
-    ok = (proc_rc == 0 or (not errors and target_pdf.is_file() and "Output written on" in log_txt)) and proc_rc == 0
+    ok = target_pdf.is_file() and (proc_rc == 0 or (not errors and "Output written on" in log_txt))
     pdf_mt = target_pdf.stat().st_mtime if target_pdf.is_file() else 0.0
     synctex_ok = (work_dir / f"{tex_p.stem}.synctex.gz").is_file() or (work_dir / f"{tex_p.stem}.synctex").is_file()
     log_tail_lines = log_txt.splitlines()[-120:]
@@ -3781,43 +3783,49 @@ def synctex_forward_for(
     ln_no = max(1, int(line))
     col_no = max(1, int(col))
 
-    with pymupdf.open(str(path)) as doc:
-        page_sizes = [(float(pg.rect.width), float(pg.rect.height)) for pg in doc]
+    pdf_bytes = path.read_bytes()
+    with _mupdf_lock:
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            page_sizes = [(float(pg.rect.width), float(pg.rect.height)) for pg in doc]
 
     hits: list[dict[str, Any]] = []
     synctex_bin = shutil.which("synctex")
     if synctex_bin:
+        out_candidates = (str(path.name), str(path)) if path.parent == root_tex.parent else (str(path), str(path.name))
         for tex_arg in (active_rel, str(tex_p)):
             if hits:
                 break
-            try:
-                proc = subprocess.run(
-                    [synctex_bin, "view", "-i", f"{ln_no}:{col_no}:{tex_arg}", "-o", str(path.name)],
-                    cwd=str(root_tex.parent),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=6,
-                )
-                cur: dict[str, float] = {}
-                for raw_ln in (proc.stdout or "").splitlines():
-                    s = raw_ln.strip()
-                    if s.startswith("Page:"):
-                        if "page" in cur:
-                            hits.append(dict(cur))
-                        cur = {"page": float(s.split(":", 1)[1].strip())}
-                    elif s.startswith(("h:", "v:", "W:", "H:", "x:", "y:")):
-                        k, v = s.split(":", 1)
-                        try:
-                            cur[k] = float(v.strip())
-                        except ValueError:
-                            pass
-                if "page" in cur:
-                    hits.append(dict(cur))
-            except Exception:
-                hits = []
+            for out_arg in out_candidates:
+                if hits:
+                    break
+                try:
+                    proc = subprocess.run(
+                        [synctex_bin, "view", "-i", f"{ln_no}:{col_no}:{tex_arg}", "-o", out_arg],
+                        cwd=str(root_tex.parent),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=6,
+                    )
+                    cur: dict[str, float] = {}
+                    for raw_ln in (proc.stdout or "").splitlines():
+                        s = raw_ln.strip()
+                        if s.startswith("Page:"):
+                            if "page" in cur:
+                                hits.append(dict(cur))
+                            cur = {"page": float(s.split(":", 1)[1].strip())}
+                        elif s.startswith(("h:", "v:", "W:", "H:", "x:", "y:")):
+                            k, v = s.split(":", 1)
+                            try:
+                                cur[k] = float(v.strip())
+                            except ValueError:
+                                pass
+                    if "page" in cur:
+                        hits.append(dict(cur))
+                except Exception:
+                    hits = []
 
     if not hits:
         try:
@@ -3885,7 +3893,8 @@ def synctex_inverse_for(
     found_col = 1
     synctex_bin = shutil.which("synctex")
     if synctex_bin:
-        for pdf_arg in (path.name, str(path)):
+        pdf_candidates = (path.name, str(path)) if path.parent == root_dir else (str(path), path.name)
+        for pdf_arg in pdf_candidates:
             if found_input and found_line > 0:
                 break
             try:
@@ -4124,7 +4133,10 @@ def git_sync_for(
         staged_files = [ln.strip() for ln in (staged_p.stdout or "").splitlines() if ln.strip()]
         bad_staged = [f for f in staged_files if _is_forbidden_project_rel(f, Path(f).name)]
         if bad_staged:
-            _run_git(work_dir, ["reset", "HEAD", "--", *bad_staged], timeout=8)
+            repo_root = Path(st0["repo_root"]) if st0.get("repo_root") else work_dir
+            rst_p = _run_git(repo_root, ["reset", "HEAD", "--", *bad_staged], timeout=8)
+            if rst_p.returncode != 0:
+                _run_git(repo_root, ["rm", "--cached", "--", *bad_staged], timeout=8)
             return {
                 **_collect_git_status(work_dir),
                 "ok": False,
@@ -4305,12 +4317,10 @@ def get_diff_pdf_meta_for(pdf_path: Path) -> dict[str, Any]:
     dp = _require_collab().diff_pdf_path_for(path)
     if not dp.is_file():
         return {"ok": False, "available": False, "file": dp.name, "page_count": 0, "pages": []}
+    pdf_bytes = dp.read_bytes()
     with _mupdf_lock:
-        doc = pymupdf.open(str(dp))
-        try:
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
             pages = [{"w": round(pg.rect.width, 2), "h": round(pg.rect.height, 2)} for pg in doc]
-        finally:
-            doc.close()
     st = dp.stat()
     return {
         "ok": True,
@@ -19439,6 +19449,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabState.connected = false;
       collabState.connecting = true;
       collabState.inFlight = null;
+      collabState.relaySecret = '';
       collabState.relayOutbox = [];
       collabState.relaySending = false;
       const attempt = (collabState.relayReconnectAttempt || 0) + 1;
@@ -19696,7 +19707,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabState.relaySending = true;
       collabProxyRequest(collabState.apiBase + '/relay', {
         method: 'POST',
-        payload: { action: 'send', clientId: collabState.clientId, messages: batch, hidden: Boolean(document.hidden) },
+        payload: { action: 'send', clientId: collabState.clientId, relaySecret: collabState.relaySecret || '', messages: batch, hidden: Boolean(document.hidden) },
         timeout: 15,
       })
         .then((res) => {
@@ -20674,10 +20685,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       if (collabState.transport === 'relay' && collabState.clientId && collabState.apiBase) {
         const oldCid = collabState.clientId;
+        const oldSecret = collabState.relaySecret || '';
         const oldApi = collabState.apiBase;
         collabProxyRequest(oldApi + '/relay', {
           method: 'POST',
-          payload: { action: 'disconnect', clientId: oldCid },
+          payload: { action: 'disconnect', clientId: oldCid, relaySecret: oldSecret },
           timeout: 5,
         }).catch(() => {});
       }
@@ -20686,6 +20698,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.ws = null;
       }
       collabState.clientId = '';
+      collabState.relaySecret = '';
       collabState.hostKey = '';
       collabState.transport = 'ws';
       collabState.relayOutbox = [];
@@ -20883,7 +20896,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (res && res.ok && res.clientId && reqApiBase) {
             collabProxyRequest(reqApiBase + '/relay', {
               method: 'POST',
-              payload: { action: 'disconnect', clientId: res.clientId },
+              payload: { action: 'disconnect', clientId: res.clientId, relaySecret: res.relaySecret || '' },
               timeout: 5,
             }).catch(() => {});
           }
@@ -20921,6 +20934,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         collabState.relaySilentReconnect = false;
         collabState.relayReconnectToastShown = false;
         collabState.clientId = res.clientId;
+        collabState.relaySecret = String(res.relaySecret || '');
         if (Array.isArray(res.messages)) {
           for (const m of res.messages) collabHandleServerMsg(m);
         }
@@ -20961,7 +20975,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             try {
               const p = await collabProxyRequest(collabState.apiBase + '/relay', {
                 method: 'POST',
-                payload: { action: 'poll', clientId: collabState.clientId, hidden: isHiddenNow },
+                payload: { action: 'poll', clientId: collabState.clientId, relaySecret: collabState.relaySecret || '', hidden: isHiddenNow },
                 timeout: 12,
               });
               if (epoch !== collabState.connectEpoch || !collabState.connected || collabState.transport !== 'relay') return;
@@ -21415,6 +21429,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!rawUrl) { showToast('请粘贴协作者邀请链接'); return; }
         let parsed;
         try { parsed = new URL(rawUrl); } catch (_) { showToast('链接格式不正确'); return; }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          showToast('仅支持 http:// 或 https:// 协同链接');
+          return;
+        }
         const m = parsed.pathname.match(/^\/r\/([^/]+)/);
         const tok = parsed.searchParams.get('token') || '';
         if (!m || !tok) {
@@ -22040,9 +22058,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       if (collabState.transport === 'relay' && collabState.clientId && collabState.apiBase) {
         const cid = collabState.clientId;
+        const rsec = collabState.relaySecret || '';
         const api = collabState.apiBase;
         const tok = collabState.token || '';
-        const body = JSON.stringify({ action: 'disconnect', clientId: cid });
+        const body = JSON.stringify({ action: 'disconnect', clientId: cid, relaySecret: rsec });
         if (!IS_MCP_APP && typeof fetch === 'function') {
           try {
             fetch(api + '/relay', {
@@ -22059,7 +22078,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           try {
             collabProxyRequest(api + '/relay', {
               method: 'POST',
-              payload: { action: 'disconnect', clientId: cid },
+              payload: { action: 'disconnect', clientId: cid, relaySecret: rsec },
               timeout: 3,
             }).catch(() => {});
           } catch (_) {}
@@ -22446,7 +22465,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         updSkipBtn.disabled = updaterUiState.busy;
       }
       if (updRollbackBtn) {
-        const canRb = backups.length > 0 && install.mode !== 'git';
+        const canRb = backups.length > 0 && install.mode !== 'git' && !install.dev_protected;
         updRollbackBtn.style.display = canRb ? 'inline-flex' : 'none';
         updRollbackBtn.disabled = updaterUiState.busy;
         if (canRb) {
@@ -23417,7 +23436,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     except Exception:
                         os._exit(0)
 
-                threading.Thread(target=_do_standalone_restart, daemon=True).start()
+                threading.Thread(target=_do_standalone_restart, daemon=False).start()
                 return
 
             if parsed.path == "/api/lan_room":

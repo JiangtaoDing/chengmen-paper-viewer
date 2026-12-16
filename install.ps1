@@ -6,20 +6,22 @@
   Downloads the latest verified Release archive from GitHub Releases (with
   optional mirror acceleration), strictly verifies SHA-256 against manifest.json,
   installs PyMuPDF if missing, backs up any previous installation with full
-  rollback metadata, cleans stale managed files, and installs the plugin into
-  ~/.gemini/config/plugins/chengmen-paper-viewer.
+  rollback metadata, cleans stale managed files, and installs the plugin for
+  Antigravity, OpenAI Codex, or both.
 
 .EXAMPLE
   irm https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/latest/download/install.ps1 | iex
 
 .EXAMPLE
-  .\install.ps1 -Mirror "https://ghfast.top/"
+  .\install.ps1 -Target all -Mirror "https://ghfast.top/"
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [ValidateSet("stable", "beta")]
     [string]$Channel = "stable",
+    [ValidateSet("antigravity", "codex", "all")]
+    [string]$Target = "antigravity",
     [string]$Mirror = "",
     [string]$InstallDir = "",
     [string]$Repo = "JiangtaoDing/chengmen-paper-viewer",
@@ -28,44 +30,274 @@ param(
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
-if (-not $InstallDir) {
-    $InstallDir = Join-Path $HOME ".gemini\config\plugins\chengmen-paper-viewer"
-}
-$DataDir = Join-Path $HOME ".gemini\antigravity\plugin_data\chengmen-paper-viewer"
-if (-not (Test-Path (Split-Path $DataDir -Parent))) {
-    $DataDir = Join-Path $HOME ".chengmen_paper_viewer"
-}
-
+$AllowedAssetHosts = @(
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com"
+)
 $DefaultMirrors = @("https://ghfast.top/", "https://gh-proxy.com/")
+
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    $parent = Split-Path $Path -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    [System.IO.File]::WriteAllText($Path, $Text, $Utf8NoBom)
+}
+
+function Assert-AllowedAssetUrl([string]$Url, [string]$ManifestOriginUrl) {
+    if (-not $Url) { throw "Empty asset URL in manifest.json." }
+    $u = [System.Uri]$Url
+    $h = $u.Host.ToLowerInvariant()
+    $mUri = $null
+    try { $mUri = [System.Uri]$ManifestOriginUrl } catch {}
+    $isLocalTest = ($mUri -and $mUri.Scheme -eq "http" -and ($mUri.Host -eq "127.0.0.1" -or $mUri.Host -eq "localhost"))
+    if ($u.Scheme -eq "http") {
+        if ($isLocalTest -and ($h -eq "127.0.0.1" -or $h -eq "localhost")) { return }
+        throw "Refused non-HTTPS asset URL in manifest.json: $Url"
+    }
+    if ($u.Scheme -ne "https") {
+        throw "Refused non-HTTPS asset URL in manifest.json: $Url"
+    }
+    if ($AllowedAssetHosts -notcontains $h) {
+        throw "Refused untrusted asset host '$h' in manifest.json."
+    }
+}
 
 function Resolve-CandidateUrls([string]$TargetUrl, [string]$CustomMirror) {
     $list = New-Object System.Collections.Generic.List[string]
-    if ($CustomMirror) {
+    $isGithub = $false
+    try {
+        $tu = [System.Uri]$TargetUrl
+        $th = $tu.Host.ToLowerInvariant()
+        $isGithub = ($tu.Scheme -eq "https") -and ($AllowedAssetHosts -contains $th)
+    } catch {}
+    if ($CustomMirror -and $isGithub) {
         $m = $CustomMirror.Trim()
         if (-not $m.StartsWith("https://")) { throw "Mirror URL must start with https://" }
         $list.Add(($m.TrimEnd("/") + "/" + $TargetUrl))
     }
     $list.Add($TargetUrl)
-    foreach ($fb in $DefaultMirrors) {
-        $cand = $fb.TrimEnd("/") + "/" + $TargetUrl
-        if (-not $list.Contains($cand)) { $list.Add($cand) }
+    if ($isGithub) {
+        foreach ($fb in $DefaultMirrors) {
+            $cand = $fb.TrimEnd("/") + "/" + $TargetUrl
+            if (-not $list.Contains($cand)) { $list.Add($cand) }
+        }
     }
     return $list
 }
 
-function Download-FirstOk([string[]]$Urls, [string]$OutFile, [int]$TimeoutSec = 30) {
+function Fetch-ValidManifest([string[]]$Urls, [string]$OutFile, [string]$ManifestOriginUrl, [int]$TimeoutSec = 15) {
     $lastErr = $null
     foreach ($u in $Urls) {
         try {
             Write-Host "  -> $u" -ForegroundColor DarkGray
-            Invoke-WebRequest -Uri $u -OutFile $OutFile -TimeoutSec $TimeoutSec -UseBasicParsing -Headers @{ "User-Agent" = "chengmen-installer/1.0" }
-            return $u
+            Invoke-WebRequest -Uri $u -OutFile $OutFile -TimeoutSec $TimeoutSec -UseBasicParsing -Headers @{ "User-Agent" = "chengmen-installer/1.1" }
+            $raw = [System.IO.File]::ReadAllText($OutFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+            $parsed = $raw | ConvertFrom-Json
+            if (-not $parsed -or -not $parsed.version -or -not $parsed.asset -or -not $parsed.asset.url -or -not $parsed.asset.sha256) {
+                throw "Malformed manifest JSON from $u"
+            }
+            $verStr = ([string]$parsed.version).Trim()
+            if ($verStr -notmatch "^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$") {
+                throw "Invalid SemVer version '$verStr' in manifest from $u"
+            }
+            $sha = ([string]$parsed.asset.sha256).Trim().ToLowerInvariant()
+            if ($sha -notmatch "^[0-9a-f]{64}$") {
+                throw "Invalid SHA-256 format in manifest from $u"
+            }
+            Assert-AllowedAssetUrl ([string]$parsed.asset.url).Trim() $ManifestOriginUrl
+            return $parsed
         } catch {
             $lastErr = $_.Exception.Message
+            Write-Warning "Manifest source failed ($u): $lastErr"
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
         }
     }
-    throw "All download sources failed. Last error: $lastErr"
+    throw "All manifest sources failed. Last error: $lastErr"
+}
+
+function Install-IntoDir(
+    [string]$DestDir,
+    [string]$DataDir,
+    [string]$SrcRoot,
+    [System.Collections.Generic.HashSet[string]]$NewRelSet,
+    [string]$Ver,
+    [string]$ChannelName,
+    [string]$ExpectedSha,
+    [string]$DownloadedUrl,
+    [string]$ReqHash,
+    [string]$MirrorUrl,
+    [bool]$ConfigureCodex,
+    [string]$PythonExe
+) {
+    $DestDir = [System.IO.Path]::GetFullPath($DestDir)
+    $DataDir = [System.IO.Path]::GetFullPath($DataDir)
+    if ((Test-Path (Join-Path $DestDir ".git")) -or (Test-Path (Join-Path $DestDir ".chengmen_dev_lock"))) {
+        throw "Refused to overwrite developer git/locked directory at $DestDir. Use git pull or specify a different -InstallDir."
+    }
+
+    $OldManaged = New-Object System.Collections.Generic.List[string]
+    $OldVer = ""
+    if (Test-Path (Join-Path $DestDir "plugin.json")) {
+        try {
+            $oldPj = [System.IO.File]::ReadAllText((Join-Path $DestDir "plugin.json"), [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            if ($oldPj.version) { $OldVer = [string]$oldPj.version }
+        } catch {}
+    }
+    $OldRfPath = Join-Path $DestDir "release_files.json"
+    if (Test-Path -LiteralPath $OldRfPath) {
+        try {
+            $oldRf = [System.IO.File]::ReadAllText($OldRfPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            foreach ($item in $oldRf.files) {
+                $p = if ($item.path) { [string]$item.path } else { [string]$item }
+                if ($p) { $OldManaged.Add($p.Replace("\", "/")) }
+            }
+        } catch {}
+    }
+
+    Write-Host "      Installing to $DestDir ..." -ForegroundColor Green
+    if ((Test-Path $DestDir) -and $OldVer) {
+        $BackupId = "v${OldVer}_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+        $BackupDir = Join-Path $DataDir ("updates\backups\" + $BackupId)
+        $BackupFilesDir = Join-Path $BackupDir "files"
+        New-Item -ItemType Directory -Path $BackupFilesDir -Force | Out-Null
+        $BackedUp = New-Object System.Collections.Generic.List[string]
+        $ToBackup = New-Object System.Collections.Generic.HashSet[string]
+        foreach ($r in $NewRelSet) { [void]$ToBackup.Add($r) }
+        foreach ($r in $OldManaged) { [void]$ToBackup.Add($r) }
+        foreach ($r in $ToBackup) {
+            $srcOld = Join-Path $DestDir ($r.Replace("/", "\"))
+            if (Test-Path -LiteralPath $srcOld -PathType Leaf) {
+                $dstBk = Join-Path $BackupFilesDir ($r.Replace("/", "\"))
+                $bkParent = Split-Path $dstBk -Parent
+                if (-not (Test-Path -LiteralPath $bkParent)) { New-Item -ItemType Directory -Path $bkParent -Force | Out-Null }
+                Copy-Item -LiteralPath $srcOld -Destination $dstBk -Force
+                $BackedUp.Add($r)
+            }
+        }
+        $AddedOnly = New-Object System.Collections.Generic.List[string]
+        foreach ($r in $NewRelSet) {
+            if (-not $BackedUp.Contains($r)) { $AddedOnly.Add($r) }
+        }
+        $BackupMeta = @{
+            backup_id = $BackupId
+            from_version = $OldVer
+            to_version = $Ver
+            created_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            backed_up_files = @($BackedUp.ToArray())
+            added_files = @($AddedOnly.ToArray())
+        }
+        Write-Utf8NoBom (Join-Path $BackupDir "backup_meta.json") (($BackupMeta | ConvertTo-Json -Depth 4) + "`n")
+        Write-Host "      Previous v$OldVer backed up to $BackupDir" -ForegroundColor DarkGray
+    } else {
+        New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    }
+
+    # Copy all release files cleanly file-by-file (avoids PowerShell 5.1 Copy-Item -Recurse nesting existing folders)
+    foreach ($rel in $NewRelSet) {
+        $relWin = $rel.Replace("/", "\")
+        $srcFile = Join-Path $SrcRoot $relWin
+        $dstFile = Join-Path $DestDir $relWin
+        $dstParent = Split-Path $dstFile -Parent
+        if (-not (Test-Path -LiteralPath $dstParent)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+    }
+
+    # Clean stale managed files removed in the new release
+    foreach ($r in $OldManaged) {
+        if (-not $NewRelSet.Contains($r) -and $r -ne ".chengmen_install.json") {
+            $stalePath = Join-Path $DestDir ($r.Replace("/", "\"))
+            if (Test-Path -LiteralPath $stalePath -PathType Leaf) {
+                Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    if ($ConfigureCodex) {
+        $mcpObj = @{
+            mcpServers = @{
+                chengmen_viewer = @{
+                    command = $PythonExe
+                    cwd = $DestDir.Replace("\", "/")
+                    args = @(
+                        "-B",
+                        (Join-Path $DestDir "mcp_server.py").Replace("\", "/"),
+                        "--data-dir",
+                        $DataDir.Replace("\", "/"),
+                        "--host-mode",
+                        "agent"
+                    )
+                }
+            }
+        }
+        Write-Utf8NoBom (Join-Path $DestDir ".mcp.json") (($mcpObj | ConvertTo-Json -Depth 6) + "`n")
+
+        $mpDir = Split-Path $DestDir -Parent
+        $mpPath = Join-Path $mpDir "marketplace.json"
+        $mpObj = $null
+        if (Test-Path -LiteralPath $mpPath) {
+            try {
+                $mpObj = [System.IO.File]::ReadAllText($mpPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            } catch {
+                $mpObj = $null
+            }
+        }
+        $plugList = New-Object System.Collections.Generic.List[object]
+        if ($mpObj -and $mpObj.plugins) {
+            foreach ($p in $mpObj.plugins) {
+                if ($p -and $p.name -ne "chengmen-paper-viewer") {
+                    $plugList.Add($p)
+                }
+            }
+        }
+        $leaf = Split-Path $DestDir -Leaf
+        $plugList.Add(@{
+            name = "chengmen-paper-viewer"
+            source = @{
+                source = "local"
+                path = "./$leaf"
+            }
+            policy = @{
+                installation = "AVAILABLE"
+                authentication = "ON_INSTALL"
+            }
+            category = "Productivity"
+        })
+        $finalMp = @{
+            name = if ($mpObj -and $mpObj.name) { [string]$mpObj.name } else { "local-plugins" }
+            interface = if ($mpObj -and $mpObj.interface) { $mpObj.interface } else { @{ displayName = "Local Plugins" } }
+            plugins = @($plugList.ToArray())
+        }
+        Write-Utf8NoBom $mpPath (($finalMp | ConvertTo-Json -Depth 8) + "`n")
+        Write-Host "      Registered Codex plugin manifest in $mpPath" -ForegroundColor Cyan
+    }
+
+    $StampObj = @{
+        source = "release"
+        version = $Ver
+        channel = $ChannelName
+        installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        asset_sha256 = $ExpectedSha
+        downloaded_from = $DownloadedUrl
+        requirements_hash = $ReqHash
+    }
+    Write-Utf8NoBom (Join-Path $DestDir ".chengmen_install.json") (($StampObj | ConvertTo-Json -Depth 4) + "`n")
+
+    if ($MirrorUrl) {
+        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+        $UpdStatePath = Join-Path $DataDir "update_state.json"
+        if (-not (Test-Path $UpdStatePath)) {
+            $stObj = @{ schema_version = 1; policy = "notify"; channel = $ChannelName; mirror_url = $MirrorUrl.TrimEnd("/") + "/" }
+            Write-Utf8NoBom $UpdStatePath (($stObj | ConvertTo-Json -Depth 4) + "`n")
+        }
+    }
 }
 
 Write-Host ""
@@ -80,7 +312,7 @@ foreach ($cand in @("python", "python3", "py")) {
             $verOut = & $found.Source -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
             if ($verOut) {
                 $parts = $verOut.Trim().Split(".")
-                if ([int]$parts[0] -ge 3 -and [int]$parts[1] -ge 9) {
+                if (([int]$parts[0] -gt 3) -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 9)) {
                     $PythonCmd = $found.Source
                     break
                 }
@@ -120,14 +352,10 @@ New-Item -ItemType Directory -Path $TmpRoot -Force | Out-Null
 try {
     Write-Host "[2/5] Fetching release manifest..." -ForegroundColor Green
     $ManifestFile = Join-Path $TmpRoot "manifest.json"
-    $null = Download-FirstOk -Urls (Resolve-CandidateUrls $ManifestUrl $Mirror) -OutFile $ManifestFile -TimeoutSec 15
-    $Manifest = Get-Content -LiteralPath $ManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Manifest = Fetch-ValidManifest -Urls (Resolve-CandidateUrls $ManifestUrl $Mirror) -OutFile $ManifestFile -ManifestOriginUrl $ManifestUrl -TimeoutSec 15
     $Ver = [string]$Manifest.version
-    $AssetUrl = [string]$Manifest.asset.url
-    $ExpectedSha = ([string]$Manifest.asset.sha256).ToLower()
-    if (-not $Ver -or -not $AssetUrl -or $ExpectedSha.Length -ne 64) {
-        throw "Invalid manifest.json received."
-    }
+    $AssetUrl = ([string]$Manifest.asset.url).Trim()
+    $ExpectedSha = ([string]$Manifest.asset.sha256).Trim().ToLowerInvariant()
     Write-Host "      Target Release: v$Ver ($($Manifest.channel))" -ForegroundColor Cyan
 
     # 3. Download & SHA-256 verify zip
@@ -137,8 +365,8 @@ try {
     foreach ($u in (Resolve-CandidateUrls $AssetUrl $Mirror)) {
         try {
             Write-Host "  -> $u" -ForegroundColor DarkGray
-            Invoke-WebRequest -Uri $u -OutFile $ZipFile -TimeoutSec 60 -UseBasicParsing -Headers @{ "User-Agent" = "chengmen-installer/1.0" }
-            $ActualSha = (Get-FileHash -LiteralPath $ZipFile -Algorithm SHA256).Hash.ToLower()
+            Invoke-WebRequest -Uri $u -OutFile $ZipFile -TimeoutSec 60 -UseBasicParsing -Headers @{ "User-Agent" = "chengmen-installer/1.1" }
+            $ActualSha = (Get-FileHash -LiteralPath $ZipFile -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualSha -eq $ExpectedSha) {
                 $DownloadedUrl = $u
                 break
@@ -154,16 +382,29 @@ try {
     }
     Write-Host "      SHA-256 verified OK ($($ExpectedSha.Substring(0,16))...)" -ForegroundColor Green
 
-    # 4. Guard against overwriting a developer .git worktree
-    if ((Test-Path (Join-Path $InstallDir ".git")) -or (Test-Path (Join-Path $InstallDir ".chengmen_dev_lock"))) {
-        throw "Refused to overwrite developer git/locked directory at $InstallDir. Use git pull or specify a different -InstallDir."
-    }
-
     $UnpackDir = Join-Path $TmpRoot "unpacked"
+    New-Item -ItemType Directory -Path $UnpackDir -Force | Out-Null
+    $UnpackResolved = [System.IO.Path]::GetFullPath($UnpackDir).TrimEnd("\") + "\"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipCheck = [System.IO.Compression.ZipFile]::OpenRead($ZipFile)
+    try {
+        foreach ($ent in $zipCheck.Entries) {
+            $eName = $ent.FullName.Replace("\", "/")
+            if ($eName.StartsWith("/") -or $eName.Contains(":") -or ($eName.Split("/") -contains "..")) {
+                throw "Zip-Slip path traversal detected in archive entry: $($ent.FullName)"
+            }
+            $dstCand = [System.IO.Path]::GetFullPath((Join-Path $UnpackDir $ent.FullName))
+            if (-not $dstCand.StartsWith($UnpackResolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Zip-Slip target escapes unpack directory: $($ent.FullName)"
+            }
+        }
+    } finally {
+        $zipCheck.Dispose()
+    }
     Expand-Archive -LiteralPath $ZipFile -DestinationPath $UnpackDir -Force
     $SrcRoot = $UnpackDir
     if (-not (Test-Path (Join-Path $SrcRoot "plugin.json"))) {
-        $subDirs = Get-ChildItem -LiteralPath $UnpackDir -Directory
+        $subDirs = Get-ChildItem -LiteralPath $UnpackDir -Directory -Force
         if ($subDirs.Count -eq 1 -and (Test-Path (Join-Path $subDirs[0].FullName "plugin.json"))) {
             $SrcRoot = $subDirs[0].FullName
         } else {
@@ -171,119 +412,60 @@ try {
         }
     }
 
-    # Collect new release relative paths
+    # Collect new release relative paths (include hidden dotfiles such as .mcp.json and .codex-plugin/plugin.json)
     $NewRelSet = New-Object System.Collections.Generic.HashSet[string]
-    Get-ChildItem -LiteralPath $SrcRoot -Recurse -File | ForEach-Object {
+    Get-ChildItem -LiteralPath $SrcRoot -Recurse -File -Force | ForEach-Object {
         $rel = $_.FullName.Substring($SrcRoot.Length + 1).Replace("\", "/")
         [void]$NewRelSet.Add($rel)
     }
 
-    # Read old managed files (if upgrading an existing Release install)
-    $OldManaged = New-Object System.Collections.Generic.List[string]
-    $OldVer = ""
-    if (Test-Path (Join-Path $InstallDir "plugin.json")) {
-        try {
-            $oldPj = Get-Content -LiteralPath (Join-Path $InstallDir "plugin.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($oldPj.version) { $OldVer = [string]$oldPj.version }
-        } catch {}
+    Write-Host "[4/5] Installing release files (target=$Target)..." -ForegroundColor Green
+    $AgyDataDir = Join-Path $HOME ".gemini\antigravity\plugin_data\chengmen-paper-viewer"
+    if (-not (Test-Path (Split-Path $AgyDataDir -Parent))) {
+        $AgyDataDir = Join-Path $HOME ".chengmen_paper_viewer"
     }
-    $OldRfPath = Join-Path $InstallDir "release_files.json"
-    if (Test-Path -LiteralPath $OldRfPath) {
-        try {
-            $oldRf = Get-Content -LiteralPath $OldRfPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($item in $oldRf.files) {
-                $p = if ($item.path) { [string]$item.path } else { [string]$item }
-                if ($p) { $OldManaged.Add($p.Replace("\", "/")) }
-            }
-        } catch {}
-    }
+    $CodexDataDir = Join-Path $HOME ".chengmen_paper_viewer"
+    $InstalledDirs = New-Object System.Collections.Generic.List[string]
 
-    Write-Host "[4/5] Installing to $InstallDir ..." -ForegroundColor Green
-    if ((Test-Path $InstallDir) -and $OldVer) {
-        $BackupId = "v${OldVer}_" + (Get-Date -Format "yyyyMMdd_HHmmss")
-        $BackupDir = Join-Path $DataDir ("updates\backups\" + $BackupId)
-        $BackupFilesDir = Join-Path $BackupDir "files"
-        New-Item -ItemType Directory -Path $BackupFilesDir -Force | Out-Null
-        $BackedUp = New-Object System.Collections.Generic.List[string]
-        $ToBackup = New-Object System.Collections.Generic.HashSet[string]
-        foreach ($r in $NewRelSet) { [void]$ToBackup.Add($r) }
-        foreach ($r in $OldManaged) { [void]$ToBackup.Add($r) }
-        foreach ($r in $ToBackup) {
-            $srcOld = Join-Path $InstallDir ($r.Replace("/", "\"))
-            if (Test-Path -LiteralPath $srcOld -PathType Leaf) {
-                $dstBk = Join-Path $BackupFilesDir ($r.Replace("/", "\"))
-                $bkParent = Split-Path $dstBk -Parent
-                if (-not (Test-Path -LiteralPath $bkParent)) { New-Item -ItemType Directory -Path $bkParent -Force | Out-Null }
-                Copy-Item -LiteralPath $srcOld -Destination $dstBk -Force
-                $BackedUp.Add($r)
-            }
-        }
-        $AddedOnly = New-Object System.Collections.Generic.List[string]
-        foreach ($r in $NewRelSet) {
-            if (-not $BackedUp.Contains($r)) { $AddedOnly.Add($r) }
-        }
-        $BackupMeta = @{
-            backup_id = $BackupId
-            from_version = $OldVer
-            to_version = $Ver
-            created_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            backed_up_files = $BackedUp
-            added_files = $AddedOnly
-        }
-        $BackupMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BackupDir "backup_meta.json") -Encoding UTF8
-        Write-Host "      Previous v$OldVer backed up to $BackupDir" -ForegroundColor DarkGray
+    if ($InstallDir) {
+        $isCodex = ($Target -eq "codex")
+        Install-IntoDir -DestDir $InstallDir -DataDir $(if ($isCodex) { $CodexDataDir } else { $AgyDataDir }) `
+            -SrcRoot $SrcRoot -NewRelSet $NewRelSet -Ver $Ver -ChannelName ([string]$Manifest.channel) `
+            -ExpectedSha $ExpectedSha -DownloadedUrl $DownloadedUrl -ReqHash ([string]$Manifest.requirements_hash) `
+            -MirrorUrl $Mirror -ConfigureCodex $isCodex -PythonExe $PythonCmd
+        $InstalledDirs.Add($InstallDir)
     } else {
-        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    }
-
-    # Copy all release files cleanly file-by-file (avoids PowerShell 5.1 Copy-Item -Recurse nesting existing folders)
-    foreach ($rel in $NewRelSet) {
-        $relWin = $rel.Replace("/", "\")
-        $srcFile = Join-Path $SrcRoot $relWin
-        $dstFile = Join-Path $InstallDir $relWin
-        $dstParent = Split-Path $dstFile -Parent
-        if (-not (Test-Path -LiteralPath $dstParent)) {
-            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        if ($Target -eq "antigravity" -or $Target -eq "all") {
+            $agyDir = Join-Path $HOME ".gemini\config\plugins\chengmen-paper-viewer"
+            Install-IntoDir -DestDir $agyDir -DataDir $AgyDataDir `
+                -SrcRoot $SrcRoot -NewRelSet $NewRelSet -Ver $Ver -ChannelName ([string]$Manifest.channel) `
+                -ExpectedSha $ExpectedSha -DownloadedUrl $DownloadedUrl -ReqHash ([string]$Manifest.requirements_hash) `
+                -MirrorUrl $Mirror -ConfigureCodex $false -PythonExe $PythonCmd
+            $InstalledDirs.Add($agyDir)
         }
-        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
-    }
-
-    # Clean stale managed files removed in the new release
-    foreach ($r in $OldManaged) {
-        if (-not $NewRelSet.Contains($r) -and $r -ne ".chengmen_install.json") {
-            $stalePath = Join-Path $InstallDir ($r.Replace("/", "\"))
-            if (Test-Path -LiteralPath $stalePath -PathType Leaf) {
-                Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-
-    # Stamp install metadata for automatic updater
-    $StampObj = @{
-        source = "release"
-        version = $Ver
-        channel = [string]$Manifest.channel
-        installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        asset_sha256 = $ExpectedSha
-        downloaded_from = $DownloadedUrl
-        requirements_hash = [string]$Manifest.requirements_hash
-    }
-    $StampObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $InstallDir ".chengmen_install.json") -Encoding UTF8
-
-    if ($Mirror) {
-        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-        $UpdStatePath = Join-Path $DataDir "update_state.json"
-        if (-not (Test-Path $UpdStatePath)) {
-            @{ schema_version = 1; policy = "notify"; channel = $Channel; mirror_url = $Mirror.TrimEnd("/") + "/" } |
-                ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $UpdStatePath -Encoding UTF8
+        if ($Target -eq "codex" -or $Target -eq "all") {
+            $codexDir = Join-Path $HOME ".agents\plugins\chengmen-paper-viewer"
+            Install-IntoDir -DestDir $codexDir -DataDir $CodexDataDir `
+                -SrcRoot $SrcRoot -NewRelSet $NewRelSet -Ver $Ver -ChannelName ([string]$Manifest.channel) `
+                -ExpectedSha $ExpectedSha -DownloadedUrl $DownloadedUrl -ReqHash ([string]$Manifest.requirements_hash) `
+                -MirrorUrl $Mirror -ConfigureCodex $true -PythonExe $PythonCmd
+            $InstalledDirs.Add($codexDir)
         }
     }
 
     Write-Host "[5/5] Done! Installed Chengmen Paper Viewer v$Ver." -ForegroundColor Green
     Write-Host ""
-    Write-Host "  Plugin path : $InstallDir" -ForegroundColor White
+    foreach ($d in $InstalledDirs) {
+        Write-Host "  Plugin path : $d" -ForegroundColor White
+    }
     Write-Host "  Auto-update : Enabled (toolbar version badge -> one-click or idle auto-update)" -ForegroundColor White
-    Write-Host "  Next step   : Open Antigravity -> UI Plugins -> Chengmen Paper Viewer" -ForegroundColor Cyan
+    if ($Target -eq "codex") {
+        Write-Host "  Next step   : Open OpenAI Codex -> Local Plugins -> Enable Chengmen Paper Viewer" -ForegroundColor Cyan
+    } elseif ($Target -eq "all") {
+        Write-Host "  Next step   : Open Antigravity (UI Plugins) and/or OpenAI Codex (Local Plugins)" -ForegroundColor Cyan
+    } else {
+        Write-Host "  Next step   : Open Antigravity -> UI Plugins -> Chengmen Paper Viewer" -ForegroundColor Cyan
+    }
     Write-Host ""
 } finally {
     Remove-Item -LiteralPath $TmpRoot -Recurse -Force -ErrorAction SilentlyContinue

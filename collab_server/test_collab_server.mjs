@@ -8,8 +8,13 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const PLUGIN_VERSION = JSON.parse(
+  readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'plugin.json'), 'utf-8').replace(/^\uFEFF/, ''),
+).version;
 
 import {
   applyOp,
@@ -379,7 +384,7 @@ test('server e2e: live 2-user concurrent OT, RBAC, live comment broadcast & asyn
     // 1. Health check, loopback CORS preflight & Room HTML page
     const health = await fetch(`${base}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.0.9');
+    assert.equal(health.version, PLUGIN_VERSION);
     assert.ok(Array.isArray(health.lanIps));
 
     const corsResp = await fetch(`${base}/r/demo/api/draft`, {
@@ -795,7 +800,7 @@ test('server e2e: DELETE /api/rooms/<roomId> evicts active HTTP relay clients cl
     const pollResp = await fetch(`${base}/r/relay-del/api/relay`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.editor },
-      body: JSON.stringify({ action: 'poll', clientId: connData.clientId }),
+      body: JSON.stringify({ action: 'poll', clientId: connData.clientId, relaySecret: connData.relaySecret }),
     });
     assert.equal(pollResp.status, 404);
   } finally {
@@ -853,7 +858,7 @@ test('server e2e: reconnecting with same tabId evicts stale relay session while 
     const oldPoll = await fetch(`${base}/r/tab-dedup/api/relay`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action: 'poll', clientId: c1.clientId }),
+      body: JSON.stringify({ action: 'poll', clientId: c1.clientId, relaySecret: c1.relaySecret }),
     });
     assert.equal(oldPoll.status, 404);
 
@@ -1306,7 +1311,7 @@ test('v1.0.5 presence hostKey normalization for WS & HTTP relay clients', async 
     const discResp = await fetch(`${base}/r/v105-hk/api/relay`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.owner },
-      body: JSON.stringify({ action: 'disconnect', clientId: relayConn.clientId }),
+      body: JSON.stringify({ action: 'disconnect', clientId: relayConn.clientId, relaySecret: relayConn.relaySecret }),
     }).then((r) => r.json());
     assert.equal(discResp.ok, true);
     const roomInfo = await fetch(`${base}/r/v105-hk/api/room`, {
@@ -1520,10 +1525,10 @@ test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden d
   let wsFresh = null;
   let wsObserver = null;
   try {
-    // 1. /healthz exposes v1.0.9 and deterministic serverCodeHash
+    // 1. /healthz exposes current plugin.json version and deterministic serverCodeHash
     const hz = await fetch(`${srv.baseUrl}/healthz`).then((r) => r.json());
     assert.equal(hz.ok, true);
-    assert.equal(hz.version, '1.0.9');
+    assert.equal(hz.version, PLUGIN_VERSION);
     assert.match(String(hz.serverCodeHash || ''), /^[0-9a-f]{12}$/);
     assert.equal(hz.serverCodeHash, srv.serverCodeHash);
     assert.equal(hz.serverCodeHash, computeServerCodeHash());
@@ -1563,7 +1568,7 @@ test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden d
     await fetch(rlyUrl, {
       method: 'POST',
       headers: rlyHeaders,
-      body: JSON.stringify({ action: 'disconnect', clientId: c1.clientId }),
+      body: JSON.stringify({ action: 'disconnect', clientId: c1.clientId, relaySecret: c1.relaySecret }),
     });
     await new Promise((r) => setTimeout(r, 60));
     wsObserver.off('message', onObsMsg);
@@ -1581,14 +1586,14 @@ test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden d
     const wake = await fetch(rlyUrl, {
       method: 'POST',
       headers: rlyHeaders,
-      body: JSON.stringify({ action: 'poll', clientId: cWake.clientId, hidden: false }),
+      body: JSON.stringify({ action: 'poll', clientId: cWake.clientId, relaySecret: cWake.relaySecret, hidden: false }),
     }).then((r) => r.json());
     assert.equal(wake.ok, true, 'Sleeping relay tab must resume without 404 expired');
     assert.equal(eng.listPresence().filter((m) => m.user === 'Waker').length, 1, 'Woken relay tab must re-appear in presence');
     await fetch(rlyUrl, {
       method: 'POST',
       headers: rlyHeaders,
-      body: JSON.stringify({ action: 'disconnect', clientId: cWake.clientId }),
+      body: JSON.stringify({ action: 'disconnect', clientId: cWake.clientId, relaySecret: cWake.relaySecret }),
     });
 
     // 3. Reloading same device with a new tabId:
@@ -1646,6 +1651,7 @@ test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden d
       body: JSON.stringify({
         action: 'send',
         clientId: rNew.clientId,
+        relaySecret: rNew.relaySecret,
         hidden: false,
         messages: [{ type: 'cursor', file: 'presence_v109.tex', line: 4, col: 1 }],
       }),
@@ -1654,11 +1660,11 @@ test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden d
     assert.ok(afterAct > beforeAct, 'Cursor update must advance lastActivityAt');
 
     // Clean up relay tabs before WS probe test
-    for (const cid of [rBgHealthy.clientId, rLegacy.clientId, rFgLive.clientId, rNew.clientId]) {
+    for (const rObj of [rBgHealthy, rLegacy, rFgLive, rNew]) {
       await fetch(rlyUrl, {
         method: 'POST',
         headers: rlyHeaders,
-        body: JSON.stringify({ action: 'disconnect', clientId: cid }),
+        body: JSON.stringify({ action: 'disconnect', clientId: rObj.clientId, relaySecret: rObj.relaySecret }),
       });
     }
 
@@ -1685,15 +1691,147 @@ test('v1.0.9 two-tier relay presence hide, fg/bg stale-device eviction, hidden d
     assert.equal(ghostReapedFast, true, 'Silent dead WS from same deviceId must be reaped rapidly by liveness probe');
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(aliveSecondClosed, false, 'Live second WS tab responding to pong must survive liveness probe');
-    const finalTabs = eng.listPresence().map((m) => m.tabId);
+    const finalTabs = Array.from(eng.clients.values()).filter((c) => !c.presenceHidden).map((c) => c.tabId);
     assert.equal(finalTabs.includes('tab_ws_old'), false, 'Evicted WS ghost must be removed from presence');
     assert.equal(finalTabs.includes('tab_ws_alive'), true, 'Live second WS tab must stay in presence');
     assert.equal(finalTabs.includes('tab_ws_new'), true);
+    assert.ok(eng.listPresence().every((m) => m.tabId === undefined), 'Public listPresence() must not expose raw tabId');
   } finally {
     try { wsGhost?.close(); } catch {}
     try { wsAliveSecond?.close(); } catch {}
     try { wsFresh?.close(); } catch {}
     try { wsObserver?.close(); } catch {}
+    await srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.0 security & stability: malformed URI 400 (H5), relay session hijack & cross-role eviction defense (H6), admin flush (M10), CompileScheduler while loop (L5)', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-v110-sec-'));
+  const paperDir = join(tmp, 'paper');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(paperDir, { recursive: true });
+  const { pdfPath, texPath } = makeMinimalTexAndPdf(paperDir);
+
+  const srv = await startCollabServer({
+    host: '127.0.0.1',
+    port: 0,
+    pdfPath,
+    roomId: 'sec-v110',
+    dataDir,
+    heartbeatMs: 0,
+    quiet: true,
+  });
+
+  try {
+    const room = srv.initialRooms[0];
+    const base = srv.baseUrl;
+    const rlyUrl = `${base}/r/${room.roomId}/api/relay`;
+    const ownerHeaders = { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.owner };
+    const viewerHeaders = { 'Content-Type': 'application/json', 'X-Collab-Token': room.tokens.viewer };
+
+    // 1. H5: Malformed percent-encoding must return HTTP 400 and never crash the server
+    const badRoomResp = await fetch(`${base}/r/%ZZ/`);
+    assert.equal(badRoomResp.status, 400);
+    const badDelResp = await fetch(`${base}/api/rooms/%ZZ`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Token': srv.adminToken },
+    });
+    assert.equal(badDelResp.status, 400);
+    const healthAfter = await fetch(`${base}/healthz`).then((r) => r.json());
+    assert.equal(healthAfter.ok, true);
+    assert.equal(healthAfter.version, PLUGIN_VERSION);
+
+    // 2. H6: Relay session secret & role ownership verification
+    const ownerConn = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ action: 'connect', user: 'OwnerA', tabId: 'secret_owner_tab', deviceId: 'dev_owner' }),
+    }).then((r) => r.json());
+    assert.equal(ownerConn.ok, true);
+    assert.ok(ownerConn.relaySecret && ownerConn.relaySecret.length >= 16);
+
+    const eng = srv.engines.get(room.roomId);
+    const pres = eng.listPresence();
+    assert.equal(pres.length, 1);
+    assert.equal(pres[0].tabId, undefined, 'listPresence() must omit tabId');
+    assert.equal(pres[0].relaySecret, undefined, 'listPresence() must never expose relaySecret');
+
+    // Viewer attempting to poll/send/disconnect owner's clientId without secret -> 403
+    const hijackPoll = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: viewerHeaders,
+      body: JSON.stringify({ action: 'poll', clientId: ownerConn.clientId }),
+    });
+    assert.equal(hijackPoll.status, 403);
+
+    // Even if viewer knew relaySecret, role mismatch (viewer != owner) -> 403
+    const crossRoleSend = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        action: 'send',
+        clientId: ownerConn.clientId,
+        relaySecret: ownerConn.relaySecret,
+        messages: [{ type: 'cursor', file: 'sec_v110.tex', line: 1, col: 1 }],
+      }),
+    });
+    assert.equal(crossRoleSend.status, 403);
+
+    // Same-role request with wrong relaySecret -> 403
+    const badSecretDisc = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ action: 'disconnect', clientId: ownerConn.clientId, relaySecret: 'wrong_secret' }),
+    });
+    assert.equal(badSecretDisc.status, 403);
+    assert.equal(srv.relayClients.has(ownerConn.clientId), true, 'Owner relay must survive failed hijack attempts');
+
+    // 3. H6: Cross-host/cross-role tabId collision must NOT evict owner
+    const ownerClient = eng.clients.get(ownerConn.clientId);
+    ownerClient.hostKey = 'host-owner-lan';
+    const evictedCrossHost = eng.evictClientsByTabId('secret_owner_tab', '', { hostKey: 'host-attacker-lan', role: 'viewer' });
+    assert.equal(evictedCrossHost.length, 0, 'Cross-host viewer must not evict owner by tabId');
+    assert.equal(eng.clients.has(ownerConn.clientId), true);
+
+    // 4. M10: POST /api/admin/flush requires X-Admin-Token and flushes dirty OT doc immediately
+    const unauthFlush = await fetch(`${base}/api/admin/flush`, { method: 'POST' });
+    assert.equal(unauthFlush.status, 403);
+    const doc = eng.openDoc('paper.tex');
+    const op = computeMinimalOp(doc.content, `${doc.content}\n% v110-flushed\n`);
+    eng.applyClientOp('paper.tex', doc.rev, op, { clientId: ownerConn.clientId, user: 'OwnerA' });
+    const okFlush = await fetch(`${base}/api/admin/flush`, {
+      method: 'POST',
+      headers: { 'X-Admin-Token': srv.adminToken },
+    });
+    assert.equal(okFlush.status, 200);
+    const flushBody = await okFlush.json();
+    assert.equal(flushBody.ok, true);
+    assert.ok(readFileSync(texPath, 'utf-8').includes('% v110-flushed'), 'Admin flush must persist dirty OT doc to disk');
+
+    // Clean owner disconnect with valid secret succeeds
+    const goodDisc = await fetch(rlyUrl, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ action: 'disconnect', clientId: ownerConn.clientId, relaySecret: ownerConn.relaySecret }),
+    });
+    assert.equal(goodDisc.status, 200);
+
+    // 5. L5: CompileScheduler strictly respects maxConcurrent=1 under burst contention
+    const sched = new CompileScheduler({ maxConcurrent: 1 });
+    let curRunning = 0;
+    let peakRunning = 0;
+    const tasks = ['u1', 'u2', 'u3', 'u4'].map((u) => sched.schedule('r1', u, async () => {
+      curRunning += 1;
+      peakRunning = Math.max(peakRunning, curRunning);
+      await new Promise((r) => setTimeout(r, 25));
+      curRunning -= 1;
+      return { ok: true, user: u };
+    }));
+    const results = await Promise.all(tasks);
+    assert.equal(results.every((r) => r.ok), true);
+    assert.equal(peakRunning, 1, 'CompileScheduler must never exceed maxConcurrent=1');
+  } finally {
     await srv.close();
     rmSync(tmp, { recursive: true, force: true });
   }

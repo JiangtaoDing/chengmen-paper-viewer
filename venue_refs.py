@@ -25,6 +25,7 @@ import os
 import re
 import socket
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +40,7 @@ DEFAULT_TIER_PRIORITY = ["Best Paper", "Outstanding", "Spotlight", "Oral", "High
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MiB hard cap
 CATALOG_CACHE_TTL_SEC = 7 * 24 * 3600  # 7 days
 USER_AGENT = "ChengmenPaperViewer/1.0 (+https://antigravity.dev; mailto:research@chengmen.local)"
+_VENUE_REFS_LOCK = threading.RLock()
 
 ALLOWED_PDF_HOSTS: frozenset[str] = frozenset({
     "arxiv.org",
@@ -252,7 +254,7 @@ def _infer_venue_from_context(pdf_path: Path, project_root: Path) -> tuple[str, 
     harness_json = project_root / ".harness" / "project.json"
     if harness_json.exists():
         try:
-            hd = json.loads(harness_json.read_text(encoding="utf-8"))
+            hd = json.loads(harness_json.read_text(encoding="utf-8-sig"))
             tv = str(hd.get("target_venue") or hd.get("venue") or "").strip()
             if tv:
                 vt = _guess_venue_type(tv)
@@ -458,7 +460,7 @@ def get_venue_refs_for(pdf_path: Path) -> dict[str, Any]:
     exists_on_disk = False
     if cfg_path.exists():
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 exists_on_disk = True
                 for k in ("target_venue", "venue_type", "style_guide_path", "style_summary", "updated_at"):
@@ -559,74 +561,82 @@ def save_venue_refs_for(pdf_path: Path, payload: dict[str, Any]) -> dict[str, An
         raise ValueError("Venue refs payload must be a JSON object.")
     pdf_p = Path(pdf_path).resolve()
     cfg_path = resolve_venue_refs_path(pdf_p)
-    current = get_venue_refs_for(pdf_p)
+    with _VENUE_REFS_LOCK:
+        current = get_venue_refs_for(pdf_p)
 
-    target_venue = str(payload.get("target_venue", current.get("target_venue", ""))).strip()[:160]
-    venue_type = str(payload.get("venue_type", current.get("venue_type", "conference"))).strip().lower()
-    if venue_type not in ("conference", "journal"):
-        venue_type = _guess_venue_type(target_venue)
+        target_venue = str(payload.get("target_venue", current.get("target_venue", ""))).strip()[:160]
+        venue_type = str(payload.get("venue_type", current.get("venue_type", "conference"))).strip().lower()
+        if venue_type not in ("conference", "journal"):
+            venue_type = _guess_venue_type(target_venue)
 
-    raw_kw = payload.get("domain_keywords", current.get("domain_keywords", []))
-    if isinstance(raw_kw, str):
-        domain_keywords = [k.strip() for k in re.split(r"[,;\n，；]+", raw_kw) if k.strip()][:24]
-    elif isinstance(raw_kw, list):
-        domain_keywords = [str(k).strip() for k in raw_kw if str(k).strip()][:24]
-    else:
-        domain_keywords = []
+        raw_kw = payload.get("domain_keywords", current.get("domain_keywords", []))
+        if isinstance(raw_kw, str):
+            domain_keywords = [k.strip() for k in re.split(r"[,;\n，；]+", raw_kw) if k.strip()][:24]
+        elif isinstance(raw_kw, list):
+            domain_keywords = [str(k).strip() for k in raw_kw if str(k).strip()][:24]
+        else:
+            domain_keywords = []
 
-    try:
-        min_ref_papers = int(payload.get("min_ref_papers", current.get("min_ref_papers", DEFAULT_MIN_REF_PAPERS)))
-    except (TypeError, ValueError):
-        min_ref_papers = DEFAULT_MIN_REF_PAPERS
-    min_ref_papers = max(1, min(100, min_ref_papers))
+        try:
+            min_ref_papers = int(payload.get("min_ref_papers", current.get("min_ref_papers", DEFAULT_MIN_REF_PAPERS)))
+        except (TypeError, ValueError):
+            min_ref_papers = DEFAULT_MIN_REF_PAPERS
+        min_ref_papers = max(1, min(100, min_ref_papers))
 
-    tier_priority = payload.get("tier_priority", current.get("tier_priority", DEFAULT_TIER_PRIORITY))
-    if not isinstance(tier_priority, list) or not tier_priority:
-        tier_priority = list(DEFAULT_TIER_PRIORITY)
-    tier_priority = [str(x).strip() for x in tier_priority if str(x).strip()][:8]
+        tier_priority = payload.get("tier_priority", current.get("tier_priority", DEFAULT_TIER_PRIORITY))
+        if not isinstance(tier_priority, list) or not tier_priority:
+            tier_priority = list(DEFAULT_TIER_PRIORITY)
+        tier_priority = [str(x).strip() for x in tier_priority if str(x).strip()][:8]
 
-    ref_dirs = payload.get("ref_dirs", current.get("ref_dirs", ["ref_papers"]))
-    if not isinstance(ref_dirs, list) or not ref_dirs:
-        ref_dirs = ["ref_papers"]
-    ref_dirs = [str(x).strip() for x in ref_dirs if str(x).strip() and ".." not in str(x)][:8]
+        ref_dirs = payload.get("ref_dirs", current.get("ref_dirs", ["ref_papers"]))
+        if not isinstance(ref_dirs, list) or not ref_dirs:
+            ref_dirs = ["ref_papers"]
+        ref_dirs = [str(x).strip() for x in ref_dirs if str(x).strip() and ".." not in str(x)][:8]
 
-    style_guide_path = str(payload.get("style_guide_path", current.get("style_guide_path", "ref_papers/VENUE_STYLE_BENCHMARK.md"))).strip()
-    if ".." in style_guide_path or Path(style_guide_path).is_absolute():
-        style_guide_path = "ref_papers/VENUE_STYLE_BENCHMARK.md"
-    style_summary = str(payload.get("style_summary", current.get("style_summary", ""))).strip()[:4000]
+        style_guide_path = str(payload.get("style_guide_path", current.get("style_guide_path", "ref_papers/VENUE_STYLE_BENCHMARK.md"))).strip()
+        if ".." in style_guide_path or Path(style_guide_path).is_absolute():
+            style_guide_path = "ref_papers/VENUE_STYLE_BENCHMARK.md"
+        style_summary = str(payload.get("style_summary", current.get("style_summary", ""))).strip()[:4000]
 
-    raw_papers = payload.get("papers", current.get("papers", []))
-    papers: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    if isinstance(raw_papers, list):
-        for item in raw_papers[:120]:
-            sp = _sanitize_paper_entry(item)
-            if not sp:
-                continue
-            if sp["id"] in seen_ids:
-                continue
-            seen_ids.add(sp["id"])
-            papers.append(sp)
+        raw_papers = payload.get("papers", current.get("papers", []))
+        papers: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        if isinstance(raw_papers, list):
+            for item in raw_papers[:120]:
+                sp = _sanitize_paper_entry(item)
+                if not sp:
+                    continue
+                if sp["id"] in seen_ids:
+                    continue
+                seen_ids.add(sp["id"])
+                papers.append(sp)
 
-    doc = {
-        "version": SCHEMA_VERSION,
-        "target_venue": target_venue,
-        "venue_type": venue_type,
-        "domain_keywords": domain_keywords,
-        "min_ref_papers": min_ref_papers,
-        "tier_priority": tier_priority,
-        "ref_dirs": ref_dirs,
-        "style_guide_path": style_guide_path,
-        "style_summary": style_summary,
-        "papers": papers,
-        "updated_at": _utc_now_iso(),
-    }
+        doc = {
+            "version": SCHEMA_VERSION,
+            "target_venue": target_venue,
+            "venue_type": venue_type,
+            "domain_keywords": domain_keywords,
+            "min_ref_papers": min_ref_papers,
+            "tier_priority": tier_priority,
+            "ref_dirs": ref_dirs,
+            "style_guide_path": style_guide_path,
+            "style_summary": style_summary,
+            "papers": papers,
+            "updated_at": _utc_now_iso(),
+        }
 
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_path)
-    return get_venue_refs_for(pdf_p)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.parent / f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, cfg_path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return get_venue_refs_for(pdf_p)
 
 
 # ---------------------------------------------------------------------------
@@ -1446,33 +1456,41 @@ def download_venue_ref_for(pdf_path: Path, paper: dict[str, Any]) -> dict[str, A
     if not _is_within(dest, ref_dir):
         raise ValueError("Resolved destination path escapes ref_papers directory.")
 
-    tmp = dest.with_suffix(".pdf.tmp")
-    tmp.write_bytes(pdf_bytes)
-    os.replace(tmp, dest)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_bytes(pdf_bytes)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     rel_path = dest.relative_to(project_root).as_posix()
     sp["local_path"] = rel_path
     sp["pdf_url"] = used_url or sp.get("pdf_url", "")
     sp["selected"] = True
 
-    # Upsert into venue_refs.json
-    cur = get_venue_refs_for(pdf_p)
-    papers = list(cur.get("papers") or [])
-    norm_k = _normalize_title_key(sp["title"])
-    replaced = False
-    for idx, existing in enumerate(papers):
-        if existing.get("id") == sp["id"] or _normalize_title_key(existing.get("title", "")) == norm_k:
-            merged = dict(existing)
-            merged.update({k: v for k, v in sp.items() if v not in (None, "", [])})
-            merged["local_path"] = rel_path
-            merged["selected"] = True
-            papers[idx] = merged
-            replaced = True
-            break
-    if not replaced:
-        papers.append(sp)
+    # Upsert into venue_refs.json under lock to prevent lost updates during parallel downloads
+    with _VENUE_REFS_LOCK:
+        cur = get_venue_refs_for(pdf_p)
+        papers = list(cur.get("papers") or [])
+        norm_k = _normalize_title_key(sp["title"])
+        replaced = False
+        for idx, existing in enumerate(papers):
+            if existing.get("id") == sp["id"] or _normalize_title_key(existing.get("title", "")) == norm_k:
+                merged = dict(existing)
+                merged.update({k: v for k, v in sp.items() if v not in (None, "", [])})
+                merged["local_path"] = rel_path
+                merged["selected"] = True
+                papers[idx] = merged
+                replaced = True
+                break
+        if not replaced:
+            papers.append(sp)
 
-    updated = save_venue_refs_for(pdf_p, {**cur, "papers": papers})
+        updated = save_venue_refs_for(pdf_p, {**cur, "papers": papers})
     return {
         "ok": True,
         "downloaded": {

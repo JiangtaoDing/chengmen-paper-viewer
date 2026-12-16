@@ -46,6 +46,19 @@ const PAPER_COLLAB_PY = join(PLUGIN_ROOT, 'paper_collab.py');
 const VENUE_REFS_PY = join(PLUGIN_ROOT, 'venue_refs.py');
 const PAPER_UPDATER_PY = join(PLUGIN_ROOT, 'paper_updater.py');
 const COLLAB_BRIDGE_JS = join(__dirname, 'collab_bridge.js');
+const PLUGIN_JSON = join(PLUGIN_ROOT, 'plugin.json');
+
+function readPluginVersion() {
+  try {
+    const raw = readFileSync(PLUGIN_JSON, 'utf-8').replace(/^\uFEFF/, '').replace(/,\s*([}\]])/g, '$1');
+    const obj = JSON.parse(raw);
+    return String(obj?.version || '0.0.0').trim() || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+const SERVER_VERSION = readPluginVersion();
 const SERVER_HASH_FILES = [
   'server.mjs',
   'collab_engine.mjs',
@@ -97,18 +110,37 @@ if (process.stderr && typeof process.stderr.on === 'function') {
   process.stderr.on('error', () => {});
 }
 
+function safeDecodeUriComponent(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function resolvePythonExe() {
   if (process.env.CHENGMEN_PYTHON && process.env.CHENGMEN_PYTHON.trim()) {
     return process.env.CHENGMEN_PYTHON.trim();
   }
   const candidates = [];
+  if (process.env.VIRTUAL_ENV) {
+    candidates.push(
+      join(process.env.VIRTUAL_ENV, 'Scripts', 'python.exe'),
+      join(process.env.VIRTUAL_ENV, 'bin', 'python3'),
+      join(process.env.VIRTUAL_ENV, 'bin', 'python'),
+    );
+  }
   if (process.env.CONDA_PREFIX) {
     candidates.push(
       join(process.env.CONDA_PREFIX, 'python.exe'),
       join(process.env.CONDA_PREFIX, 'bin', 'python'),
     );
   }
-  candidates.push('python', 'python3');
+  if (process.platform === 'win32') {
+    candidates.push('python', 'python3');
+  } else {
+    candidates.push('python3', 'python');
+  }
   for (const cand of candidates) {
     try {
       execFileSync(cand, ['-c', 'import pymupdf'], {
@@ -121,7 +153,7 @@ function resolvePythonExe() {
       // try next
     }
   }
-  return 'python';
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 function sendJson(res, status, obj) {
@@ -294,7 +326,7 @@ class PythonMcpWorker {
 
     mkdirSync(this.dataDir, { recursive: true });
     this.startedMtime = latestMtime;
-    const child = spawn(this.pythonExe, ['-B', MCP_SERVER_PY, '--data-dir', this.dataDir], {
+    const child = spawn(this.pythonExe, ['-B', MCP_SERVER_PY, '--data-dir', this.dataDir, '--host-mode', 'app'], {
       cwd: PLUGIN_ROOT,
       env: {
         ...process.env,
@@ -305,6 +337,9 @@ class PythonMcpWorker {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    if (child.stdin) {
+      child.stdin.on('error', () => {});
+    }
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
@@ -754,7 +789,14 @@ export async function startCollabServer({
   }
 
   const httpServer = createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
+    try {
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Invalid request URL' });
+      return;
+    }
     const pathname = reqUrl.pathname;
 
     // Loopback-only CORS so local Antigravity Sidecar (127.0.0.1:18788) can call
@@ -778,7 +820,7 @@ export async function startCollabServer({
       sendJson(res, 200, {
         ok: true,
         service: 'chengmen-collab-server',
-        version: '1.0.9',
+        version: SERVER_VERSION,
         serverCodeHash: SERVER_CODE_HASH,
         sandboxMode,
         roomCount: registry.rooms.size,
@@ -788,14 +830,32 @@ export async function startCollabServer({
       return;
     }
 
+    // ---- Admin Flush API (POST /api/admin/flush) ----
+    if (req.method === 'POST' && pathname === '/api/admin/flush') {
+      const admHdr = String(req.headers['x-admin-token'] || reqUrl.searchParams.get('admin_token') || '').trim();
+      if (!safeTokenEqual(admHdr, adminToken)) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: invalid X-Admin-Token' });
+        return;
+      }
+      let flushed = 0;
+      for (const eng of engines.values()) {
+        try {
+          eng.flushAll();
+          flushed += 1;
+        } catch {}
+      }
+      sendJson(res, 200, { ok: true, flushed });
+      return;
+    }
+
     // ---- Landing page (does not expose tokens) ----
     if (req.method === 'GET' && pathname === '/') {
       const roomsSummary = registry.listRooms();
       const body = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>Chengmen Collab Server</title>` +
         `<style>body{font-family:system-ui,sans-serif;background:#181a20;color:#eaecef;max-width:720px;margin:48px auto;padding:0 20px;line-height:1.6}` +
         `code{background:#262a34;padding:2px 6px;border-radius:4px;color:#7cb7ff}.card{background:#22252d;border:1px solid #363b47;border-radius:10px;padding:18px;margin-top:16px}</style></head>` +
-        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v1.0.9)</h1>` +
-        `<div class="card"><div>当前在线论文房间数：<strong>${roomsSummary.length}</strong> · 编译沙箱模式：<code>${sandboxMode}</code></div>` +
+        `<body><h1>Chengmen Paper Viewer · 多人协同服务端 (v${escapeHtml(SERVER_VERSION)})</h1>` +
+        `<div class="card"><div>当前在线论文房间数：<strong>${roomsSummary.length}</strong> · 编译沙箱模式：<code>${escapeHtml(sandboxMode)}</code></div>` +
         `<p style="color:#98a0ad;margin-bottom:0">请使用房主分享的带权限邀请链接 <code>/r/&lt;roomId&gt;?token=&lt;role_token&gt;</code> 访问对应论文协同空间。</p></div></body></html>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(body);
@@ -874,7 +934,11 @@ export async function startCollabServer({
         sendJson(res, 403, { ok: false, error: 'Forbidden: invalid X-Admin-Token' });
         return;
       }
-      const rid = decodeURIComponent(delRoomMatch[1]);
+      const rid = safeDecodeUriComponent(delRoomMatch[1]);
+      if (rid === null) {
+        sendJson(res, 400, { ok: false, error: 'Invalid percent-encoding in roomId' });
+        return;
+      }
       const removed = registry.deleteRoom(rid);
       const eng = engines.get(rid);
       if (eng) {
@@ -905,7 +969,11 @@ export async function startCollabServer({
     // ---- Room Routes: /r/<roomId>/* ----
     const roomMatch = pathname.match(/^\/r\/([^/]+)(\/.*)?$/);
     if (roomMatch) {
-      const targetRoomId = decodeURIComponent(roomMatch[1]);
+      const targetRoomId = safeDecodeUriComponent(roomMatch[1]);
+      if (targetRoomId === null) {
+        sendJson(res, 400, { ok: false, error: 'Invalid percent-encoding in roomId' });
+        return;
+      }
       const subPath = roomMatch[2] || '/';
       const auth = authenticateRoomRequest(targetRoomId, req, reqUrl);
       if (!auth.ok) {
@@ -1000,6 +1068,7 @@ export async function startCollabServer({
               probeWsClientLiveness(engine, cand, { deferSyncBroadcast: true });
             }
             const clientId = `rly_${randomBytes(6).toString('hex')}`;
+            const relaySecret = randomBytes(16).toString('hex');
             const queue = [];
             const virtualWs = {
               send(payload) {
@@ -1011,7 +1080,7 @@ export async function startCollabServer({
               close() {},
             };
             const client = engine.addClient({ clientId, user, role, ws: virtualWs, tabId, deviceId, hostKey });
-            const entry = { room, role, engine, client, ws: virtualWs, queue, lastSeen: Date.now(), hidden: initialHidden };
+            const entry = { room, role, relaySecret, engine, client, ws: virtualWs, queue, lastSeen: Date.now(), hidden: initialHidden };
             relayClients.set(clientId, entry);
             virtualWs.send({
               type: 'welcome',
@@ -1029,7 +1098,7 @@ export async function startCollabServer({
             });
             engine.broadcast({ type: 'presence', members: engine.listPresence() }, clientId);
             const messages = queue.splice(0, queue.length);
-            sendJson(res, 200, { ok: true, clientId, messages });
+            sendJson(res, 200, { ok: true, clientId, relaySecret, messages });
             return;
           }
 
@@ -1037,6 +1106,11 @@ export async function startCollabServer({
           const entry = relayClients.get(clientId);
           if (!entry || entry.room.roomId !== room.roomId) {
             sendJson(res, 404, { ok: false, expired: true, error: 'Relay session expired; please reconnect' });
+            return;
+          }
+          const suppliedSecret = String(data.relaySecret || '').trim();
+          if (entry.role !== role || !entry.relaySecret || !safeTokenEqual(suppliedSecret, entry.relaySecret)) {
+            sendJson(res, 403, { ok: false, error: 'Forbidden: relay session ownership mismatch' });
             return;
           }
 
@@ -1836,6 +1910,15 @@ export async function startCollabServer({
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
+    } catch (err) {
+      if (!res.headersSent) {
+        try {
+          sendJson(res, 500, { ok: false, error: String(err?.message || 'Internal server error') });
+        } catch {}
+      } else {
+        try { res.end(); } catch {}
+      }
+    }
   });
   // Exceed Python collab_http_proxy keep-alive pool TTL (20s) so server never closes idle sockets prematurely.
   httpServer.keepAliveTimeout = 65_000;
@@ -1845,10 +1928,16 @@ export async function startCollabServer({
   const wss = attachWebSocketServer(httpServer, {
     heartbeatMs,
     onUpgrade(req) {
-      const reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
+      let reqUrl;
+      try {
+        reqUrl = new URL(req.url || '/', `http://${host}:${port || 8790}`);
+      } catch {
+        return { ok: false, status: 400, error: 'Invalid WebSocket URL' };
+      }
       const m = reqUrl.pathname.match(/^\/r\/([^/]+)\/ws$/);
       if (!m) return { ok: false, status: 404, error: 'Unknown WebSocket endpoint' };
-      const targetRoomId = decodeURIComponent(m[1]);
+      const targetRoomId = safeDecodeUriComponent(m[1]);
+      if (targetRoomId === null) return { ok: false, status: 400, error: 'Invalid percent-encoding in roomId' };
       const auth = authenticateRoomRequest(targetRoomId, req, reqUrl);
       if (!auth.ok) return { ok: false, status: auth.status, error: auth.error };
       const user = String(reqUrl.searchParams.get('user') || '').trim() || `User-${randomBytes(2).toString('hex')}`;

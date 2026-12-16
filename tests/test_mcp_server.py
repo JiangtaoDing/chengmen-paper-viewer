@@ -1960,6 +1960,177 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 except Exception:
                     pass
 
+    def test_v110_codex_host_mode_gating_metadata_open_browser_m12_m13_h9(self) -> None:
+        import urllib.request
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paper_dir = root / "paper"
+            sub_dir = paper_dir / "sections"
+            sub_dir.mkdir(parents=True)
+            pdf = paper_dir / "main.pdf"
+            root_tex = paper_dir / "main.tex"
+            sub_tex = sub_dir / "intro.tex"
+            sub_tex.write_text("\\section{Introduction}\nLocked paragraph body text.\n", encoding="utf-8")
+            root_tex.write_text(
+                "\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n",
+                encoding="utf-8",
+            )
+            doc = pymupdf.open()
+            pg = doc.new_page()
+            pg.insert_text((72, 72), "Introduction Locked paragraph body text.")
+            doc.save(str(pdf))
+            doc.close()
+            zh = paper_dir / "main_zh.json"
+            zh.write_text(
+                json.dumps({
+                    "file": "main.pdf",
+                    "tex": "main.tex",
+                    "title_zh": "测试",
+                    "items": [{"id": "1-P1", "anchor": "Locked paragraph", "zh": "锁定段", "lines": "sections/intro.tex:L2"}],
+                }),
+                encoding="utf-8",
+            )
+            paper_lock.update_locks_for_pdf(
+                pdf,
+                items=[{"id": "1-P1", "anchor": "Locked paragraph", "zh": "锁定段", "lines": "sections/intro.tex:L2"}],
+                action="lock",
+                ids=["1-P1"],
+                tex_path=root_tex,
+            )
+
+            # 1. H8: --host-mode agent hides all app_* tools from tools/list and blocks them in tools/call
+            srv_agent = mcp_server.ChengmenMcpServer(root / "data_agent", host_mode="agent")
+            tlist = srv_agent.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            names = [t["name"] for t in tlist["result"]["tools"]]
+            self.assertEqual(names, ["open_paper", "list_paper_locks", "sync_paper_companion"])
+            op_def = tlist["result"]["tools"][0]
+            self.assertEqual(op_def["_meta"]["openai/outputTemplate"], mcp_server.APP_RESOURCE_URI)
+            self.assertIn("open_browser", op_def["inputSchema"]["properties"])
+
+            blocked = srv_agent.handle_message({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "app_update_locks", "arguments": {"action": "unlock", "ids": ["1-P1"]}},
+            })
+            self.assertIn("error", blocked)
+            self.assertEqual(blocked["error"]["code"], -32602)
+
+            # 2. H8 auto-detection: clientInfo.name="codex-cli" without UI extension switches to agent mode
+            srv_auto = mcp_server.ChengmenMcpServer(root / "data_auto", host_mode="auto")
+            srv_auto.handle_message({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "openai-codex", "version": "0.1.0"},
+                    "capabilities": {},
+                },
+            })
+            auto_names = [t["name"] for t in srv_auto.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})["result"]["tools"]]
+            self.assertEqual(auto_names, ["open_paper", "list_paper_locks", "sync_paper_companion"])
+
+            # 3. H3 companion explicit_zh_path + M13 relative & \input subfile list_paper_locks
+            op_res = srv_agent.handle_message({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
+            })
+            sc = op_res["result"]["structuredContent"]
+            self.assertEqual(sc["explicit_zh_path"], "")
+            self.assertTrue(sc["zh_path"].endswith("main_zh.json"))
+
+            # Relative subfile path resolves against last_paper_dir AND finds parent main.locks.json!
+            lk_sub = srv_agent.handle_message({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "list_paper_locks", "arguments": {"pdf_path": "sections/intro.tex"}},
+            })
+            lk_sc = lk_sub["result"]["structuredContent"]
+            self.assertEqual(lk_sc["locked_count"], 1)
+            self.assertEqual(lk_sc["locked_ids"], ["1-P1"])
+
+            # 4. H8 open_browser=True spawns & reuses a real local loopback paper_viewer.py
+            op_br = srv_agent.handle_message({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf), "open_browser": True}},
+            })
+            br_sc = op_br["result"]["structuredContent"]
+            self.assertTrue(br_sc["browser_url"].startswith("http://127.0.0.1:"))
+            self.assertFalse(br_sc["browser_reused"])
+            reg = json.loads((root / "data_agent" / "browser_viewers.json").read_text(encoding="utf-8"))
+            br_pid = next(iter(reg.values()))["pid"]
+            try:
+                with urllib.request.urlopen(f"{br_sc['browser_url']}/api/meta", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                # Second call reuses the exact same port
+                op_br2 = srv_agent.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf), "open_browser": True}},
+                })
+                br_sc2 = op_br2["result"]["structuredContent"]
+                self.assertEqual(br_sc2["browser_url"], br_sc["browser_url"])
+                self.assertTrue(br_sc2["browser_reused"])
+            finally:
+                for bp in list(srv_agent._browser_procs):
+                    try:
+                        bp.terminate()
+                        bp.wait(timeout=3)
+                    except Exception:
+                        pass
+                try:
+                    os.kill(int(br_pid), 15)
+                except Exception:
+                    pass
+
+            # 5. M12: SVG whose raw UTF-8 fits under MAX_PAGE_RESULT_BYTES but JSON-escaped wire size exceeds it
+            #    MUST fall back from raw Tier-1 svg to compressed Tier-2 svg+gzip!
+            srv_app = mcp_server.ChengmenMcpServer(root / "data_app", host_mode="app")
+            tricky_svg = '<svg>' + ('"' * 600) + '</svg>'
+            with mock.patch.object(mcp_server, "MAX_PAGE_RESULT_BYTES", 900), \
+                 mock.patch.object(mcp_server.paper_viewer, "render_page_svg_for", return_value=tricky_svg):
+                svg_res = srv_app.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "app_get_page_svg", "arguments": {"pdf_path": str(pdf), "page_idx": 0}},
+                })
+                svg_sc = svg_res["result"]["structuredContent"]
+                self.assertEqual(svg_sc["encoding"], "svg+gzip", "Escaped wire-size overflow must fall back to svg+gzip")
+
+            # 6. H9: StateStore retries transient PermissionError without wiping state
+            store = mcp_server.StateStore(root / "data_h9")
+            store.record_open(pdf, paper_dir, None, title_zh="H9")
+            orig_read = Path.read_text
+            calls = {"n": 0}
+            def flaky_read(self_p: Path, *a, **kw):
+                if self_p == store.state_path and calls["n"] < 2:
+                    calls["n"] += 1
+                    raise PermissionError("transient windows lock")
+                return orig_read(self_p, *a, **kw)
+            with mock.patch.object(Path, "read_text", flaky_read):
+                st_loaded = store.load()
+            self.assertEqual(st_loaded["last_pdf"], str(pdf.resolve()))
+            self.assertEqual(calls["n"], 2)
+
+            # 7. Internal Sidecar & Collab workers explicitly pass --host-mode app (immune to CHENGMEN_HOST_MODE=agent)
+            sc_srv = (REPO_ROOT / "sidecars" / "paper_viewer" / "server.mjs").read_text(encoding="utf-8")
+            cb_srv = (REPO_ROOT / "collab_server" / "server.mjs").read_text(encoding="utf-8")
+            self.assertIn("'--host-mode', 'app'", sc_srv)
+            self.assertIn("'--host-mode', 'app'", cb_srv)
+
+            # 8. Multi-workspace H3 regression: switching Workspace B must NOT drop Workspace A's explicit zh_path
+            sb_src = (REPO_ROOT / "sidecars" / "paper_viewer" / "sidecar_bridge.js").read_text(encoding="utf-8")
+            self.assertIn("hasZhField", sb_src)
+            self.assertIn("zhPath: hasZh", sb_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

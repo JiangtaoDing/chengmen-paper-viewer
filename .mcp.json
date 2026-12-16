@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "chengmen_viewer": {
+      "command": "python",
+      "args": [
+        "-B",
+        "mcp_server.py",
+        "--host-mode",
+        "agent"
+      ]
+    }
+  }
+}

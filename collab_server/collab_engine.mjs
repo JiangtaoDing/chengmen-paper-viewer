@@ -1144,13 +1144,21 @@ export class RoomCollabEngine {
     return true;
   }
 
-  evictClientsByTabId(tabId, exceptClientId = '') {
+  evictClientsByTabId(tabId, exceptClientId = '', { hostKey = '', role = '' } = {}) {
     const cleanTabId = String(tabId || '').trim().slice(0, 64);
     if (!cleanTabId) return [];
+    const cleanHost = String(hostKey || '').trim().slice(0, 64);
+    const cleanRoleLow = String(role || '').trim().toLowerCase();
+    const enforceScope = Boolean(cleanHost || cleanRoleLow);
     const evicted = [];
     for (const [cid, c] of Array.from(this.clients.entries())) {
       if (cid === exceptClientId) continue;
       if (c.tabId && c.tabId === cleanTabId) {
+        if (enforceScope) {
+          const sameHost = Boolean(cleanHost && c.hostKey && c.hostKey === cleanHost);
+          const sameRole = !cleanRoleLow || String(c.role || '').trim().toLowerCase() === cleanRoleLow || cleanHost === 'host-local';
+          if (!sameHost || !sameRole) continue;
+        }
         this.clients.delete(cid);
         evicted.push(cid);
         try {
@@ -1175,7 +1183,7 @@ export class RoomCollabEngine {
     exceptClientId = '',
     now = Date.now(),
   } = {}) {
-    const evictedIds = this.evictClientsByTabId(tabId, exceptClientId);
+    const evictedIds = this.evictClientsByTabId(tabId, exceptClientId, { hostKey, role });
     const evictedSet = new Set(evictedIds);
     const wsProbeClients = [];
     const cleanDev = String(deviceId || '').trim().slice(0, 64);
@@ -1189,11 +1197,12 @@ export class RoomCollabEngine {
 
     for (const [cid, c] of Array.from(this.clients.entries())) {
       if (cid === exceptClientId || evictedSet.has(cid)) continue;
-      const sameDevice = Boolean(cleanDev && c.deviceId && c.deviceId === cleanDev);
+      const roleAuthorized = !cleanRoleLow || String(c.role || '').trim().toLowerCase() === cleanRoleLow || cleanHost === 'host-local';
+      const sameDevice = Boolean(cleanDev && c.deviceId && c.deviceId === cleanDev && roleAuthorized);
       const sameHostUser = Boolean(
         cleanHost && c.hostKey && c.hostKey === cleanHost
         && (!cleanUserLow || String(c.user || '').trim().toLowerCase() === cleanUserLow)
-        && (!cleanRoleLow || String(c.role || '').trim().toLowerCase() === cleanRoleLow || cleanHost === 'host-local'),
+        && roleAuthorized,
       );
       if (!sameDevice && !sameHostUser) continue;
 
@@ -1248,7 +1257,6 @@ export class RoomCollabEngine {
       .filter((c) => !c.presenceHidden)
       .map((c) => ({
         clientId: c.clientId,
-        tabId: c.tabId || '',
         deviceId: c.deviceId || '',
         hostKey: c.hostKey || '',
         user: c.user,

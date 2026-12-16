@@ -1,0 +1,49 @@
+{
+  "name": "chengmen-paper-viewer",
+  "version": "1.1.0",
+  "description": "Live bilingual vector-SVG LaTeX paper viewer, paragraph lock guard, companion alignment validator, and local/LAN collaborative IDE for Antigravity, OpenAI Codex, and Claude Code.",
+  "author": {
+    "name": "Jiangtao Ding",
+    "url": "https://github.com/JiangtaoDing"
+  },
+  "homepage": "https://github.com/JiangtaoDing/chengmen-paper-viewer",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JiangtaoDing/chengmen-paper-viewer"
+  },
+  "license": "MIT",
+  "keywords": [
+    "latex",
+    "pdf",
+    "paper-viewer",
+    "bilingual",
+    "academic-writing",
+    "synctex",
+    "mcp-apps",
+    "research"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Chengmen Paper Viewer",
+    "shortDescription": "Bilingual vector-SVG LaTeX PDF viewer & lock guard",
+    "longDescription": "Open compiled English LaTeX PDFs alongside synchronized Chinese paragraph/sentence companions, validate anchor & TeX span alignment, inspect paragraph locks before editing, and launch the full local browser IDE with SyncTeX and LAN co-editing.",
+    "developerName": "Jiangtao Ding",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/JiangtaoDing/chengmen-paper-viewer",
+    "supportURL": "https://github.com/JiangtaoDing/chengmen-paper-viewer/issues",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg",
+    "defaultPrompt": [
+      "Open my LaTeX paper PDF in Chengmen Paper Viewer and sync its Chinese companion",
+      "在 Chengmen Paper Viewer 中打开当前论文并查看已锁定段落",
+      "Verify bilingual companion anchors and LaTeX source alignment for this paper"
+    ],
+    "brandColor": "#2563EB"
+  }
+}

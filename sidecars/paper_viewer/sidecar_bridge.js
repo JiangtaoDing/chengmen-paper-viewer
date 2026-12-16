@@ -66,7 +66,7 @@
   let lastToolResult = null;
   let lastSyncedPdf = '';
   let lastSyncedOpenedAt = '';
-  let lastSyncedZhPath = '';
+  let lastSyncedExplicitZh = '';
   let myWorkspaceUris = [];
   let activeCalls = 0;
   let activeRelayCalls = 0;
@@ -104,26 +104,34 @@
     return false;
   }
 
-  function findOpenedAtForPdf(recentList, pdfPath) {
+  function findRecentEntryForPdf(recentList, pdfPath) {
     const target = normalizeFsPath(pdfPath);
-    if (!target || !Array.isArray(recentList)) return '';
+    if (!target || !Array.isArray(recentList)) return null;
     for (const r of recentList) {
       if (r && r.pdf_path && normalizeFsPath(r.pdf_path) === target) {
-        return String(r.opened_at || '');
+        return r;
       }
     }
-    return '';
+    return null;
+  }
+
+  function findOpenedAtForPdf(recentList, pdfPath) {
+    const entry = findRecentEntryForPdf(recentList, pdfPath);
+    return entry ? String(entry.opened_at || '') : '';
   }
 
   function pickWorkspaceStateCandidate(st, wsUris, currentPdf) {
     if (!st || typeof st !== 'object') return null;
     const topRecent = Array.isArray(st.recent_papers) ? st.recent_papers[0] : null;
     const globalPdf = String(st.last_pdf || '').trim();
+    const globalZh = String(st.last_zh || '').trim();
     const globalOpenedAt = String(
       findOpenedAtForPdf(st.recent_papers, globalPdf) || (topRecent && topRecent.opened_at) || ''
     );
     if (!Array.isArray(wsUris) || wsUris.length === 0) {
-      return globalPdf ? { pdfPath: globalPdf, openedAt: globalOpenedAt, belongsToMyWs: true } : null;
+      return globalPdf
+        ? { pdfPath: globalPdf, zhPath: globalZh, hasZhField: true, openedAt: globalOpenedAt, belongsToMyWs: true }
+        : null;
     }
     let bestWs = null;
     const plp = st.project_last_paper;
@@ -135,21 +143,41 @@
         if (!pathBelongsToWorkspace(p, wsUris) && !(pr && pathBelongsToWorkspace(pr, wsUris))) continue;
         const ts = String(entry.opened_at || findOpenedAtForPdf(st.recent_papers, p) || '');
         if (!bestWs || ts > bestWs.openedAt) {
-          bestWs = { pdfPath: p, openedAt: ts, belongsToMyWs: true };
+          const hasZh = Object.prototype.hasOwnProperty.call(entry, 'zh_path');
+          bestWs = {
+            pdfPath: p,
+            zhPath: hasZh ? String(entry.zh_path || '').trim() : '',
+            hasZhField: hasZh,
+            openedAt: ts,
+            belongsToMyWs: true,
+          };
         }
       }
     }
     if (globalPdf && pathBelongsToWorkspace(globalPdf, wsUris)) {
       if (!bestWs || globalOpenedAt >= bestWs.openedAt) {
-        bestWs = { pdfPath: globalPdf, openedAt: globalOpenedAt, belongsToMyWs: true };
+        bestWs = {
+          pdfPath: globalPdf,
+          zhPath: globalZh,
+          hasZhField: true,
+          openedAt: globalOpenedAt,
+          belongsToMyWs: true,
+        };
       }
     }
     if (bestWs) return bestWs;
     const normCur = normalizeFsPath(currentPdf);
     if (normCur) {
-      const curOpened = findOpenedAtForPdf(st.recent_papers, currentPdf);
-      if (curOpened) {
-        return { pdfPath: currentPdf, openedAt: curOpened, belongsToMyWs: false };
+      const curEntry = findRecentEntryForPdf(st.recent_papers, currentPdf);
+      if (curEntry && curEntry.opened_at) {
+        const hasZh = Object.prototype.hasOwnProperty.call(curEntry, 'zh_path');
+        return {
+          pdfPath: currentPdf,
+          zhPath: hasZh ? String(curEntry.zh_path || '').trim() : '',
+          hasZhField: hasZh,
+          openedAt: String(curEntry.opened_at || ''),
+          belongsToMyWs: false,
+        };
       }
     }
     return null;
@@ -245,8 +273,10 @@
             } else if (val.pdf_path) {
               lastSyncedPdf = val.pdf_path;
             }
-            if (typeof val.zh_path === 'string') {
-              lastSyncedZhPath = val.zh_path;
+            if (typeof val.explicit_zh_path === 'string') {
+              lastSyncedExplicitZh = val.explicit_zh_path;
+            } else if (name === 'open_paper' || name === 'app_select_paper') {
+              lastSyncedExplicitZh = '';
             }
             const matchedOpened = findOpenedAtForPdf(val.recent_papers, lastSyncedPdf);
             if (matchedOpened) {
@@ -287,8 +317,10 @@
     } else if (structured && structured.pdf_path) {
       lastSyncedPdf = structured.pdf_path;
     }
-    if (structured && typeof structured.zh_path === 'string') {
-      lastSyncedZhPath = structured.zh_path;
+    if (structured && typeof structured.explicit_zh_path === 'string') {
+      lastSyncedExplicitZh = structured.explicit_zh_path;
+    } else if (structured && structured.has_paper) {
+      lastSyncedExplicitZh = '';
     }
     if (structured && Array.isArray(structured.recent_papers) && lastSyncedPdf) {
       const matchedOpened = findOpenedAtForPdf(structured.recent_papers, lastSyncedPdf);
@@ -350,12 +382,11 @@
         const wsPdfChanged = Boolean(
           normLast && normNewest && normNewest !== normLast && (currentBelongsToMyWs || externalReopen)
         );
-        const newestZh = (normNewest === normalizeFsPath(st.last_pdf || '')) ? String(st.last_zh || '').trim() : '';
+        const newestZh = cand.hasZhField ? String(cand.zhPath || '').trim() : '';
         const zhTargetChanged = Boolean(
-          normNewest === normLast
-          && lastSyncedZhPath
-          && normalizeFsPath(newestZh) !== normalizeFsPath(lastSyncedZhPath)
-          && (newestZh !== '' || !lastSyncedZhPath.toLowerCase().includes('.paper_viewer'))
+          cand.hasZhField
+          && normNewest === normLast
+          && normalizeFsPath(newestZh) !== normalizeFsPath(lastSyncedExplicitZh)
         );
         if (firstWsLoad || wsPdfChanged || externalReopen || zhTargetChanged) {
           lastSyncedPdf = newestPdf;

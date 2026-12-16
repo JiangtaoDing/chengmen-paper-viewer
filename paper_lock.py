@@ -1757,8 +1757,24 @@ def _split_shell_segments(cmd: str) -> list[str]:
             buf.append(ch)
             i += 1
         elif ch == '"' and not in_sq:
-            # Handle escaped quotes inside double quotes
-            if in_dq and i > 0 and cmd[i - 1] == "\\":
+            # Handle escaped quotes inside double quotes (count consecutive backslashes,
+            # and recognize Windows trailing-backslash directory paths such as `"G:\dir\"; cmd`).
+            bs = 0
+            k = i - 1
+            while k >= 0 and cmd[k] == "\\":
+                bs += 1
+                k -= 1
+            is_escaped = in_dq and (bs % 2 == 1)
+            if is_escaped:
+                rest_stripped = cmd[i + 1:].lstrip(" \t")
+                cur_seg = "".join(buf)
+                win_trailing_dir = (
+                    (not rest_stripped or rest_stripped[0] in (";", "|", "&", "\n", "\r"))
+                    and (bool(re.search(r'(?:[A-Za-z]:\\|\\\\)[^"]*$', cur_seg)) or cmd[i + 1:].count('"') == 0)
+                )
+                if win_trailing_dir:
+                    is_escaped = False
+            if is_escaped:
                 buf.append(ch)
             else:
                 in_dq = not in_dq

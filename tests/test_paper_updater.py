@@ -822,6 +822,218 @@ console.log(JSON.stringify(out));
             self.assertEqual(res["emptyFallback"]["label"], "v1.0.9")
             self.assertFalse(res["emptyFallback"]["staleClass"])
 
+    def test_v110_codex_manifests_backup_sort_h2_host_guard_and_m8_rollback(self) -> None:
+        # 1. Codex manifest (.codex-plugin/plugin.json) & .mcp.json parity with root plugin.json
+        root_pj = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8-sig"))
+        codex_pj_path = REPO_ROOT / ".codex-plugin" / "plugin.json"
+        mcp_json_path = REPO_ROOT / ".mcp.json"
+        self.assertTrue(codex_pj_path.is_file(), "Missing .codex-plugin/plugin.json")
+        self.assertTrue(mcp_json_path.is_file(), "Missing .mcp.json")
+        codex_pj = json.loads(codex_pj_path.read_text(encoding="utf-8-sig"))
+        self.assertEqual(codex_pj["name"], "chengmen-paper-viewer")
+        self.assertEqual(codex_pj["version"], root_pj["version"])
+        self.assertEqual(codex_pj["skills"], "./skills/")
+        self.assertEqual(codex_pj["mcpServers"], "./.mcp.json")
+        mcp_cfg = json.loads(mcp_json_path.read_text(encoding="utf-8-sig"))
+        self.assertIn("chengmen_viewer", mcp_cfg.get("mcpServers", {}))
+        self.assertIn("--host-mode", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
+        self.assertIn("agent", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
+
+        # 2. H1: list_backups() and _prune_old_backups() MUST sort by created_at timestamp, NOT lexicographical dir name
+        #    ('v1.0.9_...' lexicographically > 'v1.0.10_...', so lexicographical sorting broke rollback after v1.0.10!)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plug = root / "plug"
+            data = root / "data"
+            _make_minimal_plugin_tree(plug, "1.1.0")
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=data)
+            b_entries = [
+                ("v1.0.8_20260101_000000", "1.0.8", "1.0.9", "2026-01-01T00:00:00Z"),
+                ("v1.0.9_20260102_000000", "1.0.9", "1.0.10", "2026-01-02T00:00:00Z"),
+                ("v1.0.10_20260103_000000", "1.0.10", "1.1.0", "2026-01-03T00:00:00Z"),
+            ]
+            for bid, fv, tv, cat in b_entries:
+                bd = upd.backups_dir / bid
+                (bd / "files").mkdir(parents=True, exist_ok=True)
+                (bd / "backup_meta.json").write_text(
+                    json.dumps({
+                        "backup_id": bid,
+                        "from_version": fv,
+                        "to_version": tv,
+                        "created_at": cat,
+                        "backed_up_files": [],
+                    }),
+                    encoding="utf-8",
+                )
+            ranked = upd.list_backups()
+            self.assertEqual([b["backup_id"] for b in ranked], [
+                "v1.0.10_20260103_000000",
+                "v1.0.9_20260102_000000",
+                "v1.0.8_20260101_000000",
+            ])
+            upd._prune_old_backups()
+            remaining = [b["backup_id"] for b in upd.list_backups()]
+            self.assertEqual(remaining, ["v1.0.10_20260103_000000", "v1.0.9_20260102_000000"])
+
+        # 3. H2: Untrusted third-party asset.url in manifest MUST be rejected (not auto-whitelisted)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plug = root / "plug"
+            data = root / "data"
+            _make_minimal_plugin_tree(plug, "1.0.9")
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=data)
+            st = upd.load_state()
+            st["latest_manifest"] = {
+                "schema_version": 1,
+                "plugin": "chengmen-paper-viewer",
+                "version": "1.1.0",
+                "channel": "stable",
+                "asset": {
+                    "name": "chengmen-paper-viewer-v1.1.0.zip",
+                    "url": "https://evil.attacker.invalid/chengmen-paper-viewer-v1.1.0.zip",
+                    "sha256": "b" * 64,
+                    "size": 100,
+                },
+            }
+            upd.save_state(st)
+            res_evil = upd.apply_update()
+            self.assertFalse(res_evil["ok"])
+            self.assertIn("不受信任", res_evil["error"])
+
+        # 4. M8: rollback_update MUST respect dev_protected and remove orphan files added in later versions
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plug = root / "plug"
+            data = root / "data"
+            _make_minimal_plugin_tree(plug, "1.1.0", extra_files={"extra_v110_only.txt": "orphan"})
+            # Add release_files.json tracking extra_v110_only.txt
+            (plug / "release_files.json").write_text(
+                json.dumps({"version": "1.1.0", "files": [
+                    {"path": "plugin.json", "sha256": "0" * 64},
+                    {"path": "extra_v110_only.txt", "sha256": "0" * 64},
+                ]}),
+                encoding="utf-8",
+            )
+            upd = paper_updater.PaperUpdater(plugin_root=plug, data_dir=data)
+            bd = upd.backups_dir / "v1.0.9_20260102_000000"
+            (bd / "files").mkdir(parents=True, exist_ok=True)
+            (bd / "files" / "plugin.json").write_text(
+                json.dumps({"name": "chengmen-paper-viewer", "version": "1.0.9"}),
+                encoding="utf-8",
+            )
+            (bd / "backup_meta.json").write_text(
+                json.dumps({
+                    "backup_id": "v1.0.9_20260102_000000",
+                    "from_version": "1.0.9",
+                    "to_version": "1.0.10",
+                    "created_at": "2026-01-02T00:00:00Z",
+                    "backed_up_files": ["plugin.json"],
+                    "added_files": [],
+                }),
+                encoding="utf-8",
+            )
+            # dev_lock blocks rollback
+            (plug / ".chengmen_dev_lock").write_text("1", encoding="utf-8")
+            rb_blocked = upd.rollback_update()
+            self.assertFalse(rb_blocked["ok"])
+            self.assertTrue(rb_blocked.get("dev_protected"))
+            (plug / ".chengmen_dev_lock").unlink()
+
+            # Removing dev_lock allows rollback AND cleans up extra_v110_only.txt not present in backup
+            rb_ok = upd.rollback_update()
+            self.assertTrue(rb_ok["ok"], f"Rollback failed: {rb_ok}")
+            self.assertEqual(paper_updater.get_local_version(plug), "1.0.9")
+            self.assertFalse((plug / "extra_v110_only.txt").exists(), "Orphan managed file must be removed on rollback")
+
+        # 5. M2: .codex-plugin/plugin.json version mismatch MUST be rejected by build_release
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dist = root / "dist"
+            _make_minimal_plugin_tree(
+                src,
+                "1.1.0",
+                extra_files={
+                    ".mcp.json": '{"mcpServers":{}}\n',
+                    ".codex-plugin/plugin.json": json.dumps({"name": "chengmen-paper-viewer", "version": "1.0.9"}),
+                },
+            )
+            with self.assertRaises(ValueError):
+                build_release.build_release(repo_root=src, out_dir=dist, tag="v1.1.0")
+            # Matching version succeeds and ships both .mcp.json and .codex-plugin/plugin.json
+            (src / ".codex-plugin" / "plugin.json").write_text(
+                json.dumps({"name": "chengmen-paper-viewer", "version": "1.1.0"}),
+                encoding="utf-8",
+            )
+            build_release.build_release(repo_root=src, out_dir=dist, tag="v1.1.0")
+            manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))
+            with zipfile.ZipFile(dist / manifest["asset"]["name"], "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn(".mcp.json", names)
+                self.assertIn(".codex-plugin/plugin.json", names)
+
+        # 6. Codex customized .mcp.json MUST survive in-app apply_update without losing python/cwd/--data-dir
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            installed = root / "codex_plug"
+            data_dir = root / "codex_data"
+            src_new = root / "src_new"
+            dist_dir = root / "dist"
+            custom_mcp = {
+                "mcpServers": {
+                    "chengmen_viewer": {
+                        "command": "C:/Python311/python.exe",
+                        "cwd": str(installed).replace("\\", "/"),
+                        "args": [
+                            "-B",
+                            str(installed / "mcp_server.py").replace("\\", "/"),
+                            "--data-dir",
+                            str(data_dir).replace("\\", "/"),
+                            "--host-mode",
+                            "agent",
+                        ],
+                    }
+                }
+            }
+            generic_mcp = {
+                "mcpServers": {
+                    "chengmen_viewer": {
+                        "command": "python",
+                        "args": ["-B", "mcp_server.py", "--host-mode", "agent"],
+                    }
+                }
+            }
+            _make_minimal_plugin_tree(installed, "1.1.0", extra_files={".mcp.json": json.dumps(custom_mcp, indent=2)})
+            _make_minimal_plugin_tree(src_new, "1.1.1", extra_files={".mcp.json": json.dumps(generic_mcp, indent=2)})
+            build_release.build_release(
+                repo_root=src_new,
+                out_dir=dist_dir,
+                tag="v1.1.1",
+                download_base_url="https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.1",
+            )
+            mf = json.loads((dist_dir / "manifest.json").read_text(encoding="utf-8"))
+            zip_bytes = (dist_dir / mf["asset"]["name"]).read_bytes()
+            zip_sha = mf["asset"]["sha256"]
+            upd = paper_updater.PaperUpdater(plugin_root=installed, data_dir=data_dir)
+            st = upd.load_state()
+            st["latest_manifest"] = mf
+            upd.save_state(st)
+
+            def _fake_dl(_url: str, dst: Path, **_kw):
+                dst.write_bytes(zip_bytes)
+                return len(zip_bytes), zip_sha
+
+            with mock.patch.object(paper_updater, "_download_to_file", side_effect=_fake_dl):
+                ap = upd.apply_update()
+            self.assertTrue(ap["ok"], f"apply_update failed: {ap}")
+            self.assertFalse(ap["requires_host_reload"], "Preserved custom .mcp.json must not cause false host reload")
+            live_mcp = json.loads((installed / ".mcp.json").read_text(encoding="utf-8-sig"))
+            srv_cfg = live_mcp["mcpServers"]["chengmen_viewer"]
+            self.assertEqual(srv_cfg["command"], "C:/Python311/python.exe")
+            self.assertEqual(srv_cfg["cwd"], str(installed).replace("\\", "/"))
+            self.assertIn("--data-dir", srv_cfg["args"])
+            self.assertIn("--host-mode", srv_cfg["args"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
