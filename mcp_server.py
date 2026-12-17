@@ -608,6 +608,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "_meta": _APP_ONLY_META,
     },
     {
+        "name": "app_copy_clipboard",
+        "title": "Copy Text to OS Clipboard (App)",
+        "description": "Write plain text to the local OS clipboard as a fallback when iframe Permissions Policy blocks browser clipboard APIs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
         "name": "app_list_files",
         "title": "List Project Files & Symbols (App)",
         "description": "List editable project files (.tex, .bib, .sty, .cls), figure assets, and extracted BibTeX/label/macro symbols for autocomplete.",
@@ -2356,6 +2370,15 @@ class ChengmenMcpServer:
         }
         return self._tool_ok(f"Rendered PNG for {pdf_path.name} page {page_idx + 1}", structured)
 
+    def _tool_app_copy_clipboard(self, args: dict[str, Any]) -> dict[str, Any]:
+        text = args.get("text")
+        if not isinstance(text, str):
+            raise ValueError("'text' must be a string.")
+        res = paper_viewer.copy_text_to_os_clipboard(text)
+        if not res.get("ok"):
+            return self._tool_err(str(res.get("error") or "Failed to copy to clipboard"))
+        return self._tool_ok("Copied text to OS clipboard.", res)
+
     def _tool_app_get_text_layer(self, args: dict[str, Any]) -> dict[str, Any]:
         page_idx = args.get("page_idx", None)
         if page_idx is not None and (isinstance(page_idx, bool) or not isinstance(page_idx, int) or page_idx < 0):
@@ -2604,6 +2627,7 @@ class ChengmenMcpServer:
                     "app_get_state": self._tool_app_get_state,
                     "app_save_state": self._tool_app_save_state,
                     "app_updater": self._tool_app_updater,
+                    "app_copy_clipboard": self._tool_app_copy_clipboard,
                 }
                 try:
                     res = dispatch[tool_name](tool_args)
