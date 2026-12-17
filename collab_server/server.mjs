@@ -863,7 +863,7 @@ export async function startCollabServer({
     if (cachedViewerHtml && curMtime <= cachedViewerMtime) {
       return cachedViewerHtml;
     }
-    const resp = await worker.call('resources/read', { uri: 'ui://chengmen/viewer.html' }, 20000);
+    const resp = await worker.call('resources/read', { uri: 'chengmen://viewer.html' }, 20000);
     const html = resp?.result?.contents?.[0]?.text || '';
     if (!html) throw new Error('Empty viewer HTML returned by mcp_server.py');
     cachedViewerHtml = html;

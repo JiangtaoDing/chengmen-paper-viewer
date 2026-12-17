@@ -292,7 +292,7 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
     def test_mcp_tool_and_real_repo_release_package_and_frontend_syntax(self) -> None:
         # 1. MCP app_updater tool works end-to-end
         with tempfile.TemporaryDirectory() as td:
-            srv = mcp_server.ChengmenMcpServer(Path(td) / "data")
+            srv = mcp_server.ChengmenMcpServer(Path(td) / "data", host_mode="app")
             r_st = srv.handle_message({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -328,6 +328,7 @@ class TestPaperUpdaterAndRelease(unittest.TestCase):
             self.assertIn("paper_updater.py", rels)
             self.assertIn("venue_refs.py", rels)
             self.assertIn("release_files.json", rels)
+            self.assertFalse(any(r.startswith("mcp_app/") for r in rels))
 
         # 3. Frontend HTML markers + zero .innerHTML after Phase 3 + Node syntax check
         html = paper_viewer.render_viewer_html(mode="mcp-app", viewer_token="tok", csp_nonce="nonce123")

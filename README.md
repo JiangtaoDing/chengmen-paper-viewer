@@ -2,7 +2,7 @@
 
 > 中英双栏实时矢量论文预览、右侧 LaTeX 源码直改与防误改协作台 · Bilingual Live Vector-SVG Paper Viewer, In-Place `.tex` Editor & Antigravity Plugin
 
-A lightweight, zero-intrusion **live bilingual preview, in-place `.tex` source editor, navigation, and lock-guarded co-writing toolkit** for writing English LaTeX research papers (ICML / NeurIPS / ICLR / ACL / CVPR / IEEE, single-column or two-column) — available as a **native Antigravity UI Sidecar + MCP App plugin (SEP-1865)** and as a **standalone local HTTP viewer** for any browser or AI coding agent.
+A lightweight, zero-intrusion **live bilingual preview, in-place `.tex` source editor, navigation, and lock-guarded co-writing toolkit** for writing English LaTeX research papers (ICML / NeurIPS / ICLR / ACL / CVPR / IEEE, single-column or two-column) — available as a **native Antigravity UI Sidecar + MCP plugin** and as a **standalone local HTTP viewer** for any browser or AI coding agent.
 
 Render your compiled English `.pdf` on the left as **lossless vector SVG** (with selectable/copyable English text and clickable PDF hyperlinks) while seamlessly switching the right pane between synchronized **Chinese paragraph & sentence companions** and **direct in-place LaTeX (`.tex`) source editing & 1-click recompilation** — without touching a single line of your submission `.tex` template or polluting your LaTeX folder.
 
@@ -38,9 +38,9 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
    - **Bidirectional Exact SyncTeX + Multi-Engine Auto-BibTeX Compile**: Compiles with `-synctex=1`, engine selector (`Auto` / `pdfLaTeX` / `XeLaTeX` / `LuaLaTeX`), and automatic `bibtex` multi-pass runs. Double-click any PDF location for exact inverse SyncTeX jump across `\input` sub-files; press `Ctrl+J`, click **`↖ 定位 PDF`**, or double-click any gutter line number for forward SyncTeX jump with a cyan PDF flash indicator.
    - **Structured Compile Diagnostics & Built-In Git Sync (`⎇ Git`)**: Multi-file `.log` + `.blg` parser categorized into clickable Errors / Warnings (`Overfull`, undefined refs, BibTeX) / Raw Log; top-toolbar **`⎇ Git`** popover shows branch, ahead/behind, changed files, colorized Diff preview, `git pull --rebase --autostash`, and safe Commit & Push (automatically blocking `.locks.json` and `.paper_viewer/` from ever being staged).
    - **Conflict-Safe Save (`Ctrl+S`) & Automatic Lock Re-Anchoring**: Atomically saves UTF-8 edits while preserving original `CRLF`/`LF` line endings, checking `mtime` conflicts, and automatically re-anchoring locked line numbers & SHA-256 hashes across sub-files in `<stem>.locks.json`.
-2. **Native Antigravity UI Sidecar + MCP App Plugin (SEP-1865)**
-   - Ships with **both** a native **Antigravity UI Sidecar** (`sidecars/paper_viewer/`, appearing directly in the **UI Plugins (`插件`)** menu and openable via `[Chengmen 论文双语阅读器](sidecar://chengmen-paper-viewer/paper_viewer/)` chat pills) **and** a **SEP-1865 MCP App** (`open_paper` in the side pane `+` menu or left sidebar) — zero manual port management required.
-   - Prebuilt `@modelcontextprotocol/ext-apps` bridge (`mcp_app/dist/mcp_bridge.js`) + 3-tier lossless chunked-gzipped SVG transport under strict 1 MiB MCP caps, requiring only Python 3.9+ + `pymupdf`.
+2. **Native Antigravity UI Sidecar + MCP Plugin**
+   - Ships with a native **Antigravity UI Sidecar** (`sidecars/paper_viewer/`, appearing directly in the **UI Plugins (`插件`)** menu and openable via `[Chengmen 论文双语阅读器](sidecar://chengmen-paper-viewer/paper_viewer/)` chat pills) synced automatically with `open_paper` tool calls — zero manual port management and no cramped inline chat iframe cards.
+   - Zero-dependency Sidecar bridge (`sidecars/paper_viewer/sidecar_bridge.js`) + 3-tier lossless chunked-gzipped SVG transport under strict 1 MiB RPC caps, requiring only Python 3.9+ + `pymupdf` and Node.js.
    - Adapts automatically to light/dark themes, shares persistent `recent_papers` & UI preferences via `${PLUGIN_DATA}`, and supports **Attach paragraph to chat**, **Send to Agent for review**, and external link opening.
    - Bundles the `PreToolUse` paragraph-lock hook (`hooks.json`), workspace rules (`rules/AGENTS.md`), and agent skill (`skills/chengmen-paper-viewer/SKILL.md`) in a single toggleable plugin.
 3. **True Vector-SVG Rendering + Native English Text Selection (45%–500% Zoom)**
@@ -103,17 +103,17 @@ git clone https://github.com/JiangtaoDing/chengmen-paper-viewer.git `
 ```
 
 Once installed, **Chengmen Paper Viewer** appears automatically in:
-- **UI Plugins (`插件`) Menu**, **Side Pane (`+` menu)**, and **Left Sidebar** (opens with your last paper or a paper picker when launched empty).
+- **UI Plugins (`插件`) Menu** and **Sidecar Aux Pane** (`[Chengmen 论文双语阅读器](sidecar://chengmen-paper-viewer/paper_viewer/)`, opening with your last paper or a paper picker when launched empty).
 - **MCP Tools** (`chengmen_viewer`):
-  - `open_paper` — open or jump to a paper/paragraph (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, all optional).
+  - `open_paper` — open or jump to a paper/paragraph (`pdf_path`, `paper_dir`, `zh_path`, `jump_id`, `page`, `open_browser`, all optional) and keep the native Sidecar synced.
   - `list_paper_locks` — inspect locked sections and lock mode.
   - `sync_paper_companion` — audit PDF region & `.tex` span alignment for `*_zh.json`.
-  - App-only tools (`app_select_paper`, `app_list_projects`, `app_get_meta`, `app_get_zh`, `app_get_tex`, `app_save_tex`, `app_compile_tex`, `app_list_files`, `app_manage_file`, `app_synctex`, `app_git_sync`, `app_get_venue_refs`, `app_save_venue_refs`, `app_search_venue_refs`, `app_download_venue_ref`, `app_comments`, `app_git_history`, `app_build_diff_pdf`, `app_edits`, `app_get_diff_page_svg`, `app_lan_room`, `app_collab_proxy`, `app_get_page_svg`, `app_get_page_png`, `app_get_text_layer`, `app_update_locks`, `app_get_state`, `app_save_state`, `app_updater`) hidden from the model and called directly by the embedded UI.
+  - Internal Sidecar / Collab worker RPCs (`app_*`, enabled only via explicit `--host-mode app`) are never exposed to external MCP hosts.
 - **Built-in `PreToolUse` Lock Guard** (`hooks.json`), **Workspace Rules** (`rules/AGENTS.md`), and **Agent Skill** (`skills/chengmen-paper-viewer/SKILL.md`).
 
-> **Cutting a New Release (Maintainers)**: Update `"version"` in `plugin.json`, commit, and push a matching SemVer tag (`git tag -a v1.0.0 -m "v1.0.0" && git push origin v1.0.0`). GitHub Actions (`.github/workflows/release.yml`) automatically builds `mcp_bridge.js`, runs all Python & Node test suites, packages `chengmen-paper-viewer-vX.Y.Z.zip` + `manifest.json` + `SHA256SUMS.txt`, and publishes the GitHub Release so all installed users are notified automatically.
+> **Cutting a New Release (Maintainers)**: Update `"version"` in `plugin.json`, commit, and push a matching SemVer tag (`git tag -a v1.0.0 -m "v1.0.0" && git push origin v1.0.0`). GitHub Actions (`.github/workflows/release.yml`) automatically runs all Python & Node test suites, packages `chengmen-paper-viewer-vX.Y.Z.zip` + `manifest.json` + `SHA256SUMS.txt`, and publishes the GitHub Release so all installed users are notified automatically.
 
-> **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the MCP server. Run `.\scripts\dev_sync.ps1` to sync the source repo to `~/.gemini/config/plugins/chengmen-paper-viewer`. To rebuild `mcp_app/dist/mcp_bridge.js` after editing `mcp_app/bridge.mjs`, run `cd mcp_app && npm install && npm run build`.
+> **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the Sidecar worker. Run `.\scripts\dev_sync.ps1` to sync the source repo to `~/.gemini/config/plugins/chengmen-paper-viewer`.
 
 ---
 
@@ -126,8 +126,7 @@ Once installed, **Chengmen Paper Viewer** appears automatically in:
 | `hooks.json` | Bundled Antigravity `PreToolUse` paragraph-lock hook |
 | `sidecars/paper_viewer/` | Native Antigravity UI Sidecar (`sidecar.json`, `server.mjs`, `sidecar_bridge.js`) |
 | `collab_server/` | Zero-dependency Node.js multi-user live OT + async draft server, sandbox compiler, Dockerfile & Compose bundle |
-| `mcp_server.py` | Zero-extra-dependency MCP JSON-RPC 2.0 stdio server + `ui://chengmen/viewer.html` resource |
-| `mcp_app/` | Official `@modelcontextprotocol/ext-apps` bridge source & prebuilt `dist/mcp_bridge.js` |
+| `mcp_server.py` | Zero-extra-dependency MCP JSON-RPC 2.0 stdio server & internal Sidecar/Collab RPC worker |
 | `paper_viewer.py` | Dual-mode vector-SVG viewer + in-place `.tex` editor, SyncTeX, compiler & updater UI |
 | `paper_collab.py` | Threaded review comments, Git history & lock-aware rollback, and 2-tier Track-Changes Diff PDF engine |
 | `paper_lock.py` | Paragraph/section lock engine + `PreToolUse` hook guard (Antigravity & Claude Code) |

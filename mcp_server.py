@@ -1,4 +1,4 @@
-"""Chengmen Paper Viewer — Antigravity MCP App Server (SEP-1865).
+"""Chengmen Paper Viewer — MCP Server (JSON-RPC 2.0 over stdio).
 
 Zero extra Python dependencies (Python 3.9+ stdlib + PyMuPDF via `paper_viewer.py`
 and `paper_lock.py`). Implements MCP JSON-RPC 2.0 over line-delimited UTF-8 stdio.
@@ -49,11 +49,17 @@ SERVER_NAME = "chengmen-paper-viewer"
 SERVER_VERSION = paper_updater.get_local_version(PLUGIN_ROOT)
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
-APP_RESOURCE_URI = "ui://chengmen/viewer.html"
-APP_MIME_TYPE = "text/html;profile=mcp-app"
-BRIDGE_JS_PATH = PLUGIN_ROOT / "mcp_app" / "dist" / "mcp_bridge.js"
+# Internal-only viewer HTML resource URI used strictly by the private
+# `--host-mode app` stdio workers spawned by `sidecars/paper_viewer/server.mjs`
+# and `collab_server/server.mjs`. Never advertised to external MCP hosts.
+INTERNAL_VIEWER_RESOURCE_URI = "chengmen://viewer.html"
+_INTERNAL_VIEWER_URIS = frozenset({
+    INTERNAL_VIEWER_RESOURCE_URI,
+    "ui://chengmen/viewer.html",  # legacy alias for zero-downtime hot-upgrade worker restarts
+})
+INTERNAL_HTML_MIME_TYPE = "text/html; charset=utf-8"
 
-MAX_HTML_BYTES = 10 * 1024 * 1024  # 10 MiB MCP App HTML resource cap
+MAX_HTML_BYTES = 10 * 1024 * 1024  # 10 MiB internal viewer HTML cap
 MAX_OPEN_PAPER_BYTES = 550 * 1024  # < 550 KiB wire-safe budget (even with \uXXXX ASCII escaping) under 1 MiB cap
 MAX_PAGE_RESULT_BYTES = 750 * 1024  # < 750 KiB safety budget under 1 MiB MCP tool-result cap
 MAX_ZH_INLINE_RESULT_BYTES = 600 * 1024  # Above this wire size, app_get_zh returns lossless json+gzip
@@ -340,27 +346,10 @@ class StateStore:
 
 
 # =====================================================================
-# MCP Tool & Resource Schemas (SEP-1865)
+# MCP Tool Schemas
 # =====================================================================
 
 _APP_ONLY_META = {"ui": {"visibility": ["app"]}}
-
-# Native Sidecar (`sidecars/paper_viewer/sidecar.json`) is the sole Antigravity sidebar/aux-pane UI
-# entrypoint ("Chengmen 论文双语阅读器"). Omit `com.google.antigravity/ui.entrypoints` here so the
-# plugin never registers a duplicate "Chengmen Paper Viewer" sidebar panel alongside the Sidecar,
-# while preserving standard SEP-1865 `ui.resourceUri` compatibility for `resources/read` & inline views.
-_OPEN_PAPER_META = {
-    "ui": {"resourceUri": APP_RESOURCE_URI},
-    "openai/outputTemplate": APP_RESOURCE_URI,
-}
-
-UI_RESOURCE_DESCRIPTOR = {
-    "uri": APP_RESOURCE_URI,
-    "name": "Chengmen Paper Viewer",
-    "description": "Self-contained bilingual vector-SVG LaTeX paper viewer UI (MCP App).",
-    "mimeType": APP_MIME_TYPE,
-    "_meta": {"ui": {"prefersBorder": False}},
-}
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -392,7 +381,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _OPEN_PAPER_META,
     },
     {
         "name": "list_paper_locks",
@@ -425,7 +413,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
-    # ---- App-only tools (hidden from the LLM; callable only by the MCP App UI) ----
+    # ---- Internal UI worker tools (only exposed in explicit --host-mode app for Sidecar & Collab) ----
     {
         "name": "app_select_paper",
         "title": "Select Paper (App)",
@@ -971,8 +959,9 @@ _KNOWN_TOOL_NAMES = frozenset(t["name"] for t in TOOL_DEFINITIONS)
 
 
 _VALID_HOST_MODES = frozenset({"auto", "app", "agent"})
-# In agent mode (no MCP App UI runtime), omit `_meta` (`ui` / `openai/outputTemplate`) so
-# agent-only hosts do not try to mount a widget backed by disabled `app_*` tools.
+# Public MCP tools exposed to all external MCP hosts (Antigravity, Codex, Claude Code).
+# Internal `app_*` tools are only callable when explicitly launched with `--host-mode app`
+# by the native Sidecar or Collab Server.
 _PUBLIC_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {k: v for k, v in t.items() if k != "_meta"}
     for t in TOOL_DEFINITIONS
@@ -1000,7 +989,10 @@ class ChengmenMcpServer:
         if mode not in _VALID_HOST_MODES:
             mode = "auto"
         self._configured_host_mode = mode
-        self._effective_host_mode = "agent" if mode == "agent" else "app"
+        # External MCP hosts (default 'auto' or 'agent') always run in clean agent mode
+        # without inline MCP App UI metadata or resources. Only internal UI backends
+        # (Sidecar / Collab Server) pass explicit '--host-mode app'.
+        self._effective_host_mode = "app" if mode == "app" else "agent"
 
     # ---- Path & companion resolution helpers ----
 
@@ -1211,16 +1203,17 @@ class ChengmenMcpServer:
 
         bridge_js = ""
         bridge_override = os.environ.get("CHENGMEN_BRIDGE_JS_PATH", "").strip()
-        bridge_file = Path(bridge_override).expanduser() if bridge_override else BRIDGE_JS_PATH
-        if bridge_file.is_file():
-            bridge_js = bridge_file.read_text(encoding="utf-8")
-        else:
-            _log(f"Warning: {bridge_file} not found; rendering MCP App HTML without bundled bridge.")
+        if bridge_override:
+            bridge_file = Path(bridge_override).expanduser()
+            if bridge_file.is_file():
+                bridge_js = bridge_file.read_text(encoding="utf-8")
+            else:
+                _log(f"Warning: {bridge_file} not found; rendering viewer HTML without bridge.")
 
         html = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js=bridge_js)
         encoded_len = len(html.encode("utf-8"))
         if encoded_len == 0 or encoded_len >= MAX_HTML_BYTES:
-            raise RuntimeError(f"Generated MCP App HTML size invalid: {encoded_len} bytes.")
+            raise RuntimeError(f"Generated viewer HTML size invalid: {encoded_len} bytes.")
         return html
 
     # ---- Tool implementations ----
@@ -2516,22 +2509,14 @@ class ChengmenMcpServer:
                 proto = params.get("protocolVersion")
                 if not isinstance(proto, str) or not proto.strip():
                     proto = DEFAULT_PROTOCOL_VERSION
-                if self._configured_host_mode == "auto":
-                    cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
-                    cname = str(cinfo.get("name") or "").strip().lower()
-                    caps = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
-                    exts = caps.get("extensions") if isinstance(caps.get("extensions"), dict) else {}
-                    has_mcp_ui = bool(exts.get("io.modelcontextprotocol/ui"))
-                    if not has_mcp_ui and any(tok in cname for tok in ("codex", "claude-code", "claude code")):
-                        self._effective_host_mode = "agent"
-                    else:
-                        self._effective_host_mode = "app"
+                capabilities: dict[str, Any] = {
+                    "tools": {"listChanged": False},
+                }
+                if self._effective_host_mode == "app":
+                    capabilities["resources"] = {"subscribe": False, "listChanged": False}
                 return self._jsonrpc_ok(req_id, {
                     "protocolVersion": proto,
-                    "capabilities": {
-                        "tools": {"listChanged": False},
-                        "resources": {"subscribe": False, "listChanged": False},
-                    },
+                    "capabilities": capabilities,
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION,
@@ -2550,24 +2535,22 @@ class ChengmenMcpServer:
                 return self._jsonrpc_ok(req_id, {"tools": tools_out})
 
             if method == "resources/list":
-                resources_out = [] if self._effective_host_mode == "agent" else [UI_RESOURCE_DESCRIPTOR]
-                return self._jsonrpc_ok(req_id, {"resources": resources_out})
+                return self._jsonrpc_ok(req_id, {"resources": []})
 
             if method == "resources/templates/list":
                 return self._jsonrpc_ok(req_id, {"resourceTemplates": []})
 
             if method == "resources/read":
                 uri = params.get("uri")
-                if uri != APP_RESOURCE_URI:
+                if self._effective_host_mode != "app" or uri not in _INTERNAL_VIEWER_URIS:
                     return self._jsonrpc_error(req_id, -32002, f"Resource not found: {uri!r}")
                 html = self._read_ui_html()
                 return self._jsonrpc_ok(req_id, {
                     "contents": [
                         {
-                            "uri": APP_RESOURCE_URI,
-                            "mimeType": APP_MIME_TYPE,
+                            "uri": uri,
+                            "mimeType": INTERNAL_HTML_MIME_TYPE,
                             "text": html,
-                            "_meta": {"ui": {"prefersBorder": False}},
                         }
                     ]
                 })
@@ -2698,7 +2681,7 @@ class ChengmenMcpServer:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Chengmen Paper Viewer MCP App stdio server (SEP-1865)")
+    parser = argparse.ArgumentParser(description="Chengmen Paper Viewer MCP stdio server")
     parser.add_argument(
         "--data-dir",
         type=str,
@@ -2711,9 +2694,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("auto", "app", "agent"),
         default=None,
         help=(
-            "Tool exposure mode: 'app' exposes internal UI app_* tools (Antigravity Sidecar / MCP App), "
-            "'agent' exposes only public tools (open_paper, list_paper_locks, sync_paper_companion) for Codex/Claude Code, "
-            "'auto' detects from MCP initialize clientInfo."
+            "Tool exposure mode: 'auto'/'agent' (default) exposes only the 3 public tools "
+            "(open_paper, list_paper_locks, sync_paper_companion) with no inline MCP App UI; "
+            "'app' is reserved for internal Sidecar / Collab Server workers needing app_* RPCs."
         ),
     )
     return parser.parse_args(argv)

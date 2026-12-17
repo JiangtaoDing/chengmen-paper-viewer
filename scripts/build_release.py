@@ -56,7 +56,6 @@ INCLUDED_DIRS: tuple[str, ...] = (
     "skills",
     "skill",
     "sidecars",
-    "mcp_app/dist",
     "collab_server",
     "scripts",
 )

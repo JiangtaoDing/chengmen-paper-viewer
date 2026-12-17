@@ -834,8 +834,8 @@ class TestStatelessExportsAndMcpApp(unittest.TestCase):
             paper_viewer.get_text_layer_for(self.pdf_a, page_idx=5)
 
     def test_render_viewer_html_mcp_app_mode_csp_and_script_escaping(self):
-        bridge_path = ROOT_DIR / "mcp_app" / "dist" / "mcp_bridge.js"
-        self.assertTrue(bridge_path.is_file(), "Missing prebuilt mcp_app/dist/mcp_bridge.js")
+        bridge_path = ROOT_DIR / "sidecars" / "paper_viewer" / "sidecar_bridge.js"
+        self.assertTrue(bridge_path.is_file(), "Missing sidecars/paper_viewer/sidecar_bridge.js")
         bridge_js = bridge_path.read_text(encoding="utf-8")
 
         html_mcp = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js=bridge_js)
@@ -867,228 +867,78 @@ class TestStatelessExportsAndMcpApp(unittest.TestCase):
                 chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
                 self.assertEqual(chk.returncode, 0, f"MCP App HTML script {idx} failed node --check:\n{chk.stderr}")
 
-    def test_mcp_bridge_bundle_sep1865_handshake_and_concurrency_cap(self):
-        node_bin = shutil.which("node")
-        if not node_bin:
-            self.skipTest("node is not installed")
-
-        bridge_path = ROOT_DIR / "mcp_app" / "dist" / "mcp_bridge.js"
-        harness = self.tmp / "bridge_harness.mjs"
-        harness.write_text(
-            f"""
-import fs from 'node:fs';
-import vm from 'node:vm';
-
-const listeners = [];
-const sent = [];
-let inFlightTools = 0;
-let maxObservedInFlight = 0;
-const toolCallOrder = [];
-const toolCallArgs = {{}};
-const pendingResolvers = [];
-
-const styleProps = new Map();
-const rootAttrs = new Map();
-const docEl = {{
-  style: {{
-    setProperty: (k, v) => styleProps.set(k, v),
-    colorScheme: '',
-    height: '',
-  }},
-  setAttribute: (k, v) => rootAttrs.set(k, v),
-  getAttribute: (k) => rootAttrs.get(k) || null,
-  getBoundingClientRect: () => ({{ width: 900, height: 640 }}),
-  classList: {{ toggle: () => {{}} }},
-}};
-const document = {{
-  documentElement: docEl,
-  head: {{ appendChild: () => {{}} }},
-  body: {{ classList: {{ add: () => {{}}, toggle: () => {{}} }} }},
-  createElement: () => ({{ style: {{}}, setAttribute: () => {{}}, textContent: '' }}),
-  getElementById: () => null,
-}};
-
-const windowObj = {{
-  __CHENGMEN_MODE__: 'mcp-app',
-  innerWidth: 900,
-  innerHeight: 640,
-  document,
-  addEventListener: (ev, fn) => {{ if (ev === 'message') listeners.push(fn); }},
-  removeEventListener: (ev, fn) => {{
-    const i = listeners.indexOf(fn);
-    if (i !== -1) listeners.splice(i, 1);
-  }},
-  parent: null,
-}};
-
-function dispatchFromHost(msg) {{
-  for (const fn of [...listeners]) {{
-    fn({{ data: msg, source: windowObj.parent, origin: 'null' }});
-  }}
-}}
-
-windowObj.parent = {{
-  postMessage: (msg) => {{
-    sent.push(msg);
-    if (msg.method === 'ui/initialize') {{
-      queueMicrotask(() => {{
-        dispatchFromHost({{
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {{
-            protocolVersion: msg.params.protocolVersion,
-            hostInfo: {{ name: 'MockAntigravity', version: '1.0' }},
-            hostCapabilities: {{
-              serverTools: {{ listChanged: false }},
-              message: {{ text: {{}} }},
-              updateModelContext: {{ text: {{}} }},
-              openLinks: {{}},
-            }},
-            hostContext: {{
-              theme: 'light',
-              styles: {{ variables: {{ '--color-background-primary': '#fafafa' }} }},
-            }},
-          }},
-        }});
-      }});
-    }} else if (msg.method === 'ui/notifications/initialized') {{
-      queueMicrotask(() => {{
-        dispatchFromHost({{
-          jsonrpc: '2.0',
-          method: 'ui/notifications/tool-result',
-          params: {{
-            content: [{{ type: 'text', text: 'opened' }}],
-            structuredContent: {{ has_paper: true, file: 'demo.pdf' }},
-          }},
-        }});
-      }});
-    }} else if (msg.method === 'tools/call') {{
-      inFlightTools += 1;
-      maxObservedInFlight = Math.max(maxObservedInFlight, inFlightTools);
-      toolCallOrder.push(msg.params.name);
-      toolCallArgs[msg.params.name] = msg.params.arguments;
-      pendingResolvers.push(() => {{
-        inFlightTools -= 1;
-        dispatchFromHost({{
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {{
-            content: [{{ type: 'text', text: 'ok' }}],
-            structuredContent: {{ called: msg.params.name }},
-          }},
-        }});
-      }});
-    }} else if (msg.method === 'com.google.antigravity/toggle-aux-pane') {{
-      queueMicrotask(() => {{
-        dispatchFromHost({{
-          jsonrpc: '2.0',
-          id: msg.id,
-          error: {{ code: -32601, message: 'Method not found' }},
-        }});
-      }});
-    }}
-  }},
-}};
-
-const ctx = vm.createContext({{
-  window: windowObj,
-  self: windowObj,
-  globalThis: windowObj,
-  document,
-  console,
-  setTimeout,
-  clearTimeout,
-  queueMicrotask,
-  URL,
-  Blob,
-  DOMException,
-  AbortController,
-  ResizeObserver: class {{ observe() {{}} disconnect() {{}} }},
-  requestAnimationFrame: (cb) => setTimeout(cb, 0),
-}});
-windowObj.window = windowObj;
-
-const src = fs.readFileSync({json.dumps(str(bridge_path))}, 'utf8');
-vm.runInContext(src, ctx);
-
-const bridge = windowObj.__CHENGMEN_MCP_BRIDGE__;
-if (!bridge) throw new Error('Bridge not mounted on window.__CHENGMEN_MCP_BRIDGE__');
-
-await bridge.ready;
-const caps = bridge.getCapabilities();
-if (!caps.serverTools || !caps.message || !caps.updateModelContext || !caps.openLinks) {{
-  throw new Error('Unexpected capabilities: ' + JSON.stringify(caps));
-}}
-if (rootAttrs.get('data-theme') !== 'light') {{
-  throw new Error('Theme not applied: ' + rootAttrs.get('data-theme'));
-}}
-if (styleProps.get('--color-background-primary') !== '#fafafa') {{
-  throw new Error('Host style variable not applied');
-}}
-
-// Replay buffered initial tool-result
-let replayed = null;
-bridge.onToolResult((r) => {{ replayed = r; }});
-await new Promise((r) => setTimeout(r, 20));
-if (!replayed || replayed.structuredContent?.file !== 'demo.pdf') {{
-  throw new Error('Initial tool-result not received/replayed');
-}}
-
-// Fire 6 concurrent calls with priorities; cap must remain <= 3 and priority 10 must preempt queued priority 0
-// Also verify undefined keys (top-level & nested) are stripped before tools/call transmission
-const calls = [
-  bridge.callTool('low_1', {{ keep: 'ok', drop: undefined }}, 0),
-  bridge.callTool('low_2', {{ nested: {{ a: 1, b: undefined }} }}, 0),
-  bridge.callTool('low_3', {{}}, 0),
-  bridge.callTool('low_4', {{}}, 0),
-  bridge.callTool('high_urgent', {{ pdf_path: '/a.pdf', zh_path: undefined }}, 10),
-  bridge.callTool('low_5', {{}}, 0),
-];
-await new Promise((r) => setTimeout(r, 20));
-if (maxObservedInFlight > 3) {{
-  throw new Error('Concurrency cap exceeded: ' + maxObservedInFlight);
-}}
-while (pendingResolvers.length > 0) {{
-  const fn = pendingResolvers.shift();
-  fn();
-  await new Promise((r) => setTimeout(r, 5));
-}}
-const results = await Promise.all(calls);
-if (results[4]?.called !== 'high_urgent') throw new Error('Unwrap failed');
-if (toolCallOrder[3] !== 'high_urgent') {{
-  throw new Error('Priority scheduling failed: ' + JSON.stringify(toolCallOrder));
-}}
-if ('drop' in (toolCallArgs.low_1 || {{}}) || toolCallArgs.low_1?.keep !== 'ok') {{
-  throw new Error('Top-level undefined key not stripped: ' + JSON.stringify(toolCallArgs.low_1));
-}}
-if ('b' in (toolCallArgs.low_2?.nested || {{}}) || toolCallArgs.low_2?.nested?.a !== 1) {{
-  throw new Error('Nested undefined key not stripped: ' + JSON.stringify(toolCallArgs.low_2));
-}}
-if ('zh_path' in (toolCallArgs.high_urgent || {{}}) || toolCallArgs.high_urgent?.pdf_path !== '/a.pdf') {{
-  throw new Error('zh_path undefined key leaked: ' + JSON.stringify(toolCallArgs.high_urgent));
-}}
-
-// Unsupported toggle-aux-pane (-32601) returns graceful unsupported object instead of throwing
-const auxRes = await bridge.openFileInAuxPane('file:///tmp/demo.tex');
-if (auxRes.ok !== false || auxRes.unsupported !== true) {{
-  throw new Error('Unexpected toggle-aux-pane fallback: ' + JSON.stringify(auxRes));
-}}
-
-console.log('MCP_BRIDGE_HARNESS_OK', JSON.stringify({{ maxObservedInFlight, toolCallOrder }}));
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run([node_bin, str(harness)], capture_output=True, text=True, timeout=20)
-        self.assertEqual(res.returncode, 0, f"Bridge harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-        self.assertIn("MCP_BRIDGE_HARNESS_OK", res.stdout)
-
     def test_mcp_app_frontend_same_pdf_jump_startup_race_and_no_fetch(self):
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node is not installed")
 
-        bridge_path = ROOT_DIR / "mcp_app" / "dist" / "mcp_bridge.js"
-        bridge_js = bridge_path.read_text(encoding="utf-8")
+        bridge_js = """
+(function () {
+  let nextId = 1;
+  const pending = new Map();
+  const inListeners = new Set();
+  const resListeners = new Set();
+  const cancelListeners = new Set();
+  const ctxListeners = new Set();
+  let lastIn = null, lastRes = null, lastCtx = { theme: 'dark' };
+  let connected = false;
+  window.addEventListener('message', (ev) => {
+    const msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message || 'RPC error'));
+      else p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === 'ui/notifications/tool-input') {
+      lastIn = msg.params || {};
+      inListeners.forEach((fn) => fn(lastIn));
+    } else if (msg.method === 'ui/notifications/tool-result') {
+      lastRes = msg.params || {};
+      resListeners.forEach((fn) => fn(lastRes));
+    }
+  });
+  function rpc(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+  const ready = rpc('ui/initialize', { protocolVersion: '2025-03-26' }).then((r) => {
+    connected = true;
+    if (r && r.hostContext) lastCtx = r.hostContext;
+    window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+    return bridge;
+  });
+  const bridge = {
+    ready,
+    isConnected: () => connected,
+    getConnectError: () => null,
+    getCapabilities: () => ({ serverTools: true, message: true, updateModelContext: true, openLinks: false }),
+    getHostContext: () => lastCtx,
+    callTool: (name, args) => ready.then(() => rpc('tools/call', { name, arguments: args || {} })).then((r) => {
+      if (r && r.isError) {
+        const err = new Error((r.content && r.content[0] && r.content[0].text) || 'Tool error');
+        err.isToolError = true;
+        throw err;
+      }
+      return r && r.structuredContent !== undefined ? r.structuredContent : r;
+    }),
+    onToolInput: (fn) => { inListeners.add(fn); if (lastIn) fn(lastIn); return () => inListeners.delete(fn); },
+    onToolResult: (fn) => { resListeners.add(fn); if (lastRes) fn(lastRes); return () => resListeners.delete(fn); },
+    onToolCancelled: (fn) => { cancelListeners.add(fn); return () => cancelListeners.delete(fn); },
+    onHostContextChanged: (fn) => { ctxListeners.add(fn); return () => ctxListeners.delete(fn); },
+    sendMessage: async () => ({ ok: true }),
+    updateModelContext: async () => ({ ok: true }),
+    openLink: async () => ({ ok: true }),
+    openFileInAuxPane: async () => ({ ok: false, unsupported: true }),
+  };
+  window.__CHENGMEN_MCP_BRIDGE__ = bridge;
+})();
+"""
         html_mcp = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js=bridge_js)
         scripts = re.findall(r"<script[^>]*>(.*?)</script>", html_mcp, re.DOTALL)
         self.assertEqual(len(scripts), 3)
