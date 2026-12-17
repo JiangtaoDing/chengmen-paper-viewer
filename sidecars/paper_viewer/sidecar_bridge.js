@@ -62,12 +62,17 @@
   const toolResultListeners = new Set();
   const toolCancelledListeners = new Set();
   const hostContextListeners = new Set();
+  const workspaceChangeListeners = new Set();
 
   let lastToolResult = null;
   let lastSyncedPdf = '';
   let lastSyncedOpenedAt = '';
   let lastSyncedExplicitZh = '';
   let myWorkspaceUris = [];
+  let lastNotifiedWsKey = '';
+  let remoteBaselineReady = false;
+  let remoteBaselineOpenedAt = '';
+  let remoteBaselineEpoch = 0;
   let activeCalls = 0;
   let activeRelayCalls = 0;
   let nextSeq = 0;
@@ -183,11 +188,58 @@
     return null;
   }
 
+  function canonicalizeWsUri(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^file:\/\//i.test(s)) {
+      s = s.replace(/^file:\/\//i, '');
+      try { s = decodeURIComponent(s); } catch (_) {}
+      s = s.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (/^\/[a-zA-Z]:(?:\/|$)/.test(s)) s = s.slice(1);
+      return 'file:///' + s.replace(/^\/+/, '').toLowerCase();
+    }
+    try { s = decodeURIComponent(s); } catch (_) {}
+    return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  function normalizeWsListKey(uris) {
+    if (!Array.isArray(uris) || !uris.length) return '';
+    return uris
+      .filter((u) => typeof u === 'string' && u.trim())
+      .map((u) => canonicalizeWsUri(u))
+      .filter(Boolean)
+      .sort()
+      .join('|');
+  }
+
+  function updateWorkspaceUris(uris, isInitial = false) {
+    if (!Array.isArray(uris)) return false;
+    const clean = uris.filter((u) => typeof u === 'string' && u.trim());
+    const nextKey = normalizeWsListKey(clean);
+    const changed = nextKey !== lastNotifiedWsKey;
+    myWorkspaceUris = clean;
+    if (changed && clean.length && lastSyncedPdf && !pathBelongsToWorkspace(lastSyncedPdf, clean)) {
+      lastSyncedPdf = '';
+      lastSyncedExplicitZh = '';
+    }
+    if (!changed && !isInitial) return false;
+    lastNotifiedWsKey = nextKey;
+    workspaceChangeListeners.forEach((fn) => {
+      try {
+        fn([...clean], isInitial);
+      } catch (e) {
+        console.error('[chengmen-sidecar] onWorkspaceChange listener error:', e);
+      }
+    });
+    return changed;
+  }
+
+  let receivedWsEvent = false;
   if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
     window.sidecar.onWorkspaceChange((uris) => {
-      if (Array.isArray(uris)) {
-        myWorkspaceUris = uris.filter((u) => typeof u === 'string' && u.trim());
-      }
+      const isFirst = !receivedWsEvent && !lastNotifiedWsKey;
+      receivedWsEvent = true;
+      updateWorkspaceUris(uris, isFirst);
     });
   }
 
@@ -315,10 +367,42 @@
     });
   }
 
+  function setRemoteCollabActive(active) {
+    const on = Boolean(active);
+    remoteBaselineEpoch += 1;
+    if (!on) {
+      remoteBaselineReady = false;
+      remoteBaselineOpenedAt = '';
+      return;
+    }
+    const epoch = remoteBaselineEpoch;
+    remoteBaselineReady = false;
+    remoteBaselineOpenedAt = lastSyncedOpenedAt || '';
+    callTool('app_get_state', {}, 0)
+      .then((st) => {
+        if (epoch !== remoteBaselineEpoch || !window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
+        const cand = pickWorkspaceStateCandidate(st, myWorkspaceUris, '');
+        const curTs = (cand && cand.openedAt) ? String(cand.openedAt) : '';
+        if (curTs && (!remoteBaselineOpenedAt || curTs > remoteBaselineOpenedAt)) {
+          remoteBaselineOpenedAt = curTs;
+        }
+        remoteBaselineReady = true;
+      })
+      .catch(() => {
+        if (epoch !== remoteBaselineEpoch) return;
+        remoteBaselineReady = false;
+      });
+  }
+
   function emitToolResult(structured, meta = {}) {
-    const payload = (structured && typeof structured === 'object' && meta && meta.fromBackgroundSync)
-      ? { ...structured, _fromBackgroundSync: true }
-      : structured;
+    let payload = structured;
+    if (structured && typeof structured === 'object' && meta && (meta.fromBackgroundSync || meta.explicitLocalOpen)) {
+      payload = {
+        ...structured,
+        ...(meta.fromBackgroundSync ? { _fromBackgroundSync: true } : {}),
+        ...(meta.explicitLocalOpen ? { _explicitLocalOpen: true } : {}),
+      };
+    }
     const wrapped = { structuredContent: payload };
     lastToolResult = wrapped;
     if (structured && structured.meta && structured.meta.pdf_path) {
@@ -354,7 +438,7 @@
           new Promise((r) => setTimeout(() => r(null), 350)),
         ]);
         if (Array.isArray(wsList) && wsList.length) {
-          myWorkspaceUris = wsList.filter((u) => typeof u === 'string' && u.trim());
+          updateWorkspaceUris(wsList, !lastNotifiedWsKey);
         }
       } catch (_) {}
     }
@@ -371,13 +455,69 @@
     setInterval(async () => {
       if (statePollInFlight) return;
       if (document.hidden) return;
-      const pickerEl = document.getElementById('emptyGuide');
-      if (pickerEl && pickerEl.classList.contains('open') && lastSyncedPdf) return;
-      if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
-      if (typeof window.__CHENGMEN_SKIP_BG_SYNC__ === 'function' ? window.__CHENGMEN_SKIP_BG_SYNC__() : Boolean(window.__CHENGMEN_SKIP_BG_SYNC__)) return;
       statePollInFlight = true;
       try {
+        // Fallback workspace-change detection in case the host updates getWorkspaceUris()
+        // on sidebar project/conversation switches without firing onWorkspaceChange.
+        if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
+          try {
+            const wsList = await Promise.race([
+              window.sidecar.getWorkspaceUris(),
+              new Promise((r) => setTimeout(() => r(null), 250)),
+            ]);
+            if (Array.isArray(wsList) && wsList.length) {
+              const cleanWs = wsList.filter((u) => typeof u === 'string' && u.trim());
+              const nextKey = normalizeWsListKey(cleanWs);
+              if (nextKey && nextKey !== lastNotifiedWsKey) {
+                updateWorkspaceUris(cleanWs, !lastNotifiedWsKey);
+                return;
+              }
+            }
+          } catch (_) {}
+        }
+        const isRemote = Boolean(window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__);
+        const pickerEl = document.getElementById('emptyGuide');
+        if (pickerEl && pickerEl.classList.contains('open') && (lastSyncedPdf || isRemote)) return;
+        if (typeof window.__CHENGMEN_SKIP_BG_SYNC__ === 'function' ? window.__CHENGMEN_SKIP_BG_SYNC__() : Boolean(window.__CHENGMEN_SKIP_BG_SYNC__)) return;
+
+        if (!isRemote) {
+          remoteBaselineReady = false;
+          remoteBaselineOpenedAt = '';
+        }
         const st = await callTool('app_get_state', {}, 0);
+        if (isRemote) {
+          if (!window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
+          const cand = pickWorkspaceStateCandidate(st, myWorkspaceUris, '');
+          const newestOpenedAt = (cand && cand.openedAt) ? String(cand.openedAt) : '';
+          if (!remoteBaselineReady) {
+            let seed = lastSyncedOpenedAt || '';
+            if (newestOpenedAt && (!seed || newestOpenedAt > seed)) {
+              seed = newestOpenedAt;
+            }
+            remoteBaselineOpenedAt = seed;
+            remoteBaselineReady = true;
+            return;
+          }
+          const hasFreshExplicitLocalOpen = Boolean(
+            cand
+            && cand.pdfPath
+            && newestOpenedAt
+            && (!myWorkspaceUris.length || cand.belongsToMyWs)
+            && (!remoteBaselineOpenedAt || newestOpenedAt > remoteBaselineOpenedAt)
+          );
+          if (hasFreshExplicitLocalOpen) {
+            const openArgs = { pdf_path: cand.pdfPath };
+            if (cand.hasZhField && cand.zhPath) openArgs.zh_path = String(cand.zhPath).trim();
+            const sc = await callTool('open_paper', openArgs, 8);
+            if (sc && window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) {
+              remoteBaselineOpenedAt = newestOpenedAt;
+              lastSyncedOpenedAt = newestOpenedAt;
+              emitToolResult(sc, { fromBackgroundSync: true, explicitLocalOpen: true });
+            }
+          }
+          return;
+        }
+        if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;
         const cand = pickWorkspaceStateCandidate(st, myWorkspaceUris, lastSyncedPdf);
         if (!cand || !cand.pdfPath) return;
         const newestPdf = cand.pdfPath;
@@ -405,7 +545,7 @@
           const openArgs = { pdf_path: newestPdf };
           if (cand.hasZhField && newestZh) openArgs.zh_path = newestZh;
           const sc = await callTool('open_paper', openArgs, 8);
-          if (sc) {
+          if (sc && !window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) {
             if (newestOpenedAt) lastSyncedOpenedAt = newestOpenedAt;
             emitToolResult(sc, { fromBackgroundSync: true });
           }
@@ -533,6 +673,16 @@
       if (typeof fn === 'function') hostContextListeners.add(fn);
       return () => hostContextListeners.delete(fn);
     },
+    getWorkspaceUris: () => [...myWorkspaceUris],
+    onWorkspaceChange: (fn) => {
+      if (typeof fn !== 'function') return () => {};
+      workspaceChangeListeners.add(fn);
+      if (myWorkspaceUris.length) {
+        try { fn([...myWorkspaceUris], true); } catch (_) {}
+      }
+      return () => workspaceChangeListeners.delete(fn);
+    },
+    setRemoteCollabActive,
     maxConcurrentCalls: MAX_CONCURRENT_TOOL_CALLS,
   };
 

@@ -5476,6 +5476,602 @@ console.log('SIDECAR_BRIDGE_VM_OK');
             self.assertIn("'app_copy_clipboard'", html_out)
             self.assertIn("IS_MCP_APP && !_IS_REMOTE_GUEST_PAGE && MCP_BRIDGE", html_out)
 
+    def test_v114_remote_collab_workspace_and_paper_switch(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        pjson = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8-sig"))
+        cjson = json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(pjson["version"], "1.1.4")
+        self.assertEqual(cjson["version"], "1.1.4")
+        self.assertEqual(
+            set(pjson.keys()),
+            {"name", "displayName", "version", "description", "logo", "suggestedPrompts", "author", "homepage", "repository"},
+        )
+
+        # 1. Static & safety invariants across paper_viewer.py & sidecar_bridge.js
+        html_mcp = paper_viewer.render_viewer_html(mode="mcp-app")
+        html_http = paper_viewer.render_viewer_html(mode="http")
+        bridge_path = repo_root / "sidecars" / "paper_viewer" / "sidecar_bridge.js"
+        bridge_src = bridge_path.read_text(encoding="utf-8")
+
+        for label, html_out in (("mcp-app", html_mcp), ("http", html_http)):
+            p3_idx = html_out.index("Phase 3: Multi-User Live OT")
+            self.assertNotIn(".innerHTML", html_out[p3_idx:], f".innerHTML found after Phase 3 in {label}")
+            non_comment = "\n".join(
+                ln for ln in html_out.splitlines() if not ln.lstrip().startswith("//")
+            )
+            self.assertNotIn("window.confirm(", non_comment, f"executable window.confirm found in {label}")
+            self.assertNotIn("viewer.textContent", html_out, f"viewer.textContent destroys #viewerInner/#diffPdfBanner in {label}")
+            self.assertIn("function leaveRemoteCollabForLocalSwitch(", html_out)
+            self.assertIn("async function ensureWorkspaceUrisSeeded(", html_out)
+            self.assertIn("function canonicalizeCollabWsUri(", html_out)
+            self.assertIn("joinedWsKey:", html_out)
+            self.assertIn("sc._explicitLocalOpen", html_out)
+            self.assertIn("if (collabState.roomSessionSeq !== joinSeq || collabState.remoteRpcUrl !== rpcUrl)", html_out)
+            self.assertIn("if (collabState.roomSessionSeq !== restoreSeq || collabState.remoteRpcUrl !== restoreRpcUrl)", html_out)
+
+        # Old blocking lines that froze remote collab on workspace/open_paper switches must be gone
+        idx_hws = html_mcp.index("async function handleWorkspaceUrisChanged(")
+        hws_snip = html_mcp[idx_hws:idx_hws + 5200]
+        self.assertNotIn("if (typeof collabState !== 'undefined' && collabState.remoteRpcUrl) return;", hws_snip[:1000])
+        self.assertIn("leaveRemoteCollabForLocalSwitch(", hws_snip)
+        self.assertIn("viewerInner.textContent = '';", hws_snip)
+        self.assertIn("if (pickerOpen && currentMeta) return;", hws_snip)
+        self.assertNotIn("if (window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__) return;", bridge_src[:14000])
+        self.assertIn("explicitLocalOpen: true", bridge_src)
+        self.assertIn("setRemoteCollabActive", bridge_src)
+        self.assertIn("getWorkspaceUris:", bridge_src)
+        self.assertIn("function canonicalizeWsUri(", bridge_src)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        # 2. Syntax check sidecar_bridge.js + rendered HTML scripts
+        r_bchk = subprocess.run([node_bin, "--check", str(bridge_path)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_bchk.returncode, 0, f"sidecar_bridge.js syntax error:\n{r_bchk.stderr}")
+        for label, html_out in (("mcp-app", html_mcp), ("http", html_http)):
+            for idx, js_src in enumerate(re.findall(r"<script[^>]*>(.*?)</script>", html_out, re.DOTALL)):
+                jf = self.tmp / f"v114_{label}_{idx}.js"
+                jf.write_text(js_src, encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(jf)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(chk.returncode, 0, f"{label} script {idx} JS error:\n{chk.stderr}")
+
+        # 3. Node-VM behavioral test of sidecar_bridge.js in remote collab mode:
+        #    (a) stale state.json does NOT hijack remote collab;
+        #    (b) !remoteBaselineReady when state.json is ahead of lastSyncedOpenedAt seeds baseline without false kick;
+        #    (c) fresh explicit open_paper emits _explicitLocalOpen: true;
+        #    (d) in-flight non-remote poll aborted when remote collab activates mid-flight;
+        #    (e) Windows/CJK percent-encoded URI canonicalization avoids false ws switches;
+        #    (f) first-time getWorkspaceUris() discovery passes isInitial=true, subsequent switch passes isInitial=false.
+        with tempfile.TemporaryDirectory() as td:
+            h_bridge = Path(td) / "test_v114_bridge.mjs"
+            h_bridge.write_text(
+                f"""
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const src = fs.readFileSync({json.dumps(str(bridge_path))}, 'utf8');
+let currentWs = ['file:///g%3A/%E7%A7%91%E7%A0%94/djt/'];
+let mockState = {{
+  last_pdf: 'G:/科研/djt/paper/old.pdf',
+  last_zh: '',
+  recent_papers: [{{ pdf_path: 'G:/科研/djt/paper/old.pdf', opened_at: '2026-12-17 09:00:00' }}],
+  project_last_paper: {{
+    'g:/科研/djt': {{ pdf_path: 'G:/科研/djt/paper/old.pdf', project_root: 'G:/科研/djt', opened_at: '2026-12-17 09:00:00', zh_path: '' }},
+  }},
+}};
+let pauseNextGetState = false;
+let releaseGetState = null;
+const intervals = [];
+const toolResults = [];
+const wsChanges = [];
+
+function makeSandbox(getWsFn) {{
+  const sb = {{
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn) => {{ intervals.push(fn); return intervals.length; }},
+    clearInterval: () => {{}},
+    Promise,
+    URL,
+    URLSearchParams,
+    AbortController,
+    DOMException,
+    window: {{
+      __CHENGMEN_RPC_TOKEN__: 'tok_v114',
+      __CHENGMEN_REMOTE_COLLAB_ACTIVE__: false,
+      __CHENGMEN_SKIP_BG_SYNC__: () => false,
+      location: {{ protocol: 'http:', origin: 'http://127.0.0.1:18788', href: 'http://127.0.0.1:18788/' }},
+      sidecar: {{
+        getWorkspaceUris: getWsFn,
+        onWorkspaceChange: () => {{}},
+      }},
+      addEventListener() {{}},
+      removeEventListener() {{}},
+    }},
+    document: {{
+      hidden: false,
+      visibilityState: 'visible',
+      addEventListener() {{}},
+      getElementById: () => null,
+    }},
+    fetch: async (url, opts) => {{
+      const body = JSON.parse(opts.body);
+      if (body.name === 'app_get_state') {{
+        if (pauseNextGetState) {{
+          pauseNextGetState = false;
+          await new Promise((r) => {{ releaseGetState = r; }});
+        }}
+        return {{ ok: true, status: 200, json: async () => ({{ result: {{ structuredContent: mockState }} }}) }};
+      }}
+      if (body.name === 'open_paper') {{
+        const pdf = body.arguments.pdf_path || mockState.last_pdf;
+        const sc = {{
+          has_paper: true,
+          pdf_path: pdf,
+          meta: {{ pdf_path: pdf }},
+          recent_papers: mockState.recent_papers,
+        }};
+        return {{ ok: true, status: 200, json: async () => ({{ result: {{ structuredContent: sc }} }}) }};
+      }}
+      return {{ ok: true, status: 200, json: async () => ({{ result: {{ structuredContent: {{ ok: true }} }} }}) }};
+    }},
+  }};
+  sb.globalThis = sb;
+  return sb;
+}}
+
+const sandbox = makeSandbox(async () => [...currentWs]);
+vm.runInNewContext(src, sandbox);
+const bridge = sandbox.window.__CHENGMEN_MCP_BRIDGE__;
+bridge.onToolResult((res) => toolResults.push(res.structuredContent));
+bridge.onWorkspaceChange((uris, isInit) => wsChanges.push({{ uris, isInit }}));
+await bridge.ready;
+
+// (e) Windows/CJK percent-encoded vs decoded trailing-slash URI MUST canonicalize to same wsKey (zero false switch)
+wsChanges.length = 0;
+currentWs = ['file:///G:/科研/djt'];
+await intervals[0]();
+if (wsChanges.length !== 0) {{
+  throw new Error('Equivalent Windows/CJK URI caused false workspace switch: ' + JSON.stringify(wsChanges));
+}}
+
+// (d) In-flight non-remote poll must abort without emitting when remote collab activates mid-flight
+toolResults.length = 0;
+mockState = {{
+  last_pdf: 'G:/科研/djt/paper/midflight.pdf',
+  last_zh: '',
+  recent_papers: [{{ pdf_path: 'G:/科研/djt/paper/midflight.pdf', opened_at: '2026-12-17 09:30:00' }}],
+  project_last_paper: {{
+    'g:/科研/djt': {{ pdf_path: 'G:/科研/djt/paper/midflight.pdf', project_root: 'G:/科研/djt', opened_at: '2026-12-17 09:30:00', zh_path: '' }},
+  }},
+}};
+pauseNextGetState = true;
+const inflightPoll = intervals[0]();
+await new Promise((r) => setTimeout(r, 15));
+sandbox.window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__ = true;
+releaseGetState();
+await inflightPoll;
+if (toolResults.length !== 0) {{
+  throw new Error('In-flight non-remote poll leaked local paper into active remote collab: ' + JSON.stringify(toolResults));
+}}
+
+// (b) Entering remote collab while state.json (09:30) > lastSyncedOpenedAt (09:00) and !remoteBaselineReady:
+//     first poll MUST seed baseline and return without falsely kicking user out!
+await intervals[0]();
+if (toolResults.length !== 0) {{
+  throw new Error('Unready baseline falsely kicked collaborator on pre-existing state.json: ' + JSON.stringify(toolResults));
+}}
+
+// (a) Second poll with unchanged state.json -> still zero emission
+await intervals[0]();
+if (toolResults.length !== 0) {{
+  throw new Error('Stale state.json unexpectedly hijacked remote collab: ' + JSON.stringify(toolResults));
+}}
+
+// (c) Explicit open_paper in chat updates opened_at -> MUST emit _explicitLocalOpen: true
+mockState = {{
+  last_pdf: 'G:/科研/djt/paper/fresh.pdf',
+  last_zh: '',
+  recent_papers: [{{ pdf_path: 'G:/科研/djt/paper/fresh.pdf', opened_at: '2026-12-17 10:05:00' }}],
+  project_last_paper: {{
+    'g:/科研/djt': {{ pdf_path: 'G:/科研/djt/paper/fresh.pdf', project_root: 'G:/科研/djt', opened_at: '2026-12-17 10:05:00', zh_path: '' }},
+  }},
+}};
+await intervals[0]();
+if (toolResults.length !== 1 || !toolResults[0]._explicitLocalOpen || toolResults[0].pdf_path !== 'G:/科研/djt/paper/fresh.pdf') {{
+  throw new Error('Fresh explicit open_paper was not emitted properly: ' + JSON.stringify(toolResults));
+}}
+
+// (f1) Subsequent workspace switch via getWorkspaceUris() fallback MUST emit isInit=false
+wsChanges.length = 0;
+currentWs = ['file:///proj/exp_KV'];
+await intervals[0]();
+if (wsChanges.length !== 1 || wsChanges[0].isInit !== false || wsChanges[0].uris[0] !== 'file:///proj/exp_KV') {{
+  throw new Error('getWorkspaceUris fallback did not detect workspace switch: ' + JSON.stringify(wsChanges));
+}}
+
+// (f2) Fresh bridge where boot getWorkspaceUris() returned [] -> first discovery in poll MUST pass isInit=true!
+let delayedWs = [];
+const wsChanges2 = [];
+const prevLen = intervals.length;
+const sb2 = makeSandbox(async () => [...delayedWs]);
+vm.runInNewContext(src, sb2);
+const b2 = sb2.window.__CHENGMEN_MCP_BRIDGE__;
+b2.onWorkspaceChange((uris, isInit) => wsChanges2.push({{ uris, isInit }}));
+await b2.ready;
+delayedWs = ['file:///proj/djt'];
+await intervals[prevLen]();
+if (wsChanges2.length !== 1 || wsChanges2[0].isInit !== true) {{
+  throw new Error('First workspace discovery in poll fallback must pass isInit=true: ' + JSON.stringify(wsChanges2));
+}}
+console.log('V114_BRIDGE_VM_OK');
+""",
+                encoding="utf-8",
+            )
+            r_bvm = subprocess.run([node_bin, str(h_bridge)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_bvm.returncode, 0, f"v1.1.4 bridge VM test failed:\n{r_bvm.stdout}\n{r_bvm.stderr}")
+            self.assertIn("V114_BRIDGE_VM_OK", r_bvm.stdout)
+
+        # 4. Node-VM behavioral test of extracted paper_viewer.py workspace-switch & wsKey-scoped session logic
+        def extract_fn(header: str) -> str:
+            start = html_mcp.index(header)
+            brace = html_mcp.index(") {", start) + 2
+            depth = 0
+            in_str = None
+            esc = False
+            idx = brace
+            n = len(html_mcp)
+            while idx < n:
+                ch = html_mcp[idx]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_str:
+                        in_str = None
+                    idx += 1
+                    continue
+                if ch == "/" and idx + 1 < n and html_mcp[idx + 1] == "/" and html_mcp[idx - 1] in (" ", "\t", "\n", "\r", ";"):
+                    nl = html_mcp.find("\n", idx + 2)
+                    idx = n if nl == -1 else nl + 1
+                    continue
+                if ch == "/" and idx + 1 < n and html_mcp[idx + 1] == "*":
+                    end_c = html_mcp.find("*/", idx + 2)
+                    idx = n if end_c == -1 else end_c + 2
+                    continue
+                if ch in ("'", '"', "`"):
+                    in_str = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return html_mcp[start:idx + 1]
+                idx += 1
+            raise AssertionError(f"Unbalanced braces for {header}")
+
+        fn_canon_ws = extract_fn("function canonicalizeCollabWsUri(")
+        fn_norm_ws = extract_fn("function normalizeCollabWsKey(")
+        fn_seed_ws = extract_fn("async function ensureWorkspaceUrisSeeded(")
+        fn_hws = extract_fn("async function handleWorkspaceUrisChanged(")
+        fn_norm_pdf = extract_fn("function normCollabPdfKey(")
+        fn_cur_ws = extract_fn("function currentCollabWsKey(")
+        fn_persist = extract_fn("function isPersistentSidecarEnv(")
+        fn_save = extract_fn("function saveCollabSessionMeta(")
+        fn_load_loc = extract_fn("function loadCollabSessionMetaLocal(")
+        fn_load_async = extract_fn("async function loadCollabSessionMetaAsync(")
+        fn_clear = extract_fn("function clearCollabSessionMeta(")
+        fn_leave = extract_fn("function leaveRemoteCollabForLocalSwitch(")
+
+        with tempfile.TemporaryDirectory() as td:
+            h_pv = Path(td) / "test_v114_pv.mjs"
+            h_pv.write_text(
+                f"""
+const callOrder = [];
+const toasts = [];
+const selectedPapers = [];
+const emptyGuides = [];
+const ssMap = new Map();
+const lsMap = new Map();
+let diskUiState = {{ collab_guest_sessions: {{}}, collab_host_sessions: {{}} }};
+let sidecarWsUris = ['file:///g%3A/%E7%A7%91%E7%A0%94/djt/'];
+let pauseNextCatalog = false;
+let releaseCatalog = null;
+let pauseNextGetState = false;
+let releaseGetState = null;
+
+const window = {{
+  __CHENGMEN_RPC_TOKEN__: 'tok_v114',
+  __CHENGMEN_REMOTE_COLLAB_ACTIVE__: false,
+  sidecar: {{ getWorkspaceUris: async () => [...sidecarWsUris] }},
+  sessionStorage: {{
+    getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+    setItem: (k, v) => ssMap.set(k, String(v)),
+    removeItem: (k) => ssMap.delete(k),
+  }},
+  localStorage: {{
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  }},
+}};
+const IS_MCP_APP = true;
+const COLLAB_SESSION_STORAGE_KEY = 'paper_collab_session';
+let collabHostSessionsCache = {{}};
+let collabGuestSessionsCache = {{}};
+let collabGuestSessionsHydrated = false;
+let collabGuestSessionMutationSeq = 0;
+let _collabAutoRestoreDone = false;
+let fileSwitchEpoch = 1;
+let metaAbortCtrl = null, zhAbortCtrl = null, textAbortCtrl = null;
+let currentPdfPath = 'G:\\\\KV2R\\\\paper\\\\main_icml2027.pdf';
+let currentPaperDir = 'G:\\\\KV2R\\\\paper';
+let currentZhPath = '';
+let currentTexPath = '';
+let currentTexUri = '';
+let currentFile = 'main_icml2027.pdf';
+let currentMeta = {{ file: 'main_icml2027.pdf' }};
+let currentZh = {{ items: [] }};
+let currentTex = {{ available: true }};
+let texDirty = false;
+let texConflictPending = false;
+let diffPdfState = {{ active: true }};
+const diffPdfBanner = {{ id: 'diffPdfBanner', classList: {{ removed: [], remove(c) {{ this.removed.push(c); }} }} }};
+const viewerInner = {{ id: 'viewerInner', textContent: 'remote-svg-pages' }};
+// Realistic nested DOM model: #viewer owns #diffPdfBanner and #viewerInner; mutating viewer.textContent would destroy them!
+const viewer = {{
+  children: [diffPdfBanner, viewerInner],
+  set textContent(_) {{ throw new Error('FORBIDDEN: viewer.textContent destroys #viewerInner and #diffPdfBanner!'); }},
+}};
+const publishSharedPdfBtn = {{ style: {{ display: 'inline' }} }};
+const cleanCacheRecompileBtn = {{ style: {{ display: 'inline' }} }};
+const exitDiffPdfBtn = {{ textContent: 'old' }};
+const collabPopover = {{ classList: {{ remove() {{}} }} }};
+let emptyGuideOpen = false;
+const emptyGuide = {{ classList: {{ contains: (c) => (c === 'open' ? emptyGuideOpen : false) }} }};
+const zhList = {{ textContent: 'remote-zh' }};
+const fileSelect = {{ textContent: 'main_icml2027.pdf' }};
+const pageCountEl = {{ textContent: '40' }};
+const pageInput = {{ value: '1', max: 40 }};
+const texTextarea = {{ value: 'remote-tex' }};
+const guidePdfInput = {{ value: 'remote' }};
+const guideZhInput = {{ value: 'remote' }};
+let wsSwitchSeq = 0;
+let authorEditsResetCount = 0;
+
+const projectPickerState = {{
+  activeProjectName: '【1】-KV2R',
+  activeProjectRoot: 'G:\\\\KV2R',
+  workspaceUris: ['file:///g%3A/%E7%A7%91%E7%A0%94/djt/'],
+  autoSwitchByWorkspace: true,
+  lastAutoSwitchedWsKey: '',
+}};
+const collabState = {{
+  connected: true,
+  connecting: false,
+  remoteRpcUrl: 'http://10.12.46.47:8790/r/main_icml2027/rpc',
+  joinedWsKey: 'file:///g:/科研/djt',
+  user: 'yyl',
+  token: 'edt_123',
+}};
+
+function safeStorageGet(k, def = '') {{ return lsMap.has(k) ? lsMap.get(k) : def; }}
+function safeStorageSet(k, v) {{ lsMap.set(k, String(v)); }}
+function updateProjectSwitchBtnLabel() {{}}
+function renderProjectPickerLists() {{}}
+function showToast(m) {{ toasts.push(m); }}
+function showEmptyGuide(note) {{ emptyGuideOpen = true; emptyGuides.push(note); }}
+function resetAuthorEditsForPaperSwitch() {{ authorEditsResetCount += 1; }}
+function uninstallRemoteRoomRpcProxy() {{
+  callOrder.push('uninstallRemoteRoomRpcProxy');
+  collabState.remoteRpcUrl = '';
+  window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__ = false;
+}}
+function disconnectCollabRoom(manual, opts) {{
+  callOrder.push('disconnectCollabRoom:' + manual + ':' + Boolean(opts && opts.reloadIfDraft === false));
+  collabState.connected = false;
+}}
+async function selectPaperViaMcp(args) {{
+  callOrder.push('selectPaperViaMcp');
+  selectedPapers.push(args);
+  emptyGuideOpen = false;
+  currentMeta = {{ file: 'loaded.pdf' }};
+  currentPdfPath = args.pdf_path || '';
+}}
+let mockCatalogByWs = {{
+  'file:///g:/科研/djt': {{
+    ok: true,
+    projects: [{{ name: 'djt', root: 'G:/科研/djt', is_current_workspace: true }}],
+    recommended_paper: {{ file: 'djt.pdf', pdf_path: 'G:/科研/djt/paper/djt.pdf', paper_dir: 'G:/科研/djt/paper' }},
+  }},
+  'file:///proj/exp_kv': {{
+    ok: true,
+    projects: [{{ name: 'exp_KV', root: '/proj/exp_KV', is_current_workspace: true }}],
+    recommended_paper: {{ file: 'exp_kv.pdf', pdf_path: '/proj/exp_KV/paper/exp_kv.pdf', paper_dir: '/proj/exp_KV/paper' }},
+  }},
+  'file:///proj/empty_proj': {{
+    ok: true,
+    projects: [{{ name: 'empty_proj', root: '/proj/empty_proj', is_current_workspace: true }}],
+    recommended_paper: null,
+  }},
+}};
+async function loadProjectCatalog() {{
+  if (pauseNextCatalog) {{
+    pauseNextCatalog = false;
+    await new Promise((r) => {{ releaseCatalog = r; }});
+  }}
+  const k = normalizeCollabWsKey(projectPickerState.workspaceUris);
+  return mockCatalogByWs[k] || {{ ok: true, projects: [], recommended_paper: null }};
+}}
+const MCP_BRIDGE = {{
+  callTool: async (name, args) => {{
+    if (name === 'app_get_state') {{
+      if (pauseNextGetState) {{
+        pauseNextGetState = false;
+        await new Promise((r) => {{ releaseGetState = r; }});
+      }}
+      return {{ ui_state: JSON.parse(JSON.stringify(diskUiState)) }};
+    }}
+    if (name === 'app_save_state') {{
+      diskUiState = {{ ...diskUiState, ...(args.ui_state || {{}}) }};
+      return {{ ok: true }};
+    }}
+    return {{ ok: true }};
+  }},
+}};
+
+{fn_canon_ws}
+{fn_norm_ws}
+{fn_seed_ws}
+{fn_norm_pdf}
+{fn_cur_ws}
+{fn_persist}
+{fn_save}
+{fn_load_loc}
+{fn_load_async}
+{fn_clear}
+{fn_leave}
+{fn_hws}
+
+// (a) Canonical Windows/CJK URI matching + strict wsKey isolation in sessionStorage & disk
+saveCollabSessionMeta({{
+  isHost: false,
+  roomId: 'main_icml2027',
+  token: 'edt_123',
+  wsUrl: 'ws://10.12.46.47:8790/r/main_icml2027/ws',
+  apiBase: 'http://10.12.46.47:8790/r/main_icml2027/api',
+  rpcUrl: 'http://10.12.46.47:8790/r/main_icml2027/rpc',
+  wsKey: 'file:///g%3A/%E7%A7%91%E7%A0%94/djt/',
+}});
+await new Promise((r) => setTimeout(r, 10));
+// Decoded equivalent URI matches W1!
+projectPickerState.workspaceUris = ['file:///G:/科研/djt'];
+sidecarWsUris = ['file:///G:/科研/djt'];
+const hitW1 = await loadCollabSessionMetaAsync('');
+if (!hitW1 || hitW1.roomId !== 'main_icml2027') throw new Error('Canonical Windows/CJK URI failed to match W1');
+// Different workspace W2 -> MUST NOT leak sessionStorage OR disk guest session from W1!
+projectPickerState.workspaceUris = ['file:///proj/exp_KV'];
+sidecarWsUris = ['file:///proj/exp_KV'];
+const hitW2 = await loadCollabSessionMetaAsync('');
+if (hitW2 !== null) throw new Error('W1 guest session leaked into W2: ' + JSON.stringify(hitW2));
+// Legacy sessionStorage without wsKey MUST NOT match a named workspace W2
+ssMap.set(COLLAB_SESSION_STORAGE_KEY, JSON.stringify({{ isHost: false, roomId: 'legacy', token: 'tok' }}));
+const hitLegacyW2 = await loadCollabSessionMetaAsync('');
+if (hitLegacyW2 !== null) throw new Error('Legacy sessionStorage without wsKey leaked into W2');
+
+// (b) Concurrent saveCollabSessionMeta during loadCollabSessionMetaAsync MUST NOT be clobbered (Finding 7)
+diskUiState.collab_guest_sessions = {{}};
+collabGuestSessionsCache = {{}};
+pauseNextGetState = true;
+const loadP = loadCollabSessionMetaAsync('');
+await new Promise((r) => setTimeout(r, 10));
+saveCollabSessionMeta({{
+  isHost: false, roomId: 'fresh_room', token: 'edt_fresh',
+  wsUrl: 'ws://10.12.46.47:8790/r/fresh/ws',
+  apiBase: 'http://10.12.46.47:8790/r/fresh/api',
+  rpcUrl: 'http://10.12.46.47:8790/r/fresh/rpc',
+  wsKey: 'file:///proj/exp_KV',
+}});
+releaseGetState();
+await loadP;
+if (!collabGuestSessionsCache['file:///proj/exp_kv'] || collabGuestSessionsCache['file:///proj/exp_kv'].roomId !== 'fresh_room') {{
+  throw new Error('Stale loadCollabSessionMetaAsync clobbered concurrent save: ' + JSON.stringify(collabGuestSessionsCache));
+}}
+
+// (c) Restore W1 remote collab, verify canonical equivalent URI does NOT kick user out
+projectPickerState.workspaceUris = ['file:///g%3A/%E7%A7%91%E7%A0%94/djt/'];
+sidecarWsUris = ['file:///g%3A/%E7%A7%91%E7%A0%94/djt/'];
+collabState.joinedWsKey = 'file:///g:/科研/djt';
+collabState.remoteRpcUrl = 'http://10.12.46.47:8790/r/main_icml2027/rpc';
+saveCollabSessionMeta({{
+  isHost: false, roomId: 'main_icml2027', token: 'edt_123',
+  wsUrl: 'ws://10.12.46.47:8790/r/main_icml2027/ws',
+  apiBase: 'http://10.12.46.47:8790/r/main_icml2027/api',
+  rpcUrl: 'http://10.12.46.47:8790/r/main_icml2027/rpc',
+  wsKey: 'file:///g%3A/%E7%A7%91%E7%A0%94/djt/',
+}});
+await handleWorkspaceUrisChanged(['file:///G:/科研/djt'], false);
+if (!collabState.remoteRpcUrl || callOrder.length !== 0) {{
+  throw new Error('Canonical equivalent workspace URI wrongly exited remote collab');
+}}
+
+// (d) Switch W1 -> W2 (with PDF): uninstall proxy BEFORE disconnect, clear W1 guest session, open exp_kv.pdf!
+await handleWorkspaceUrisChanged(['file:///proj/exp_KV'], false);
+await new Promise((r) => setTimeout(r, 15));
+if (callOrder[0] !== 'uninstallRemoteRoomRpcProxy') {{
+  throw new Error('Expected uninstallRemoteRoomRpcProxy first, got: ' + JSON.stringify(callOrder));
+}}
+if (callOrder[1] !== 'disconnectCollabRoom:true:true') {{
+  throw new Error('Expected disconnectCollabRoom(true, {{reloadIfDraft:false}}) second, got: ' + JSON.stringify(callOrder));
+}}
+if (callOrder[2] !== 'selectPaperViaMcp') {{
+  throw new Error('Expected selectPaperViaMcp third, got: ' + JSON.stringify(callOrder));
+}}
+if (selectedPapers.length !== 1 || selectedPapers[0].pdf_path !== '/proj/exp_KV/paper/exp_kv.pdf') {{
+  throw new Error('Wrong target PDF selected: ' + JSON.stringify(selectedPapers));
+}}
+if (ssMap.has(COLLAB_SESSION_STORAGE_KEY)) throw new Error('sessionStorage was not cleared');
+if (diskUiState.collab_guest_sessions && diskUiState.collab_guest_sessions['file:///g:/科研/djt']) {{
+  throw new Error('W1 disk guest session was not cleared: ' + JSON.stringify(diskUiState));
+}}
+if (!diffPdfBanner.classList.removed.includes('open') || diffPdfState !== null) {{
+  throw new Error('diffPdfState/banner not reset cleanly');
+}}
+if (authorEditsResetCount !== 1) throw new Error('resetAuthorEditsForPaperSwitch not called');
+
+// (e) Switch W1 -> W3 (NO compiled PDF): clears viewerInner (preserving #viewer children), opens emptyGuide;
+//     THEN switch W3 -> W2 (has PDF): MUST NOT stay stuck on emptyGuide (Findings 1 & 6)!
+projectPickerState.workspaceUris = ['file:///g:/科研/djt'];
+collabState.remoteRpcUrl = 'http://10.12.46.47:8790/r/main_icml2027/rpc';
+collabState.connected = true;
+collabState.joinedWsKey = 'file:///g:/科研/djt';
+viewerInner.textContent = 'remote-svg-pages';
+zhList.textContent = 'remote-zh';
+currentMeta = {{ file: 'main_icml2027.pdf' }};
+await handleWorkspaceUrisChanged(['file:///proj/empty_proj'], false);
+if (collabState.remoteRpcUrl || collabState.connected) {{
+  throw new Error('Switching to empty workspace failed to exit remote collab');
+}}
+if (viewerInner.textContent !== '' || zhList.textContent !== '' || currentMeta !== null) {{
+  throw new Error('Remote paper DOM/state was not cleared for empty workspace');
+}}
+if (viewer.children.length !== 2 || viewer.children[0] !== diffPdfBanner || viewer.children[1] !== viewerInner) {{
+  throw new Error('#viewer children (#diffPdfBanner/#viewerInner) must remain intact');
+}}
+if (emptyGuides.length !== 1 || !emptyGuides[0].includes('empty_proj') || !emptyGuideOpen) {{
+  throw new Error('Empty guide not shown for empty workspace: ' + JSON.stringify(emptyGuides));
+}}
+selectedPapers.length = 0;
+await handleWorkspaceUrisChanged(['file:///proj/exp_KV'], false);
+if (selectedPapers.length !== 1 || selectedPapers[0].pdf_path !== '/proj/exp_KV/paper/exp_kv.pdf') {{
+  throw new Error('Stuck on emptyGuide when switching W3 (no PDF) -> W2 (has PDF): ' + JSON.stringify(selectedPapers));
+}}
+
+// (f) Boot race: non-remote handleWorkspaceUrisChanged must NOT call selectPaperViaMcp if remote collab installs mid-await (Finding 4)
+selectedPapers.length = 0;
+collabState.remoteRpcUrl = '';
+currentMeta = null;
+currentPdfPath = '';
+pauseNextCatalog = true;
+const bootHwsP = handleWorkspaceUrisChanged(['file:///g:/科研/djt'], true);
+await new Promise((r) => setTimeout(r, 10));
+collabState.remoteRpcUrl = 'http://10.12.46.47:8790/r/main_icml2027/rpc';
+releaseCatalog();
+await bootHwsP;
+if (selectedPapers.length !== 0) {{
+  throw new Error('Boot handleWorkspaceUrisChanged sent local path through newly installed remote proxy!');
+}}
+console.log('V114_PV_VM_OK');
+""",
+                encoding="utf-8",
+            )
+            r_pv = subprocess.run([node_bin, str(h_pv)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_pv.returncode, 0, f"v1.1.4 paper_viewer VM test failed:\n{r_pv.stdout}\n{r_pv.stderr}")
+            self.assertIn("V114_PV_VM_OK", r_pv.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

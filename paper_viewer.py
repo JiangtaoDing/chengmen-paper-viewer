@@ -10249,6 +10249,60 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    function canonicalizeCollabWsUri(raw) {
+      let s = String(raw || '').trim();
+      if (!s) return '';
+      if (/^file:\/\//i.test(s)) {
+        s = s.replace(/^file:\/\//i, '');
+        try { s = decodeURIComponent(s); } catch (_) {}
+        s = s.replace(/\\/g, '/').replace(/\/+$/, '');
+        if (/^\/[a-zA-Z]:(?:\/|$)/.test(s)) s = s.slice(1);
+        return 'file:///' + s.replace(/^\/+/, '').toLowerCase();
+      }
+      try { s = decodeURIComponent(s); } catch (_) {}
+      return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    }
+
+    function normalizeCollabWsKey(uris) {
+      const list = Array.isArray(uris)
+        ? uris
+        : (typeof uris === 'string' && uris.trim() && uris.trim().toLowerCase() !== 'default' ? uris.split('|') : []);
+      const clean = list.map(u => canonicalizeCollabWsUri(u)).filter(Boolean).sort();
+      return clean.length ? clean.join('|') : 'default';
+    }
+
+    async function ensureWorkspaceUrisSeeded(timeoutMs = 350) {
+      if (projectPickerState.workspaceUris.length) {
+        return projectPickerState.workspaceUris;
+      }
+      if (MCP_BRIDGE && typeof MCP_BRIDGE.getWorkspaceUris === 'function') {
+        const cached = MCP_BRIDGE.getWorkspaceUris();
+        if (Array.isArray(cached) && cached.length) {
+          const clean = cached.filter(u => typeof u === 'string' && u.trim());
+          if (clean.length) {
+            projectPickerState.workspaceUris = clean;
+            return clean;
+          }
+        }
+      }
+      if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
+        try {
+          const wsList = await Promise.race([
+            window.sidecar.getWorkspaceUris(),
+            new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+          ]);
+          if (Array.isArray(wsList) && wsList.length) {
+            const clean = wsList.filter(u => typeof u === 'string' && u.trim());
+            if (clean.length && !projectPickerState.workspaceUris.length) {
+              projectPickerState.workspaceUris = clean;
+              return clean;
+            }
+          }
+        } catch (_) {}
+      }
+      return projectPickerState.workspaceUris;
+    }
+
     function renderProjectRootsBar() {
       if (!projectRootsChips) return;
       projectRootsChips.textContent = '';
@@ -10404,10 +10458,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         card.appendChild(rel);
 
         card.addEventListener('click', () => {
-          if (typeof collabState !== 'undefined' && collabState.remoteRpcUrl) {
-            if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true);
-            if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
-            if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta();
+          if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
+            if (typeof leaveRemoteCollabForLocalSwitch === 'function') {
+              leaveRemoteCollabForLocalSwitch({ clearSaved: true, resetPaperState: true });
+            } else {
+              if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+              if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
+              if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+            }
           }
           projectPickerState.activeProjectName = selected.name;
           projectPickerState.activeProjectRoot = selected.root;
@@ -10428,6 +10486,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       projectPickerState.loading = true;
       if (!silent) renderProjectPickerLists();
       try {
+        const inRemote = Boolean(typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl);
         const res = await MCP_BRIDGE.callTool(
           'app_list_projects',
           {
@@ -10435,13 +10494,14 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             add_root: addRoot || undefined,
             remove_root: removeRoot || undefined,
             include_all_pdfs: Boolean(projectPickerState.includeAllPdfs),
-            current_pdf: currentPdfPath || undefined,
+            current_pdf: inRemote ? undefined : (currentPdfPath || undefined),
           },
           9,
         );
         if (res && res.ok) {
           projectPickerState.catalog = res;
-          if (res.active_project_name) {
+          const stillRemote = Boolean(typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl);
+          if (res.active_project_name && !stillRemote) {
             projectPickerState.activeProjectName = res.active_project_name;
             projectPickerState.activeProjectRoot = res.active_project_root || '';
             updateProjectSwitchBtnLabel();
@@ -10457,20 +10517,101 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
+    let wsSwitchSeq = 0;
+
     async function handleWorkspaceUrisChanged(uris, isInitial = false) {
       const clean = Array.isArray(uris) ? uris.filter(u => typeof u === 'string' && u.trim()) : [];
+      const prevWsKey = normalizeCollabWsKey(projectPickerState.workspaceUris);
       projectPickerState.workspaceUris = clean;
       if (!clean.length || !IS_MCP_APP || !MCP_BRIDGE) return;
       const wsKey = clean.join('|');
+      const nextCollabWsKey = normalizeCollabWsKey(clean);
+      const seq = ++wsSwitchSeq;
+
+      const inRemote = Boolean(typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl);
+      if (inRemote) {
+        const joinedKey = normalizeCollabWsKey(collabState.joinedWsKey || prevWsKey || 'default');
+        const isDifferentWs = Boolean(
+          nextCollabWsKey !== 'default'
+          && nextCollabWsKey !== joinedKey
+          && (joinedKey !== 'default' || !isInitial)
+        );
+        if (!isDifferentWs) {
+          if ((!collabState.joinedWsKey || collabState.joinedWsKey === 'default') && nextCollabWsKey !== 'default') {
+            collabState.joinedWsKey = nextCollabWsKey;
+          }
+          return;
+        }
+        if (!projectPickerState.autoSwitchByWorkspace) return;
+        if (texDirty) {
+          showToast('当前协同源码有未保存修改，请先保存或断开协同再切换工作区');
+          return;
+        }
+        if (typeof leaveRemoteCollabForLocalSwitch === 'function') {
+          leaveRemoteCollabForLocalSwitch({ clearSaved: true, resetPaperState: true, oldWsKey: joinedKey });
+        }
+        const catalog = await loadProjectCatalog({ silent: true });
+        if (seq !== wsSwitchSeq) return;
+        if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) return;
+        const wsProj = catalog && catalog.ok
+          ? (catalog.projects || []).find(p => p.is_current_workspace)
+          : null;
+        const rec = catalog && catalog.ok ? catalog.recommended_paper : null;
+        if (wsProj) {
+          projectPickerState.activeProjectName = wsProj.name || '';
+          projectPickerState.activeProjectRoot = wsProj.root || '';
+          updateProjectSwitchBtnLabel();
+        }
+        if (rec && rec.pdf_path) {
+          projectPickerState.lastAutoSwitchedWsKey = wsKey;
+          await selectPaperViaMcp({
+            pdf_path: rec.pdf_path,
+            paper_dir: rec.paper_dir || undefined,
+            zh_path: rec.zh_path || undefined,
+            workspace_uris: clean,
+          });
+          if (seq !== wsSwitchSeq) return;
+          showToast(`📁 已切换工作区至「${wsProj ? wsProj.name : '新项目'}」，已退出原协同房间并加载 ${rec.file}`);
+        } else {
+          // Clear #viewerInner (NEVER #viewer, which owns #diffPdfBanner and #viewerInner!)
+          if (typeof viewerInner !== 'undefined' && viewerInner) viewerInner.textContent = '';
+          if (typeof zhList !== 'undefined' && zhList) zhList.textContent = '';
+          if (typeof fileSelect !== 'undefined' && fileSelect) fileSelect.textContent = '';
+          if (typeof pageCountEl !== 'undefined' && pageCountEl) pageCountEl.textContent = '0';
+          if (typeof pageInput !== 'undefined' && pageInput) { pageInput.value = '1'; pageInput.max = 1; }
+          if (typeof texTextarea !== 'undefined' && texTextarea) texTextarea.value = '';
+          if (typeof guidePdfInput !== 'undefined' && guidePdfInput) guidePdfInput.value = '';
+          if (typeof guideZhInput !== 'undefined' && guideZhInput) guideZhInput.value = '';
+          projectPickerState.lastAutoSwitchedWsKey = wsKey;
+          const projLabel = wsProj && wsProj.name ? `「${wsProj.name}」` : '新工作区';
+          showEmptyGuide(`已切换至${projLabel}并退出原协同房间；该目录暂未发现已编译 PDF，请在下方选择论文或编译后刷新。`);
+          showToast(`📁 已切换工作区至${projLabel}，已退出原协同房间`);
+        }
+        return;
+      }
+
       const catalog = await loadProjectCatalog({ silent: true });
+      if (seq !== wsSwitchSeq) return;
+      if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) return;
       if (!catalog || !catalog.ok) return;
       const wsProj = (catalog.projects || []).find(p => p.is_current_workspace);
       const rec = catalog.recommended_paper;
       if (!projectPickerState.autoSwitchByWorkspace) return;
-      if (emptyGuide && emptyGuide.classList.contains('open')) return;
-      if (typeof collabState !== 'undefined' && collabState.remoteRpcUrl) return;
+      const pickerOpen = Boolean(emptyGuide && emptyGuide.classList.contains('open'));
+      if (pickerOpen && currentMeta) return;
       if (texDirty) return;
-      if (!rec || !rec.pdf_path) return;
+      if (!rec || !rec.pdf_path) {
+        if (pickerOpen && !currentMeta) {
+          projectPickerState.lastAutoSwitchedWsKey = wsKey;
+          if (wsProj) {
+            projectPickerState.activeProjectName = wsProj.name || '';
+            projectPickerState.activeProjectRoot = wsProj.root || '';
+            updateProjectSwitchBtnLabel();
+          }
+          if (typeof renderProjectPickerLists === 'function') renderProjectPickerLists();
+        }
+        return;
+      }
       if (wsProj && wsProj.is_active) {
         projectPickerState.lastAutoSwitchedWsKey = wsKey;
         return;
@@ -10480,6 +10621,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         projectPickerState.lastAutoSwitchedWsKey = wsKey;
         return;
       }
+      if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) return;
       projectPickerState.lastAutoSwitchedWsKey = wsKey;
       await selectPaperViaMcp({
         pdf_path: rec.pdf_path,
@@ -10487,6 +10629,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         zh_path: rec.zh_path || undefined,
         workspace_uris: clean,
       });
+      if (seq !== wsSwitchSeq) return;
       if (wsProj) {
         showToast(`📁 已随工作区自动切换至「${wsProj.name}」的 ${rec.file}`);
       }
@@ -10513,9 +10656,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         btn.appendChild(pth);
         btn.onclick = () => {
           if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
-            if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
-            if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
-            if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+            if (typeof leaveRemoteCollabForLocalSwitch === 'function') {
+              leaveRemoteCollabForLocalSwitch({ clearSaved: true, resetPaperState: true });
+            } else {
+              if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+              if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
+              if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+            }
           }
           selectPaperViaMcp({
             pdf_path: rp.pdf_path || undefined,
@@ -10573,6 +10720,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     async function applyOpenPaperPayload(sc) {
       if (!sc || typeof sc !== 'object') return;
       const payloadSeq = ++openPayloadSeq;
+      let exitedRemoteCollab = false;
+      if (sc._explicitLocalOpen && typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
+        if (typeof leaveRemoteCollabForLocalSwitch === 'function') {
+          exitedRemoteCollab = leaveRemoteCollabForLocalSwitch({ clearSaved: true, resetPaperState: false });
+        } else {
+          if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+          if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
+          if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+          exitedRemoteCollab = true;
+        }
+        if (exitedRemoteCollab) {
+          showToast('📄 已切换至本地论文，已退出原协同房间');
+        }
+      }
       if (Array.isArray(sc.recent_papers)) {
         recentPapers = sc.recent_papers;
       }
@@ -10586,16 +10747,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       const incomingPdfPath = sc.pdf_path || sc.meta?.pdf_path || '';
       const incomingFile = sc.file || sc.meta?.file || '';
-      const switchedPdf = !currentMeta
+      const switchedPdf = exitedRemoteCollab
+        || !currentMeta
         || (Boolean(incomingPdfPath) && incomingPdfPath !== currentPdfPath)
         || (Boolean(incomingFile) && incomingFile !== currentFile);
       if (sc.has_paper === false) {
         showEmptyGuide(sc.note || '');
         return;
       }
-      // Never slam the project picker closed on a background poll or same-PDF sync!
+      // Never slam the project picker closed on a background poll while browsing with an active paper!
       const pickerOpen = Boolean(emptyGuide && emptyGuide.classList.contains('open'));
-      if (!(sc._fromBackgroundSync && pickerOpen) && !(pickerOpen && !switchedPdf && currentMeta)) {
+      if (!(sc._fromBackgroundSync && pickerOpen && currentMeta && !sc._explicitLocalOpen) && !(pickerOpen && !switchedPdf && currentMeta)) {
         hideEmptyGuide();
       }
       const nextZhPath = typeof sc.zh_path === 'string'
@@ -17574,12 +17736,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (ev.key === 'Enter') { ev.preventDefault(); doAddRoot(); }
       });
     }
-    if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
+    if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.onWorkspaceChange === 'function') {
+      MCP_BRIDGE.onWorkspaceChange((uris, isInitial) => {
+        handleWorkspaceUrisChanged(uris, Boolean(isInitial));
+      });
+    } else if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
       let firstWs = true;
       window.sidecar.onWorkspaceChange((uris) => {
         handleWorkspaceUrisChanged(uris, firstWs);
         firstWs = false;
       });
+    }
+    if (IS_MCP_APP) {
+      ensureWorkspaceUrisSeeded(350);
     }
     if (guideCloseBtn) {
       guideCloseBtn.onclick = () => hideEmptyGuide();
@@ -17600,9 +17769,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
         if (zhRaw) args.zh_path = zhRaw;
         if (typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
-          if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
-          if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
-          if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+          if (typeof leaveRemoteCollabForLocalSwitch === 'function') {
+            leaveRemoteCollabForLocalSwitch({ clearSaved: true, resetPaperState: true });
+          } else {
+            if (typeof uninstallRemoteRoomRpcProxy === 'function') uninstallRemoteRoomRpcProxy();
+            if (typeof disconnectCollabRoom === 'function') disconnectCollabRoom(true, { reloadIfDraft: false });
+            if (typeof clearCollabSessionMeta === 'function') clearCollabSessionMeta({ isHost: false });
+          }
         }
         selectPaperViaMcp(args);
       };
@@ -19043,7 +19216,6 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       (typeof texDirty !== 'undefined' && texDirty)
       || (typeof diffPdfState !== 'undefined' && diffPdfState && diffPdfState.active)
       || (typeof projectPickerState !== 'undefined' && projectPickerState && projectPickerState.autoSwitchByWorkspace === false)
-      || (typeof collabState !== 'undefined' && collabState && collabState.connected && Boolean(collabState.remoteRpcUrl))
     );
 
     applyLayoutState(false);
@@ -19216,6 +19388,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       sessionHeartbeatTimer: null,
       connectEpoch: 0,
       roomSessionSeq: 0,
+      joinedWsKey: '',
     };
 
     function getOrCreateCollabId(storageKind, key, prefix) {
@@ -19404,6 +19577,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     const COLLAB_HOST_AUTO_RESTART_TTL_MS = 15 * 60 * 1000;
     let collabHostSessionsCache = {};
     let collabGuestSessionsCache = {};
+    let collabGuestSessionsHydrated = false;
+    let collabGuestSessionMutationSeq = 0;
 
     function normCollabPdfKey(p) {
       return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -19413,8 +19588,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const uris = (projectPickerState && Array.isArray(projectPickerState.workspaceUris))
         ? projectPickerState.workspaceUris
         : [];
-      if (!uris.length) return 'default';
-      return uris.map(u => String(u || '').trim().toLowerCase()).filter(Boolean).sort().join('|') || 'default';
+      return normalizeCollabWsKey(uris);
     }
 
     function isPersistentSidecarEnv() {
@@ -19424,6 +19598,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function saveCollabSessionMeta(meta) {
       if (!meta || typeof meta !== 'object' || !meta.token) return;
       const pdfP = String(meta.pdfPath || currentPdfPath || '');
+      const wsKey = normalizeCollabWsKey(
+        meta.wsKey
+        || (typeof collabState !== 'undefined' && collabState && collabState.joinedWsKey)
+        || currentCollabWsKey()
+        || 'default'
+      );
       const payload = {
         isHost: Boolean(meta.isHost),
         roomId: String(meta.roomId || ''),
@@ -19434,6 +19614,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         rpcUrl: String(meta.rpcUrl || ''),
         port: Number(meta.port) || 8790,
         pdfPath: pdfP,
+        wsKey,
         user: String(meta.user || collabState.user || 'Collaborator'),
         savedAt: Date.now(),
       };
@@ -19451,8 +19632,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             ui_state: { collab_host_sessions: collabHostSessionsCache },
           }, 2).catch(() => {});
         } else if (!payload.isHost) {
-          const wk = currentCollabWsKey();
-          collabGuestSessionsCache = { ...collabGuestSessionsCache, [wk]: payload };
+          collabGuestSessionMutationSeq += 1;
+          collabGuestSessionsCache = { ...collabGuestSessionsCache, [wsKey]: payload };
           MCP_BRIDGE.callTool('app_save_state', {
             ui_state: { collab_guest_sessions: collabGuestSessionsCache },
           }, 2).catch(() => {});
@@ -19481,12 +19662,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     async function loadCollabSessionMetaAsync(forPdfPath = '') {
+      if (IS_MCP_APP && typeof ensureWorkspaceUrisSeeded === 'function') {
+        await ensureWorkspaceUrisSeeded(350);
+      }
       const localMeta = loadCollabSessionMetaLocal();
       const targetPdfKey = normCollabPdfKey(forPdfPath || currentPdfPath || '');
       const wsKey = currentCollabWsKey();
       let diskHost = null;
       let diskGuest = null;
       if (IS_MCP_APP && isPersistentSidecarEnv() && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+        const loadMutSeq = collabGuestSessionMutationSeq;
         try {
           const st = await MCP_BRIDGE.callTool('app_get_state', {}, 4);
           const ui = (st && st.ui_state && typeof st.ui_state === 'object') ? st.ui_state : {};
@@ -19496,10 +19681,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               diskHost = collabHostSessionsCache[targetPdfKey];
             }
           }
-          if (ui.collab_guest_sessions && typeof ui.collab_guest_sessions === 'object') {
-            collabGuestSessionsCache = { ...ui.collab_guest_sessions };
-            if (collabGuestSessionsCache[wsKey]) {
-              diskGuest = collabGuestSessionsCache[wsKey];
+          if (loadMutSeq === collabGuestSessionMutationSeq) {
+            if (ui.collab_guest_sessions && typeof ui.collab_guest_sessions === 'object') {
+              collabGuestSessionsCache = { ...ui.collab_guest_sessions };
+            }
+            collabGuestSessionsHydrated = true;
+          }
+          if (collabGuestSessionsCache[wsKey]) {
+            diskGuest = collabGuestSessionsCache[wsKey];
+          } else {
+            for (const [k, v] of Object.entries(collabGuestSessionsCache)) {
+              if (v && v.token && normalizeCollabWsKey(k) === wsKey) {
+                diskGuest = v;
+                break;
+              }
             }
           }
           // Backward compatibility: migrate legacy v0.8.2 single collab_session ONLY if its pdfPath matches this paper
@@ -19511,8 +19706,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           }
         } catch (_) {}
       }
-      // Prefer a matching guest session for this window/workspace first
-      if (localMeta && !localMeta.isHost) return localMeta;
+      // Prefer a matching guest session STRICTLY scoped to THIS window/workspace!
+      const localGuestRawWs = (localMeta && !localMeta.isHost && typeof localMeta.wsKey === 'string')
+        ? localMeta.wsKey.trim()
+        : '';
+      const localGuestWsKey = localGuestRawWs ? normalizeCollabWsKey(localGuestRawWs) : '';
+      const localGuestMatchesWs = Boolean(
+        localMeta
+        && !localMeta.isHost
+        && (
+          !IS_MCP_APP
+          || (localGuestWsKey ? (localGuestWsKey === wsKey) : (wsKey === 'default'))
+        )
+      );
+      if (localGuestMatchesWs) return localMeta;
       if (diskGuest && diskGuest.token) return diskGuest;
       // Only return a host session if it matches THIS window's current paper!
       if (localMeta && localMeta.isHost && (!targetPdfKey || normCollabPdfKey(localMeta.pdfPath) === targetPdfKey)) {
@@ -19528,6 +19735,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const clearHost = opts && opts.isHost !== undefined ? Boolean(opts.isHost) : null;
       const pdfKey = normCollabPdfKey((opts && opts.pdfPath) || currentPdfPath || '');
       const wsKey = currentCollabWsKey();
+      const guestKeysToDelete = new Set();
+      if (opts && opts.wsKey) {
+        const k = normalizeCollabWsKey(opts.wsKey);
+        if (k) guestKeysToDelete.add(k);
+      }
+      if (typeof collabState !== 'undefined' && collabState && collabState.joinedWsKey) {
+        const k = normalizeCollabWsKey(collabState.joinedWsKey);
+        if (k) guestKeysToDelete.add(k);
+      }
+      if (wsKey) guestKeysToDelete.add(wsKey);
+      guestKeysToDelete.add('default');
       try {
         window.sessionStorage.removeItem(COLLAB_SESSION_STORAGE_KEY);
       } catch (_) {}
@@ -19547,11 +19765,40 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           }
         }
         if (clearHost === false || clearHost === null) {
-          if (collabGuestSessionsCache[wsKey]) {
-            const nextG = { ...collabGuestSessionsCache };
-            delete nextG[wsKey];
+          const mutSeq = ++collabGuestSessionMutationSeq;
+          const nextG = { ...collabGuestSessionsCache };
+          let removedAny = false;
+          for (const existingKey of Object.keys(nextG)) {
+            if (guestKeysToDelete.has(existingKey) || guestKeysToDelete.has(normalizeCollabWsKey(existingKey))) {
+              delete nextG[existingKey];
+              removedAny = true;
+            }
+          }
+          if (removedAny) {
             collabGuestSessionsCache = nextG;
             patch.collab_guest_sessions = nextG;
+          } else if (!collabGuestSessionsHydrated) {
+            MCP_BRIDGE.callTool('app_get_state', {}, 2).then((st) => {
+              if (mutSeq !== collabGuestSessionMutationSeq) return;
+              const ui = (st && st.ui_state && typeof st.ui_state === 'object') ? st.ui_state : {};
+              const diskMap = (ui.collab_guest_sessions && typeof ui.collab_guest_sessions === 'object')
+                ? { ...ui.collab_guest_sessions }
+                : {};
+              let diskChanged = false;
+              for (const existingKey of Object.keys(diskMap)) {
+                if (guestKeysToDelete.has(existingKey) || guestKeysToDelete.has(normalizeCollabWsKey(existingKey))) {
+                  delete diskMap[existingKey];
+                  diskChanged = true;
+                }
+              }
+              collabGuestSessionsCache = diskMap;
+              collabGuestSessionsHydrated = true;
+              if (diskChanged) {
+                MCP_BRIDGE.callTool('app_save_state', {
+                  ui_state: { collab_guest_sessions: diskMap },
+                }, 2).catch(() => {});
+              }
+            }).catch(() => {});
           }
         }
         MCP_BRIDGE.callTool('app_save_state', { ui_state: patch }, 2).catch(() => {});
@@ -21021,23 +21268,20 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const wasRemote = Boolean(collabState.remoteRpcUrl);
       const prevPdf = (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.pdfPath) || currentPdfPath || '';
       if (wasRemote) {
-        uninstallRemoteRoomRpcProxy();
-        if (diffPdfState && diffPdfState.active) {
-          diffPdfState = null;
-          if (diffPdfBanner) diffPdfBanner.classList.remove('open');
-          if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
-          if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
-          if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
+        leaveRemoteCollabForLocalSwitch({
+          clearSaved: true,
+          resetPaperState: true,
+          oldWsKey: collabState.joinedWsKey || currentCollabWsKey(),
+        });
+      } else {
+        if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
+          exitDiffPdfMode();
         }
-      } else if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
-        exitDiffPdfMode();
+        disconnectCollabRoom(true, { reloadIfDraft: true });
+        clearCollabSessionMeta({ isHost: true, pdfPath: prevPdf });
       }
-      disconnectCollabRoom(true, { reloadIfDraft: !wasRemote });
-      clearCollabSessionMeta({ isHost: !wasRemote, pdfPath: prevPdf });
       if (toastMsg) showToast(toastMsg);
       if (wasRemote && IS_MCP_APP && MCP_BRIDGE) {
-        if (collabPopover) collabPopover.classList.remove('open');
-        if (typeof resetAuthorEditsForPaperSwitch === 'function') resetAuthorEditsForPaperSwitch();
         try {
           const wsArgs = (projectPickerState && Array.isArray(projectPickerState.workspaceUris) && projectPickerState.workspaceUris.length)
             ? { workspace_uris: projectPickerState.workspaceUris }
@@ -21466,15 +21710,21 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       collabDisconnectBtn.onclick = async () => {
         const wasRemote = Boolean(collabState.remoteRpcUrl);
         const prevPdf = (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.pdfPath) || currentPdfPath || '';
-        if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
-          exitDiffPdfMode();
+        if (wasRemote) {
+          leaveRemoteCollabForLocalSwitch({
+            clearSaved: true,
+            resetPaperState: true,
+            oldWsKey: collabState.joinedWsKey || currentCollabWsKey(),
+          });
+        } else {
+          if (diffPdfState && diffPdfState.active && (diffPdfState.isUserBuild || diffPdfState.isDraftPreview)) {
+            exitDiffPdfMode();
+          }
+          uninstallRemoteRoomRpcProxy();
+          disconnectCollabRoom(true, { reloadIfDraft: true });
+          clearCollabSessionMeta({ isHost: true, pdfPath: prevPdf });
         }
-        uninstallRemoteRoomRpcProxy();
-        disconnectCollabRoom(true, { reloadIfDraft: !wasRemote });
-        clearCollabSessionMeta({ isHost: !wasRemote, pdfPath: prevPdf });
         if (wasRemote && IS_MCP_APP && MCP_BRIDGE) {
-          if (collabPopover) collabPopover.classList.remove('open');
-          if (typeof resetAuthorEditsForPaperSwitch === 'function') resetAuthorEditsForPaperSwitch();
           try {
             const wsArgs = (projectPickerState && Array.isArray(projectPickerState.workspaceUris) && projectPickerState.workspaceUris.length)
               ? { workspace_uris: projectPickerState.workspaceUris }
@@ -21519,6 +21769,66 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       collabState.remoteRpcUrl = '';
       if (typeof window !== 'undefined') window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__ = false;
+      if (MCP_BRIDGE && typeof MCP_BRIDGE.setRemoteCollabActive === 'function') {
+        MCP_BRIDGE.setRemoteCollabActive(false);
+      }
+    }
+
+    function leaveRemoteCollabForLocalSwitch({ clearSaved = true, resetPaperState = false, oldWsKey = '' } = {}) {
+      if (typeof collabState === 'undefined' || !collabState) return false;
+      if (!collabState.remoteRpcUrl) return false;
+      const prevJoinedWs = normalizeCollabWsKey(oldWsKey || collabState.joinedWsKey || currentCollabWsKey() || 'default');
+      // Uninstall remote RPC proxy FIRST so subsequent local MCP calls always target the local server.
+      uninstallRemoteRoomRpcProxy();
+      disconnectCollabRoom(true, { reloadIfDraft: false });
+      collabState.joinedWsKey = '';
+      _collabAutoRestoreDone = true;
+      if (collabPopover) collabPopover.classList.remove('open');
+      try {
+        window.sessionStorage.removeItem(COLLAB_SESSION_STORAGE_KEY);
+      } catch (_) {}
+      if (clearSaved) {
+        clearCollabSessionMeta({ isHost: false, wsKey: prevJoinedWs });
+      }
+      if (diffPdfState && diffPdfState.active) {
+        diffPdfState = null;
+        if (diffPdfBanner) diffPdfBanner.classList.remove('open');
+        if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
+        if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
+        if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
+      }
+      if (typeof resetAuthorEditsForPaperSwitch === 'function') {
+        resetAuthorEditsForPaperSwitch();
+      }
+      if (resetPaperState) {
+        fileSwitchEpoch += 1;
+        if (metaAbortCtrl) metaAbortCtrl.abort();
+        if (zhAbortCtrl) zhAbortCtrl.abort();
+        if (textAbortCtrl) textAbortCtrl.abort();
+        currentPdfPath = '';
+        currentPaperDir = '';
+        currentZhPath = '';
+        currentTexPath = '';
+        currentTexUri = '';
+        currentFile = '';
+        currentMeta = null;
+        currentZh = null;
+        currentTex = null;
+        texDirty = false;
+        texConflictPending = false;
+        if (typeof viewerInner !== 'undefined' && viewerInner) viewerInner.textContent = '';
+        if (typeof zhList !== 'undefined' && zhList) zhList.textContent = '';
+        if (typeof fileSelect !== 'undefined' && fileSelect) fileSelect.textContent = '';
+        if (typeof pageCountEl !== 'undefined' && pageCountEl) pageCountEl.textContent = '0';
+        if (typeof pageInput !== 'undefined' && pageInput) { pageInput.value = '1'; pageInput.max = 1; }
+        if (typeof texTextarea !== 'undefined' && texTextarea) texTextarea.value = '';
+        if (typeof guidePdfInput !== 'undefined' && guidePdfInput) guidePdfInput.value = '';
+        if (typeof guideZhInput !== 'undefined' && guideZhInput) guideZhInput.value = '';
+        projectPickerState.activeProjectName = '';
+        projectPickerState.activeProjectRoot = '';
+        updateProjectSwitchBtnLabel();
+      }
+      return true;
     }
 
     function installRemoteRoomRpcProxy(rpcUrl, token) {
@@ -21528,6 +21838,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       collabState.remoteRpcUrl = rpcUrl;
       if (typeof window !== 'undefined') window.__CHENGMEN_REMOTE_COLLAB_ACTIVE__ = true;
+      if (MCP_BRIDGE && typeof MCP_BRIDGE.setRemoteCollabActive === 'function') {
+        MCP_BRIDGE.setRemoteCollabActive(true);
+      }
       MCP_BRIDGE.callTool = async (name, args = {}, priorityOrOpts = 0) => {
         const tname = String(name || '');
         if (_LOCAL_ONLY_TOOLS.has(tname)) {
@@ -21615,6 +21928,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         const wsUrl = `${wsProto}//${parsed.host}/r/${encodeURIComponent(rid)}/ws`;
         const apiBase = `${parsed.origin}/r/${encodeURIComponent(rid)}/api`;
 
+        await ensureWorkspaceUrisSeeded(350);
+        const joinedWs = currentCollabWsKey();
+        collabState.joinedWsKey = joinedWs;
+
         // Route all paper reading/editing/compile tools to the host's room so zero git clone is needed!
         installRemoteRoomRpcProxy(rpcUrl, tok);
         connectCollabRoom({
@@ -21625,9 +21942,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           apiBase,
           user: collabState.user,
         });
+        const joinSeq = collabState.roomSessionSeq;
         showToast('正在从房主加载论文 PDF 与中文对照...');
         try {
           const sc = await MCP_BRIDGE.callTool('open_paper', {}, 10);
+          if (collabState.roomSessionSeq !== joinSeq || collabState.remoteRpcUrl !== rpcUrl) {
+            return;
+          }
           if (sc) {
             applyOpenPaperPayload(sc);
             const guestMeta = {
@@ -21638,11 +21959,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               wsUrl,
               apiBase,
               rpcUrl,
+              wsKey: joinedWs,
               user: collabState.user,
             };
             saveCollabSessionMeta(guestMeta);
             startCollabSessionHeartbeat(() => ({
               ...guestMeta,
+              wsKey: collabState.joinedWsKey || joinedWs,
               roomTitle: collabState.roomTitle || guestMeta.roomTitle,
               user: collabState.user,
             }));
@@ -21650,8 +21973,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             showToast(`✅ 已接入房间 ${rid}，论文与中文对照已自动加载！`);
           }
         } catch (err) {
+          if (collabState.roomSessionSeq !== joinSeq || collabState.remoteRpcUrl !== rpcUrl) {
+            return;
+          }
           uninstallRemoteRoomRpcProxy();
-          disconnectCollabRoom(true);
+          disconnectCollabRoom(true, { reloadIfDraft: false });
+          collabState.joinedWsKey = '';
           const rawMsg = String((err && err.message) || err || '');
           const low = rawMsg.toLowerCase();
           if (low.includes('403') || low.includes('forbidden') || low.includes('invalid or missing room token')) {
@@ -22124,7 +22451,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       _collabAutoRestoreInFlight = true;
       try {
         const saved = await loadCollabSessionMetaAsync(currentPdfPath);
-        if (collabState.connected || collabState.connecting) {
+        if (collabState.connected || collabState.connecting || _collabAutoRestoreDone) {
           _collabAutoRestoreDone = true;
           return;
         }
@@ -22132,13 +22459,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         // 1. Guest mode (strictly scoped to THIS window/workspace)
         if (saved && !saved.isHost && IS_MCP_APP && MCP_BRIDGE && saved.rpcUrl && saved.token && saved.wsUrl && saved.apiBase) {
           _collabAutoRestoreDone = true;
+          const joinedWs = normalizeCollabWsKey(saved.wsKey || currentCollabWsKey() || 'default');
+          collabState.joinedWsKey = joinedWs;
           if (saved.user) {
             collabState.user = String(saved.user).slice(0, 40);
             safeStorageSet('chengmen_collab_nick', collabState.user);
             if (collabNickInput) collabNickInput.value = collabState.user;
             if (collabJoinNickInput) collabJoinNickInput.value = collabState.user;
           }
-          installRemoteRoomRpcProxy(saved.rpcUrl, saved.token);
+          const restoreRpcUrl = saved.rpcUrl;
+          installRemoteRoomRpcProxy(restoreRpcUrl, saved.token);
           connectCollabRoom({
             roomId: saved.roomId || '',
             roomTitle: saved.roomTitle || saved.roomId || '',
@@ -22147,23 +22477,29 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             apiBase: saved.apiBase,
             user: collabState.user,
           });
+          const restoreSeq = collabState.roomSessionSeq;
           startCollabSessionHeartbeat(() => ({
             ...saved,
+            wsKey: collabState.joinedWsKey || joinedWs,
             roomTitle: collabState.roomTitle || saved.roomTitle,
             user: collabState.user,
           }));
           try {
             const sc = await MCP_BRIDGE.callTool('open_paper', {}, 10);
+            if (collabState.roomSessionSeq !== restoreSeq || collabState.remoteRpcUrl !== restoreRpcUrl) {
+              return;
+            }
             if (sc) {
               applyOpenPaperPayload(sc);
               showToast(`🔄 已自动恢复协同房间 ${saved.roomId || ''}`);
             }
           } catch (err) {
+            if (collabState.roomSessionSeq !== restoreSeq || collabState.remoteRpcUrl !== restoreRpcUrl) {
+              return;
+            }
             const emsg = String(err?.message || err || '');
             if (emsg.includes('403') || emsg.toLowerCase().includes('forbidden') || emsg.toLowerCase().includes('invalid or missing room token')) {
-              uninstallRemoteRoomRpcProxy();
-              disconnectCollabRoom(true);
-              clearCollabSessionMeta({ isHost: false });
+              leaveRemoteCollabForLocalSwitch({ clearSaved: true, resetPaperState: false, oldWsKey: joinedWs });
               showToast('协同房间令牌已失效，请重新粘贴邀请链接');
             } else {
               showToast('🔄 正在等待房主协同房间恢复并自动重连…');
