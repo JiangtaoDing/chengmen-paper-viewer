@@ -9020,8 +9020,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function _execCommandCopySync(text) {
+      let ta = null;
       try {
-        const ta = document.createElement('textarea');
+        ta = document.createElement('textarea');
         ta.value = String(text ?? '');
         ta.setAttribute('readonly', '');
         ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;';
@@ -9029,19 +9030,19 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         ta.focus({ preventScroll: true });
         ta.select();
         ta.setSelectionRange(0, ta.value.length);
-        const ok = document.execCommand('copy');
-        document.body.removeChild(ta);
-        return Boolean(ok);
+        return Boolean(document.execCommand('copy'));
       } catch (_) {
         return false;
+      } finally {
+        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
       }
     }
 
     async function copyTextToClipboard(text) {
       const str = String(text ?? '');
-      // 1. Inside Antigravity Sidecar / MCP App iframe, browser clipboard APIs are often blocked
-      //    by iframe Permissions Policy, so write directly via the local app-only RPC tool first.
-      if (IS_MCP_APP && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+      // 1. Inside local Antigravity Sidecar iframe, browser clipboard APIs are often blocked
+      //    by iframe Permissions Policy, so write via the local-only app_copy_clipboard RPC first.
+      if (IS_MCP_APP && !_IS_REMOTE_GUEST_PAGE && MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
         try {
           const res = await MCP_BRIDGE.callTool('app_copy_clipboard', { text: str });
           if (res && res.ok) return true;
@@ -9063,7 +9064,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'X-Viewer-Token': SESSION_TOKEN || '',
+              'X-Viewer-Token': VIEWER_TOKEN || '',
             },
             body: JSON.stringify({ text: str }),
           });
@@ -21510,7 +21511,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     // to automatically load the host's PDF, Chinese companion, .tex tree & compile
     // directly inside the Sidecar with ZERO git clone!
     let _origLocalCallTool = null;
-    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_list_projects', 'app_updater']);
+    const _LOCAL_ONLY_TOOLS = new Set(['app_lan_room', 'app_collab_proxy', 'app_get_state', 'app_save_state', 'app_list_projects', 'app_updater', 'app_copy_clipboard']);
 
     function uninstallRemoteRoomRpcProxy() {
       if (MCP_BRIDGE && _origLocalCallTool) {
@@ -23739,83 +23740,102 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"error": "Internal server error while updating locks"})
 
 
+_CLIPBOARD_LOCK = threading.Lock()
+
+
 def copy_text_to_os_clipboard(text: str) -> dict:
     """Write UTF-8 text directly to the local OS clipboard (fallback for sandboxed iframes)."""
     if not isinstance(text, str):
         raise ValueError("'text' must be a string")
-    if len(text) > 512 * 1024:
+    if len(text.encode("utf-8")) > 512 * 1024:
         raise ValueError("Clipboard text exceeds 512 KB limit")
 
+    clean_text = text.replace("\x00", "")
+
     if sys.platform == "win32":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            CF_UNICODETEXT = 13
-            GMEM_MOVEABLE = 0x0002
-
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            user32.OpenClipboard.argtypes = [wintypes.HWND]
-            user32.OpenClipboard.restype = wintypes.BOOL
-            user32.EmptyClipboard.argtypes = []
-            user32.EmptyClipboard.restype = wintypes.BOOL
-            user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
-            user32.SetClipboardData.restype = wintypes.HANDLE
-            user32.CloseClipboard.argtypes = []
-            user32.CloseClipboard.restype = wintypes.BOOL
-            kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
-            kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
-            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
-            kernel32.GlobalLock.restype = wintypes.LPVOID
-            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
-            kernel32.GlobalUnlock.restype = wintypes.BOOL
-            kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
-            kernel32.GlobalFree.restype = wintypes.HGLOBAL
-
-            buf = text.encode("utf-16-le") + b"\x00\x00"
-            h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(buf))
-            if not h_mem:
-                raise OSError("GlobalAlloc failed")
-            ptr = kernel32.GlobalLock(h_mem)
-            if not ptr:
-                kernel32.GlobalFree(h_mem)
-                raise OSError("GlobalLock failed")
-            ctypes.memmove(ptr, buf, len(buf))
-            kernel32.GlobalUnlock(h_mem)
-
-            opened = False
-            for _ in range(5):
-                if user32.OpenClipboard(None):
-                    opened = True
-                    break
-                time.sleep(0.02)
-            if not opened:
-                kernel32.GlobalFree(h_mem)
-                raise OSError("OpenClipboard failed")
+        with _CLIPBOARD_LOCK:
             try:
-                user32.EmptyClipboard()
-                if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                import ctypes
+                from ctypes import wintypes
+
+                CF_UNICODETEXT = 13
+                GMEM_MOVEABLE = 0x0002
+
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                user32.OpenClipboard.argtypes = [wintypes.HWND]
+                user32.OpenClipboard.restype = wintypes.BOOL
+                user32.EmptyClipboard.argtypes = []
+                user32.EmptyClipboard.restype = wintypes.BOOL
+                user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+                user32.SetClipboardData.restype = wintypes.HANDLE
+                user32.CloseClipboard.argtypes = []
+                user32.CloseClipboard.restype = wintypes.BOOL
+                kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+                kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+                kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalLock.restype = wintypes.LPVOID
+                kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalUnlock.restype = wintypes.BOOL
+                kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+                buf = clean_text.encode("utf-16-le") + b"\x00\x00"
+                h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(buf))
+                if not h_mem:
+                    raise OSError("GlobalAlloc failed")
+                ptr = kernel32.GlobalLock(h_mem)
+                if not ptr:
                     kernel32.GlobalFree(h_mem)
-                    raise OSError("SetClipboardData failed")
-            finally:
-                user32.CloseClipboard()
-            return {"ok": True, "method": "win32"}
-        except Exception as exc:
-            try:
-                subprocess.run(
-                    ["clip.exe"],
-                    input=text.encode("utf-16-le"),
-                    check=True,
-                    timeout=5,
-                )
-                return {"ok": True, "method": "clip.exe"}
-            except Exception:
-                return {"ok": False, "error": f"Windows clipboard error: {exc}"}
+                    raise OSError("GlobalLock failed")
+                ctypes.memmove(ptr, buf, len(buf))
+                kernel32.GlobalUnlock(h_mem)
+
+                opened = False
+                for _ in range(5):
+                    if user32.OpenClipboard(None):
+                        opened = True
+                        break
+                    time.sleep(0.02)
+                if not opened:
+                    kernel32.GlobalFree(h_mem)
+                    raise OSError("OpenClipboard failed")
+                try:
+                    if not user32.EmptyClipboard():
+                        kernel32.GlobalFree(h_mem)
+                        raise OSError("EmptyClipboard failed")
+                    if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                        kernel32.GlobalFree(h_mem)
+                        raise OSError("SetClipboardData failed")
+                finally:
+                    user32.CloseClipboard()
+                return {"ok": True, "method": "win32"}
+            except Exception as exc:
+                try:
+                    subprocess.run(
+                        ["clip.exe"],
+                        input=b"\xff\xfe" + clean_text.encode("utf-16-le"),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        check=True,
+                        timeout=5,
+                    )
+                    return {"ok": True, "method": "clip.exe"}
+                except Exception:
+                    return {"ok": False, "error": f"Windows clipboard error: {exc}"}
 
     if sys.platform == "darwin":
         try:
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=5)
+            subprocess.run(
+                ["pbcopy"],
+                input=clean_text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                check=True,
+                timeout=5,
+            )
             return {"ok": True, "method": "pbcopy"}
         except Exception as exc:
             return {"ok": False, "error": f"macOS clipboard error: {exc}"}
@@ -23823,7 +23843,15 @@ def copy_text_to_os_clipboard(text: str) -> dict:
     for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
         if shutil.which(cmd[0]):
             try:
-                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
+                subprocess.run(
+                    cmd,
+                    input=clean_text.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    check=True,
+                    timeout=5,
+                )
                 return {"ok": True, "method": cmd[0]}
             except Exception:
                 continue

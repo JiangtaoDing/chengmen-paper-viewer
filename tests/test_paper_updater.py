@@ -1233,6 +1233,66 @@ console.log(JSON.stringify(out));
         self.assertRegex(sh_txt, r'"--host-mode",\s*"auto"')
         self.assertRegex(sync_txt, r'"--host-mode",\s*"auto"')
         self.assertIn("LASTEXITCODE", sync_txt)
+        self.assertIn('$LegacyDirs = @("mcp_app")', sync_txt)
+        self.assertIn("LegacyMcpDist", ps1_txt)
+        self.assertIn("legacy_mcp_dist", sh_txt)
+
+    def test_v113_upgrade_prunes_legacy_mcp_app_dist_with_and_without_manifest(self) -> None:
+        for with_rf in (True, False):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                installed = root / "installed"
+                src_new = root / "src_new"
+                dist_dir = root / "dist"
+                data_dir = root / "data"
+
+                _make_minimal_plugin_tree(
+                    installed,
+                    "1.1.2",
+                    extra_files={"mcp_app/dist/mcp_bridge.js": "// legacy bridge\n"},
+                )
+                if with_rf:
+                    (installed / "release_files.json").write_text(
+                        json.dumps({
+                            "version": "1.1.2",
+                            "files": [
+                                {"path": "plugin.json", "sha256": "0" * 64, "size": 10},
+                                {"path": "mcp_app/dist/mcp_bridge.js", "sha256": "1" * 64, "size": 17},
+                            ],
+                        }),
+                        encoding="utf-8",
+                    )
+                _make_minimal_plugin_tree(src_new, "1.1.3")
+                build_release.build_release(
+                    repo_root=src_new,
+                    out_dir=dist_dir,
+                    tag="v1.1.3",
+                    download_base_url="https://github.com/JiangtaoDing/chengmen-paper-viewer/releases/download/v1.1.3",
+                )
+                mf = json.loads((dist_dir / "manifest.json").read_text(encoding="utf-8"))
+                zip_bytes = (dist_dir / mf["asset"]["name"]).read_bytes()
+                zip_sha = mf["asset"]["sha256"]
+
+                upd = paper_updater.PaperUpdater(plugin_root=installed, data_dir=data_dir)
+                st = upd.load_state()
+                st["latest_manifest"] = mf
+                upd.save_state(st)
+
+                def _fake_dl(_url: str, dst: Path, **_kw):
+                    dst.write_bytes(zip_bytes)
+                    return len(zip_bytes), zip_sha
+
+                with mock.patch.object(paper_updater, "_download_to_file", side_effect=_fake_dl):
+                    ap = upd.apply_update()
+                self.assertTrue(ap["ok"], f"apply_update failed (with_rf={with_rf}): {ap}")
+                self.assertFalse((installed / "mcp_app" / "dist" / "mcp_bridge.js").exists())
+                self.assertFalse((installed / "mcp_app" / "dist").exists(), f"Empty mcp_app/dist/ not pruned (with_rf={with_rf})")
+                self.assertFalse((installed / "mcp_app").exists(), f"Empty mcp_app/ not pruned (with_rf={with_rf})")
+
+                # Rollback restores legacy mcp_app/dist/mcp_bridge.js cleanly
+                rb = upd.rollback_update(ap["backup_id"])
+                self.assertTrue(rb["ok"], f"rollback failed (with_rf={with_rf}): {rb}")
+                self.assertTrue((installed / "mcp_app" / "dist" / "mcp_bridge.js").is_file())
 
 
 if __name__ == "__main__":

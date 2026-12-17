@@ -5274,6 +5274,208 @@ console.log('V109_DEDUP_OK');
             ]
             self.assertEqual(exec_confirm, [], f"Forbidden executable window.confirm() found in {mode}: {exec_confirm}")
 
+    def test_v113_sidecar_bridge_runtime_and_clipboard_fallback(self) -> None:
+        import http.client
+        import http.server
+        from unittest import mock
+
+        # 1. Node-VM behavioral test of sidecars/paper_viewer/sidecar_bridge.js:
+        #    MAX_CONCURRENT_TOOL_CALLS=3, priority preemption, and top-level + nested stripUndefinedDeep
+        node_bin = shutil.which("node")
+        if node_bin:
+            sb_path = ROOT_DIR / "sidecars" / "paper_viewer" / "sidecar_bridge.js"
+            with tempfile.TemporaryDirectory() as td:
+                harness = Path(td) / "sidecar_bridge_harness.mjs"
+                harness.write_text(
+                    f"""
+import {{ readFileSync }} from 'node:fs';
+import vm from 'node:vm';
+
+const src = readFileSync({json.dumps(str(sb_path))}, 'utf-8');
+let inFlight = 0;
+let maxInFlight = 0;
+const startedOrder = [];
+const resolvers = [];
+const sentArgs = {{}};
+
+const sandbox = {{
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 0,
+  clearInterval: () => {{}},
+  Promise,
+  URL,
+  URLSearchParams,
+  AbortController,
+  DOMException,
+  window: {{
+    __CHENGMEN_RPC_TOKEN__: 'tok_v113',
+    __CHENGMEN_SKIP_BG_SYNC__: true,
+    location: {{ protocol: 'http:', origin: 'http://127.0.0.1:18788', href: 'http://127.0.0.1:18788/' }},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+  }},
+  document: {{ addEventListener() {{}}, visibilityState: 'visible' }},
+  fetch: (url, opts) => {{
+    if (String(url) !== '/_chengmen_rpc') {{
+      return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ ok: true }}) }});
+    }}
+    const body = JSON.parse(opts.body);
+    sentArgs[body.name] = body.arguments;
+    startedOrder.push(body.name);
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    return new Promise((resolveFetch) => {{
+      resolvers.push(() => {{
+        inFlight -= 1;
+        resolveFetch({{
+          ok: true,
+          status: 200,
+          json: async () => ({{ result: {{ structuredContent: {{ ok: true, name: body.name }} }} }}),
+        }});
+      }});
+    }});
+  }},
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(src, sandbox);
+const bridge = sandbox.window.__CHENGMEN_MCP_BRIDGE__;
+if (!bridge) throw new Error('sidecar_bridge did not expose __CHENGMEN_MCP_BRIDGE__');
+
+// Fire 3 low-priority calls (saturate MAX_CONCURRENT_TOOL_CALLS=3), then 1 low and 1 high-priority call
+const p1 = bridge.callTool('low_1', {{ keep: 'ok', drop: undefined }}, 0);
+const p2 = bridge.callTool('low_2', {{ nested: {{ a: 1, b: undefined }} }}, 0);
+const p3 = bridge.callTool('low_3', {{ x: 3 }}, 0);
+const p4 = bridge.callTool('low_4', {{ y: 4 }}, 0);
+const pHigh = bridge.callTool('high_urgent', {{ pdf_path: '/a.pdf', zh_path: undefined }}, 10);
+
+await new Promise((r) => setTimeout(r, 15));
+if (maxInFlight !== 3) throw new Error('Expected maxInFlight=3, got ' + maxInFlight);
+if (startedOrder.length !== 3) throw new Error('Expected 3 started, got ' + startedOrder.length);
+
+// Release first slot -> high_urgent MUST preempt low_4!
+resolvers.shift()();
+await new Promise((r) => setTimeout(r, 15));
+if (startedOrder[3] !== 'high_urgent') {{
+  throw new Error('Priority preemption failed: ' + JSON.stringify(startedOrder));
+}}
+while (resolvers.length) {{
+  resolvers.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+}}
+await Promise.all([p1, p2, p3, p4, pHigh]);
+if ('drop' in sentArgs.low_1 || sentArgs.low_1.keep !== 'ok') throw new Error('Top-level undefined not stripped');
+if ('b' in sentArgs.low_2.nested || sentArgs.low_2.nested.a !== 1) throw new Error('Nested undefined not stripped');
+if ('zh_path' in sentArgs.high_urgent) throw new Error('high_urgent undefined not stripped');
+console.log('SIDECAR_BRIDGE_VM_OK');
+""",
+                    encoding="utf-8",
+                )
+                r_vm = subprocess.run([node_bin, str(harness)], capture_output=True, text=True, timeout=20)
+                self.assertEqual(r_vm.returncode, 0, f"sidecar_bridge harness failed:\n{r_vm.stdout}\n{r_vm.stderr}")
+                self.assertIn("SIDECAR_BRIDGE_VM_OK", r_vm.stdout)
+
+        # 2. copy_text_to_os_clipboard safety: type validation, 512 KiB UTF-8 byte cap,
+        #    Windows clip.exe UTF-16-LE BOM + DEVNULL + CREATE_NO_WINDOW, and POSIX DEVNULL + close_fds
+        with self.assertRaises(ValueError):
+            paper_viewer.copy_text_to_os_clipboard(123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            paper_viewer.copy_text_to_os_clipboard("中" * (200 * 1024))  # 600 KiB UTF-8 > 512 KiB
+
+        with mock.patch.object(paper_viewer.sys, "platform", "linux"), \
+             mock.patch.object(paper_viewer.shutil, "which", side_effect=lambda c: "/usr/bin/xclip" if c == "xclip" else None), \
+             mock.patch.object(paper_viewer.subprocess, "run") as m_run:
+            res_lin = paper_viewer.copy_text_to_os_clipboard("hello\x00world")
+            self.assertEqual(res_lin, {"ok": True, "method": "xclip"})
+            m_run.assert_called_once()
+            _, kw = m_run.call_args
+            self.assertEqual(kw["input"], b"helloworld")
+            self.assertIs(kw["stdout"], subprocess.DEVNULL)
+            self.assertIs(kw["stderr"], subprocess.DEVNULL)
+            self.assertTrue(kw["close_fds"])
+
+        with mock.patch.object(paper_viewer.sys, "platform", "darwin"), \
+             mock.patch.object(paper_viewer.subprocess, "run") as m_mac:
+            res_mac = paper_viewer.copy_text_to_os_clipboard("测试")
+            self.assertEqual(res_mac, {"ok": True, "method": "pbcopy"})
+            _, kw = m_mac.call_args
+            self.assertIs(kw["stdout"], subprocess.DEVNULL)
+            self.assertIs(kw["stderr"], subprocess.DEVNULL)
+            self.assertTrue(kw["close_fds"])
+
+        # Windows clip.exe fallback MUST prepend UTF-16-LE BOM and silence stdout/stderr
+        fake_ctypes = mock.MagicMock()
+        fake_ctypes.windll.user32.OpenClipboard.return_value = 0
+        with mock.patch.object(paper_viewer.sys, "platform", "win32"), \
+             mock.patch.dict(sys.modules, {"ctypes": fake_ctypes, "ctypes.wintypes": mock.MagicMock()}), \
+             mock.patch.object(paper_viewer.subprocess, "run") as m_clip:
+            res_win = paper_viewer.copy_text_to_os_clipboard("Hi")
+            self.assertEqual(res_win, {"ok": True, "method": "clip.exe"})
+            _, kw = m_clip.call_args
+            self.assertTrue(kw["input"].startswith(b"\xff\xfe"))
+            self.assertEqual(kw["input"], b"\xff\xfe" + "Hi".encode("utf-16-le"))
+            self.assertIs(kw["stdout"], subprocess.DEVNULL)
+            self.assertIs(kw["stderr"], subprocess.DEVNULL)
+
+        # 3. Standalone HTTP POST /api/clipboard: CSRF token enforced, 400 on bad type/oversize, 200 on valid
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            pdf_p = pdir / "demo.pdf"
+            make_test_pdf(pdf_p)
+            orig_dir, orig_def, orig_tok = paper_viewer.PAPER_DIR, paper_viewer.DEFAULT_FILE, paper_viewer.SESSION_TOKEN
+            paper_viewer.PAPER_DIR = pdir
+            paper_viewer.DEFAULT_FILE = "demo.pdf"
+            paper_viewer.SESSION_TOKEN = "clip_tok_v113"
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), paper_viewer.ViewerHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def _post_clip(body: bytes, tok: str = "clip_tok_v113") -> tuple[int, dict]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/api/clipboard",
+                            body=body,
+                            headers={
+                                "Host": f"127.0.0.1:{port}",
+                                "Origin": f"http://127.0.0.1:{port}",
+                                "Content-Type": "application/json",
+                                "X-Viewer-Token": tok,
+                            },
+                        )
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                st_bad_tok, _ = _post_clip(b'{"text":"hi"}', tok="wrong")
+                self.assertEqual(st_bad_tok, 403)
+                st_bad_ty, _ = _post_clip(b'{"text":123}')
+                self.assertEqual(st_bad_ty, 400)
+                big_payload = json.dumps({"text": "a" * (513 * 1024)}).encode("utf-8")
+                st_big, _ = _post_clip(big_payload)
+                self.assertEqual(st_big, 400)
+                with mock.patch.object(paper_viewer, "copy_text_to_os_clipboard", return_value={"ok": True, "method": "mock"}) as m_http_clip:
+                    st_ok, j_ok = _post_clip(b'{"text":"P1-L2"}')
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(j_ok["ok"])
+                m_http_clip.assert_called_once_with("P1-L2")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                paper_viewer.PAPER_DIR, paper_viewer.DEFAULT_FILE, paper_viewer.SESSION_TOKEN = orig_dir, orig_def, orig_tok
+
+        # 4. Frontend JS guards: VIEWER_TOKEN used (never undefined SESSION_TOKEN), local-only clipboard routing
+        for mode in ("http", "mcp-app"):
+            html_out = paper_viewer.render_viewer_html(mode=mode)
+            self.assertNotIn("SESSION_TOKEN", html_out, f"Undefined JS identifier SESSION_TOKEN found in {mode}")
+            self.assertIn("'X-Viewer-Token': VIEWER_TOKEN || ''", html_out)
+            self.assertIn("'app_copy_clipboard'", html_out)
+            self.assertIn("IS_MCP_APP && !_IS_REMOTE_GUEST_PAGE && MCP_BRIDGE", html_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -203,7 +203,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 "app_list_files", "app_manage_file", "app_synctex", "app_git_sync",
                 "app_get_venue_refs", "app_save_venue_refs", "app_search_venue_refs", "app_download_venue_ref",
                 "app_comments", "app_git_history", "app_build_diff_pdf", "app_edits", "app_get_diff_page_svg", "app_lan_room", "app_collab_proxy",
-                "app_get_page_svg", "app_get_page_png", "app_get_text_layer",
+                "app_get_page_svg", "app_get_page_png", "app_get_text_layer", "app_copy_clipboard",
                 "app_update_locks", "app_get_state", "app_save_state", "app_updater",
             }
             self.assertEqual(set(tools.keys()), expected_names)
@@ -2362,6 +2362,47 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 with mcp_server._advisory_file_lock(lock_p, timeout=0.2, stale_sec=60.0):
                     pass
+
+    def test_v113_clipboard_rpc_and_unhashable_resource_uri(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv_app = mcp_server.ChengmenMcpServer(root / "data_app", host_mode="app")
+            srv_agent = mcp_server.ChengmenMcpServer(root / "data_agent", host_mode="auto")
+
+            # 1. app_copy_clipboard is exposed ONLY in --host-mode app and blocked in external auto/agent mode
+            with mock.patch.object(
+                mcp_server.paper_viewer,
+                "copy_text_to_os_clipboard",
+                return_value={"ok": True, "method": "mock"},
+            ) as m_copy:
+                ok_resp = srv_app.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "app_copy_clipboard", "arguments": {"text": "2.1-P1 (sec.tex:L10)"}},
+                })
+                self.assertFalse(ok_resp["result"].get("isError"))
+                self.assertEqual(ok_resp["result"]["structuredContent"], {"ok": True, "method": "mock"})
+                m_copy.assert_called_once_with("2.1-P1 (sec.tex:L10)")
+
+            blocked = srv_agent.handle_message({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "app_copy_clipboard", "arguments": {"text": "blocked"}},
+            })
+            self.assertIn("error", blocked)
+            self.assertEqual(blocked["error"]["code"], -32602)
+
+            # 2. Unhashable non-string uri in resources/read returns -32002 (NOT -32603 TypeError)
+            for bad_uri in (["ui://chengmen/viewer.html"], {"uri": "chengmen://viewer.html"}, 123, None):
+                bad_r = srv_app.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "resources/read",
+                    "params": {"uri": bad_uri},
+                })
+                self.assertEqual(bad_r["error"]["code"], -32002, f"Expected -32002 for uri={bad_uri!r}, got {bad_r}")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ $TopFiles = @(
     "README.md", "LICENSE", "install.ps1", "install.sh"
 )
 $Dirs = @(".codex-plugin", "assets", "rules", "skills", "skill", "sidecars", "collab_server", "scripts")
+$LegacyDirs = @("mcp_app")
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
     $parent = Split-Path $Path -Parent
@@ -75,6 +76,12 @@ function Sync-TreeTo([string]$DestDir) {
             }
             Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
             $count++
+        }
+    }
+    foreach ($ld in $LegacyDirs) {
+        $staleDir = Join-Path $DestDir $ld
+        if (Test-Path -LiteralPath $staleDir) {
+            Remove-Item -LiteralPath $staleDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     if ($LockDev) {

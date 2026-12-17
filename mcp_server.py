@@ -1002,7 +1002,6 @@ class ChengmenMcpServer:
         mode = str(host_mode or "auto").strip().lower()
         if mode not in _VALID_HOST_MODES:
             mode = "auto"
-        self._configured_host_mode = mode
         # External MCP hosts (default 'auto' or 'agent') always run in clean agent mode
         # without inline MCP App UI metadata or resources. Only internal UI backends
         # (Sidecar / Collab Server) pass explicit '--host-mode app'.
@@ -1223,6 +1222,8 @@ class ChengmenMcpServer:
                 bridge_js = bridge_file.read_text(encoding="utf-8")
             else:
                 _log(f"Warning: {bridge_file} not found; rendering viewer HTML without bridge.")
+        else:
+            _log("Warning: CHENGMEN_BRIDGE_JS_PATH unset; rendering viewer HTML without bridge.")
 
         html = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js=bridge_js)
         encoded_len = len(html.encode("utf-8"))
@@ -2565,7 +2566,7 @@ class ChengmenMcpServer:
 
             if method == "resources/read":
                 uri = params.get("uri")
-                if self._effective_host_mode != "app" or uri not in _INTERNAL_VIEWER_URIS:
+                if self._effective_host_mode != "app" or not isinstance(uri, str) or uri not in _INTERNAL_VIEWER_URIS:
                     return self._jsonrpc_error(req_id, -32002, f"Resource not found: {uri!r}")
                 html = self._read_ui_html()
                 return self._jsonrpc_ok(req_id, {

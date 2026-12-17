@@ -240,14 +240,26 @@ function Install-IntoDir(
         } catch {}
     }
     $OldRfPath = Join-Path $DestDir "release_files.json"
+    $OldManagedSet = New-Object System.Collections.Generic.HashSet[string]
     if (Test-Path -LiteralPath $OldRfPath) {
         try {
             $oldRf = [System.IO.File]::ReadAllText($OldRfPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             foreach ($item in $oldRf.files) {
                 $p = if ($item.path) { [string]$item.path } else { [string]$item }
-                if ($p) { $OldManaged.Add($p.Replace("\", "/")) }
+                if ($p) {
+                    $normP = $p.Replace("\", "/")
+                    if ($OldManagedSet.Add($normP)) { $OldManaged.Add($normP) }
+                }
             }
         } catch {}
+    }
+    # Also include legacy mcp_app/dist artifacts removed in v1.1.3+ even on installs lacking release_files.json
+    $LegacyMcpDist = Join-Path $DestDir "mcp_app\dist"
+    if (Test-Path -LiteralPath $LegacyMcpDist -PathType Container) {
+        Get-ChildItem -LiteralPath $LegacyMcpDist -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $relL = $_.FullName.Substring($DestDir.TrimEnd("\").Length + 1).Replace("\", "/")
+            if ($OldManagedSet.Add($relL)) { $OldManaged.Add($relL) }
+        }
     }
 
     Write-Host "      Installing to $DestDir ..." -ForegroundColor Green
@@ -306,12 +318,26 @@ function Install-IntoDir(
         Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
     }
 
-    # Clean stale managed files removed in the new release
+    # Clean stale managed files removed in the new release and prune empty parent directories
+    $DestNormRoot = [System.IO.Path]::GetFullPath($DestDir).TrimEnd("\")
     foreach ($r in $OldManaged) {
         if (-not $NewRelSet.Contains($r) -and $r -ne ".chengmen_install.json") {
             $stalePath = Join-Path $DestDir ($r.Replace("/", "\"))
             if (Test-Path -LiteralPath $stalePath -PathType Leaf) {
                 Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+                $curParent = Split-Path $stalePath -Parent
+                while ($curParent) {
+                    $curNorm = [System.IO.Path]::GetFullPath($curParent).TrimEnd("\")
+                    if ($curNorm.Equals($DestNormRoot, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+                    if (-not $curNorm.StartsWith($DestNormRoot + "\", [System.StringComparison]::OrdinalIgnoreCase)) { break }
+                    $remItems = @(Get-ChildItem -LiteralPath $curParent -Force -ErrorAction SilentlyContinue)
+                    if ($remItems.Count -eq 0) {
+                        Remove-Item -LiteralPath $curParent -Force -ErrorAction SilentlyContinue
+                        $curParent = Split-Path $curParent -Parent
+                    } else {
+                        break
+                    }
+                }
             }
         }
     }

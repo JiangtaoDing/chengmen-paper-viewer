@@ -288,16 +288,27 @@ try:
                 old_ver = ""
 
         old_managed = []
+        old_managed_set = set()
         old_rf = install_dir / "release_files.json"
         if old_rf.is_file():
             try:
                 raw_rf = json.loads(old_rf.read_text(encoding="utf-8-sig"))
                 for item in (raw_rf.get("files") if isinstance(raw_rf, dict) else raw_rf) or []:
                     rp = (item.get("path") if isinstance(item, dict) else str(item)).replace("\\", "/").strip("/")
-                    if rp:
+                    if rp and rp not in old_managed_set:
+                        old_managed_set.add(rp)
                         old_managed.append(rp)
             except Exception:
                 pass
+        # Also collect legacy mcp_app/dist files removed in v1.1.3+ even on installs lacking release_files.json
+        legacy_mcp_dist = install_dir / "mcp_app" / "dist"
+        if legacy_mcp_dist.is_dir():
+            for fp in legacy_mcp_dist.rglob("*"):
+                if fp.is_file():
+                    rel_l = fp.relative_to(install_dir).as_posix()
+                    if rel_l not in old_managed_set:
+                        old_managed_set.add(rel_l)
+                        old_managed.append(rel_l)
 
         print(f"      Installing to {install_dir} ...")
         if install_dir.exists() and old_ver:
@@ -332,6 +343,7 @@ try:
         install_dir.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src_root, install_dir, dirs_exist_ok=True)
 
+        install_root_res = install_dir.resolve()
         for rel in old_managed:
             if rel not in new_rel_set and rel != ".chengmen_install.json":
                 stale_fp = install_dir / rel
@@ -340,6 +352,14 @@ try:
                         stale_fp.unlink()
                     except OSError:
                         pass
+                    parent = stale_fp.parent
+                    while parent != install_dir and parent != parent.parent:
+                        try:
+                            parent.resolve().relative_to(install_root_res)
+                            parent.rmdir()
+                        except (OSError, ValueError):
+                            break
+                        parent = parent.parent
 
         for sh_f in install_dir.glob("*.sh"):
             sh_f.chmod(0o755)
