@@ -10,11 +10,10 @@ description: >-
 # Chengmen Paper Viewer — Multi-Host MCP Workflow (Antigravity / Codex / Claude Code)
 
 This skill drives **Chengmen Paper Viewer** (`chengmen-paper-viewer`) via its
-standard MCP server (SEP-1865 MCP Apps `ui://chengmen/viewer.html` + native
-Antigravity Sidecar + standalone local browser IDE fallback), backed by lossless
-vector-SVG rendering, selectable English text, clickable PDF hyperlinks,
-bidirectional sentence highlighting, and paragraph lock protection against
-accidental agent edits.
+standard MCP server + native Antigravity Sidecar + standalone local browser IDE
+fallback, backed by lossless vector-SVG rendering, selectable English text,
+clickable PDF hyperlinks, bidirectional sentence highlighting, and paragraph
+lock protection against accidental agent edits.
 
 ## MCP Tools Available
 
@@ -48,8 +47,8 @@ accidental agent edits.
    `[Chengmen 论文双语阅读器](sidecar://chengmen-paper-viewer/paper_viewer/)`
    so the user can toggle the panel open immediately in the side pane (it also
    appears directly in Antigravity's **UI Plugins (`插件`)** menu).
-3. Users can also open the viewer anytime from the side pane **`+`** menu or the
-   left sidebar (**Chengmen Paper Viewer**), switch the right pane between
+3. Users can also open the viewer anytime from Antigravity's **UI Plugins (`插件`)**
+   menu or via the sidecar pill, switch the right pane between
    **`中文对照`** and **`LaTeX 源码`** (or click **`📝 改英文`** / **`📝 源码改写`**) to
    directly view and edit `.tex` in-place (`Ctrl+S` saves and auto-re-anchors
    existing locks; `Ctrl+Enter` saves & runs `pdflatex`/`xelatex` to refresh the

@@ -56,13 +56,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Build MCP App bridge (mcp_app/dist/mcp_bridge.js)
-        working-directory: mcp_app
-        run: |
-          npm ci
-          npm run build
-          test -f dist/mcp_bridge.js
-
       - name: Run Python test suite
         run: python -m unittest discover -s tests -p "test_*.py" -v
 

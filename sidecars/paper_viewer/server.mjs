@@ -788,7 +788,7 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/ui.html')) {
     try {
-      const rpcResp = await callMcpRpc('resources/read', { uri: 'ui://chengmen/viewer.html' }, 15000, { forceIfStale: true });
+      const rpcResp = await callMcpRpc('resources/read', { uri: 'chengmen://viewer.html' }, 15000, { forceIfStale: true });
       const rawHtml = rpcResp?.result?.contents?.[0]?.text || '';
       if (!rawHtml) {
         throw new Error('Empty viewer HTML returned by mcp_server.py');

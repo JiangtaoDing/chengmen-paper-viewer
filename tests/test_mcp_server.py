@@ -1,4 +1,4 @@
-"""Automated tests for Chengmen Paper Viewer MCP App server & plugin bundle."""
+"""Automated tests for Chengmen Paper Viewer MCP server & plugin bundle."""
 from __future__ import annotations
 
 import base64
@@ -144,8 +144,16 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
         self.assertIn("name: chengmen-paper-viewer", skill_txt)
         self.assertIn("open_paper", skill_txt)
 
-        gitignore_txt = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
-        self.assertIn("mcp_app/node_modules/", gitignore_txt)
+        self.assertFalse((REPO_ROOT / "mcp_app").exists(), "Unused inline mcp_app/ directory must be removed")
+
+        import scripts.build_release as build_release
+        rel_paths = [rel for rel, _ in build_release._collect_release_files(REPO_ROOT)]
+        self.assertFalse(any(p.startswith("mcp_app/") for p in rel_paths), f"Unexpected mcp_app files in release: {rel_paths}")
+        self.assertIn("sidecars/paper_viewer/server.mjs", rel_paths)
+        self.assertIn("sidecars/paper_viewer/sidecar_bridge.js", rel_paths)
+        self.assertIn("sidecars/paper_viewer/sidecar.json", rel_paths)
+        self.assertIn("paper_viewer.py", rel_paths)
+        self.assertIn("start_viewer.ps1", rel_paths)
 
         sc_json = json.loads((REPO_ROOT / "sidecars" / "paper_viewer" / "sidecar.json").read_text(encoding="utf-8"))
         self.assertEqual(sc_json["command"], "node")
@@ -160,7 +168,8 @@ class TestPluginManifestsAndAssets(unittest.TestCase):
 class TestMcpServerProtocolAndTools(unittest.TestCase):
     def test_jsonrpc_handshake_list_and_notifications(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            srv = mcp_server.ChengmenMcpServer(Path(td) / "data")
+            # Explicit internal app worker mode (used privately by Sidecar & Collab Server)
+            srv = mcp_server.ChengmenMcpServer(Path(td) / "data", host_mode="app")
 
             init_resp = srv.handle_message({
                 "jsonrpc": "2.0",
@@ -199,24 +208,18 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             }
             self.assertEqual(set(tools.keys()), expected_names)
 
-            # open_paper preserves SEP-1865 resourceUri without registering duplicate Antigravity sidebar entrypoints
-            # (native Sidecar `sidecars/paper_viewer/sidecar.json` owns the sole sidebar UI entry)
-            op_meta = tools["open_paper"]["_meta"]
-            self.assertEqual(op_meta["ui"]["resourceUri"], "ui://chengmen/viewer.html")
-            self.assertNotIn("com.google.antigravity/ui", op_meta)
+            # open_paper MUST NOT carry inline MCP App UI metadata (_meta.ui / resourceUri / outputTemplate)
+            self.assertNotIn("_meta", tools["open_paper"])
 
             # Every app_* tool MUST have visibility=["app"]
             for name, td_def in tools.items():
                 if name.startswith("app_"):
                     self.assertEqual(td_def["_meta"]["ui"]["visibility"], ["app"], f"{name} must be app-only")
 
-            # resources/list & resources/templates/list
+            # resources/list & resources/templates/list NEVER advertise ui:// inline MCP App resources
             rlist = srv.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
             assert rlist is not None
-            res0 = rlist["result"]["resources"][0]
-            self.assertEqual(res0["uri"], "ui://chengmen/viewer.html")
-            self.assertEqual(res0["mimeType"], "text/html;profile=mcp-app")
-            self.assertEqual(res0["_meta"], {"ui": {"prefersBorder": False}})
+            self.assertEqual(rlist["result"]["resources"], [])
 
             rtlist = srv.handle_message({"jsonrpc": "2.0", "id": 4, "method": "resources/templates/list"})
             assert rtlist is not None
@@ -230,9 +233,88 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             err_r = srv.handle_message({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "ui://nope"}})
             self.assertEqual(err_r["error"]["code"], -32002)
 
+    def test_no_inline_mcp_app_ui_exposed_to_external_hosts(self) -> None:
+        """Default/auto MCP mode must never expose inline MCP App UI metadata or ui:// resources."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paper_dir = root / "paper"
+            paper_dir.mkdir()
+            pdf, _tex, _zh = _make_sample_paper(paper_dir, use_paper_viewer_dir=True)
+
+            # Even when a host advertises MCP Apps extension (e.g. Antigravity), auto mode stays clean
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="auto")
+            init_resp = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "antigravity", "version": "1.0.0"},
+                    "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                },
+            })
+            assert init_resp is not None
+            self.assertIn("tools", init_resp["result"]["capabilities"])
+            self.assertNotIn("resources", init_resp["result"]["capabilities"])
+
+            tlist = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            assert tlist is not None
+            tools = tlist["result"]["tools"]
+            self.assertEqual([t["name"] for t in tools], ["open_paper", "list_paper_locks", "sync_paper_companion"])
+            for t in tools:
+                self.assertNotIn("_meta", t, f"Public tool {t['name']} must not attach inline UI _meta")
+
+            # resources/list is empty and resources/read refuses both ui:// and internal URIs
+            rlist = srv.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+            assert rlist is not None
+            self.assertEqual(rlist["result"]["resources"], [])
+            for uri in ("ui://chengmen/viewer.html", "chengmen://viewer.html"):
+                rr = srv.handle_message({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": uri}})
+                assert rr is not None
+                self.assertEqual(rr["error"]["code"], -32002)
+
+            # Internal app_* tools remain blocked in default external MCP host mode
+            blocked = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "app_get_state", "arguments": {}},
+            })
+            assert blocked is not None
+            self.assertEqual(blocked["error"]["code"], -32602)
+
+            # Public tools (open_paper, list_paper_locks, sync_paper_companion) work & sync state.json for Sidecar
+            op = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf), "jump_id": "1-P1"}},
+            })
+            assert op is not None
+            self.assertFalse(op["result"]["isError"])
+            self.assertTrue(op["result"]["structuredContent"]["has_paper"])
+            self.assertEqual(op["result"]["structuredContent"]["file"], "demo.pdf")
+            state_data = json.loads((root / "data" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(Path(state_data["last_pdf"]).resolve(), pdf.resolve())
+
+            lk = srv.handle_message({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "list_paper_locks", "arguments": {}},
+            })
+            assert lk is not None
+            self.assertFalse(lk["result"]["isError"])
+
+            sy = srv.handle_message({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "sync_paper_companion", "arguments": {}},
+            })
+            assert sy is not None
+            self.assertFalse(sy["result"]["isError"])
+            self.assertTrue(sy["result"]["structuredContent"]["available"])
+
     def test_resources_read_and_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            srv = mcp_server.ChengmenMcpServer(Path(td) / "data")
+            srv = mcp_server.ChengmenMcpServer(Path(td) / "data", host_mode="app")
             # Test CHENGMEN_APP_HTML fast-iteration override
             custom_html = Path(td) / "dev_viewer.html"
             custom_html.write_text("<!doctype html><html><body>DEV_OVERRIDE</body></html>", encoding="utf-8")
@@ -241,20 +323,22 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 10,
                     "method": "resources/read",
-                    "params": {"uri": "ui://chengmen/viewer.html"},
+                    "params": {"uri": "chengmen://viewer.html"},
                 })
                 assert rr is not None
                 item = rr["result"]["contents"][0]
-                self.assertEqual(item["mimeType"], "text/html;profile=mcp-app")
+                self.assertEqual(item["mimeType"], "text/html; charset=utf-8")
+                self.assertNotIn("_meta", item)
                 self.assertIn("DEV_OVERRIDE", item["text"])
 
-            # Test real render_viewer_html(mode="mcp-app") path
-            with mock.patch.dict(os.environ, {"CHENGMEN_APP_HTML": ""}):
+            # Test real render_viewer_html path with Sidecar bridge injected via CHENGMEN_BRIDGE_JS_PATH
+            sidecar_bridge = REPO_ROOT / "sidecars" / "paper_viewer" / "sidecar_bridge.js"
+            with mock.patch.dict(os.environ, {"CHENGMEN_APP_HTML": "", "CHENGMEN_BRIDGE_JS_PATH": str(sidecar_bridge)}):
                 rr2 = srv.handle_message({
                     "jsonrpc": "2.0",
                     "id": 11,
                     "method": "resources/read",
-                    "params": {"uri": "ui://chengmen/viewer.html"},
+                    "params": {"uri": "chengmen://viewer.html"},
                 })
                 assert rr2 is not None
                 item2 = rr2["result"]["contents"][0]
@@ -262,6 +346,17 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 self.assertGreater(len(html), 1000)
                 self.assertLess(len(html.encode("utf-8")), mcp_server.MAX_HTML_BYTES)
                 self.assertIn("__CHENGMEN_MODE__", html)
+                self.assertIn("/_chengmen_rpc", html)
+
+                # Legacy hot-upgrade alias still works strictly inside --host-mode app
+                rr_legacy = srv.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "resources/read",
+                    "params": {"uri": "ui://chengmen/viewer.html"},
+                })
+                assert rr_legacy is not None
+                self.assertIn("__CHENGMEN_MODE__", rr_legacy["result"]["contents"][0]["text"])
 
     def test_end_to_end_tools_and_state_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -270,7 +365,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             paper_dir = root / "paper_proj"
             paper_dir.mkdir()
             pdf, _tex, _zh = _make_sample_paper(paper_dir, use_paper_viewer_dir=True)
-            srv = mcp_server.ChengmenMcpServer(data_dir)
+            srv = mcp_server.ChengmenMcpServer(data_dir, host_mode="app")
 
             # 1. Empty open_paper({}) with no history -> has_paper=False
             r0 = srv.handle_message({
@@ -357,7 +452,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             })
             self.assertTrue(r_save["result"]["structuredContent"]["ok"])
 
-            srv2 = mcp_server.ChengmenMcpServer(data_dir)
+            srv2 = mcp_server.ChengmenMcpServer(data_dir, host_mode="app")
             r_st = srv2.handle_message({
                 "jsonrpc": "2.0", "id": 11, "method": "tools/call",
                 "params": {"name": "app_get_state", "arguments": {}},
@@ -408,7 +503,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
 
             # 1. open_paper MUST honor custom_zh instead of falling back to sibling demo_zh.json
             r_open = srv.handle_message({
@@ -464,7 +559,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pdf, _tex, _zh = _make_sample_paper(root)
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
@@ -610,7 +705,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pdf, tex, _zh = _make_sample_paper(root)
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
 
             # Check app-only visibility on tools/list
             r_list = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -713,7 +808,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
@@ -837,7 +932,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             )
             (pdir / "main.synctex.gz").write_bytes(_gzip.compress(stx_text.encode("utf-8")))
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             r_open = srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
@@ -958,7 +1053,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             subprocess.run(["git", "add", "demo.tex"], cwd=pdir, check=True, capture_output=True, env=git_env)
             subprocess.run(["git", "commit", "-m", "v2 revise intro"], cwd=pdir, check=True, capture_output=True, env=git_env)
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
@@ -1054,7 +1149,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             pdir = root / "paper"
             pdir.mkdir(parents=True)
             pdf, _tex, _zh = _make_sample_paper(pdir, use_paper_viewer_dir=True)
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
@@ -1191,7 +1286,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             proc = subprocess.Popen(
-                [sys.executable, "-B", str(REPO_ROOT / "mcp_server.py"), "--data-dir", td],
+                [sys.executable, "-B", str(REPO_ROOT / "mcp_server.py"), "--data-dir", td, "--host-mode", "app"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1216,7 +1311,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 # 2. Immediately send resources/read (GET /) & ping right behind it!
                 req_html = {
                     "jsonrpc": "2.0", "id": 102, "method": "resources/read",
-                    "params": {"uri": "ui://chengmen/viewer.html"},
+                    "params": {"uri": "chengmen://viewer.html"},
                 }
                 req_ping = {"jsonrpc": "2.0", "id": 103, "method": "ping"}
 
@@ -1278,7 +1373,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             subprocess.run(["git", "add", "main.tex"], cwd=str(pdir), check=True)
             subprocess.run(["git", "commit", "-q", "-m", "Bob empirical line"], cwd=str(pdir), check=True)
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             # 1. git_blame via app_edits discovers BOTH Alice and Bob with distinct colors
             r_blame = srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1377,7 +1472,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             _make_sample_pdf(pdf_c)
             (proj_c / "paper" / "main_c.tex").write_text("\\documentclass{article}\\begin{document}C\\end{document}\n", encoding="utf-8")
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             # 1. Open ProjA main_a.pdf then ProjB alt_tex/v2.pdf (each remembers its own last paper)
             r_open_a = srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1475,7 +1570,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             self.assertTrue(paper_collab._is_safe_auto_parent_root(container))
 
             # 3. open_paper({}) restore call must NOT mutate opened_at in state.json (prevents 3.5s ping-pong loop)
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             r1 = srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf_x)}},
@@ -1619,7 +1714,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             pdf = pdir / "main.pdf"
             _make_sample_pdf(pdf)
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             # 1. Create an un-anchored whole-paper comment
             r1 = srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1714,7 +1809,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             _make_sample_pdf(pdf_kv)
             _make_sample_pdf(pdf_ag)
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             # 1. Open KV2R in window A, then open Agri in window B (global last_pdf is now Agri)
             r_kv = srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1791,7 +1886,7 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
             pdir.mkdir(parents=True)
             pdf, _tex, _zh = _make_sample_paper(pdir, use_paper_viewer_dir=True)
 
-            srv = mcp_server.ChengmenMcpServer(root / "data")
+            srv = mcp_server.ChengmenMcpServer(root / "data", host_mode="app")
             srv.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "open_paper", "arguments": {"pdf_path": str(pdf)}},
@@ -2155,7 +2250,8 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. HIGH #4: host_mode='auto' with io.modelcontextprotocol/ui keeps full app mode (_meta + resources)
+            # 1. Inline MCP App UI removed: host_mode='auto' ALWAYS resolves to clean agent mode
+            #    (no _meta on open_paper, no ui:// resources) even if client advertises io.modelcontextprotocol/ui.
             srv_ui = mcp_server.ChengmenMcpServer(root / "data_ui", host_mode="auto")
             srv_ui.handle_message({
                 "jsonrpc": "2.0",
@@ -2168,13 +2264,12 @@ class TestMcpServerProtocolAndTools(unittest.TestCase):
                 },
             })
             ui_tools = srv_ui.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertIn("app_get_page_svg", [t["name"] for t in ui_tools])
-            self.assertEqual(ui_tools[0]["_meta"]["openai/outputTemplate"], mcp_server.APP_RESOURCE_URI)
+            self.assertEqual([t["name"] for t in ui_tools], ["open_paper", "list_paper_locks", "sync_paper_companion"])
+            self.assertNotIn("_meta", ui_tools[0])
             ui_res = srv_ui.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})["result"]["resources"]
-            self.assertEqual(len(ui_res), 1)
-            self.assertEqual(ui_res[0]["uri"], mcp_server.APP_RESOURCE_URI)
+            self.assertEqual(ui_res, [])
 
-            # Without UI extension -> agent mode strips _meta and resources
+            # Without UI extension -> agent mode also strips _meta and resources
             srv_codex = mcp_server.ChengmenMcpServer(root / "data_codex", host_mode="auto")
             srv_codex.handle_message({
                 "jsonrpc": "2.0",

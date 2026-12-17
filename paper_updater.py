@@ -18,7 +18,7 @@ Design highlights:
   * Snapshot backup (retains last 2 versions) + per-file atomic
     ``os.replace`` swap with Windows retry backoff + automatic rollback on
     any mid-swap failure.
-- Works identically across Antigravity UI Sidecar, MCP App, Standalone HTTP,
+- Works identically across Antigravity UI Sidecar, Standalone HTTP,
   and CLI (``python paper_updater.py check|apply|rollback|status``).
 """
 from __future__ import annotations
@@ -128,7 +128,7 @@ LEGACY_MANAGED_DIRS: tuple[str, ...] = (
     "skills",
     "skill",
     "sidecars",
-    "mcp_app/dist",
+    "mcp_app/dist",  # legacy inline MCP App bridge (pruned on upgrade)
     "collab_server",
     "scripts",
 )

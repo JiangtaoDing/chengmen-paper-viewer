@@ -27,7 +27,7 @@ $TopFiles = @(
     "requirements.txt", "start_viewer.ps1", "zh_template.json",
     "README.md", "LICENSE", "install.ps1", "install.sh"
 )
-$Dirs = @(".codex-plugin", "assets", "rules", "skills", "skill", "sidecars", "mcp_app\dist", "collab_server", "scripts")
+$Dirs = @(".codex-plugin", "assets", "rules", "skills", "skill", "sidecars", "collab_server", "scripts")
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
     $parent = Split-Path $Path -Parent
