@@ -6072,6 +6072,455 @@ console.log('V114_PV_VM_OK');
             self.assertEqual(r_pv.returncode, 0, f"v1.1.4 paper_viewer VM test failed:\n{r_pv.stdout}\n{r_pv.stderr}")
             self.assertIn("V114_PV_VM_OK", r_pv.stdout)
 
+    def test_reload_preserves_zoom_and_reading_position(self):
+        """Regression test: PDF reload preserves fit/manual zoom and exact reading position across hidden/visible/resize transitions."""
+        for mode in ("mcp-app", "http"):
+            html = paper_viewer.render_viewer_html(mode=mode)
+            p3_idx = html.index("Phase 3: Multi-User Live OT")
+            self.assertNotIn(".innerHTML", html[p3_idx:])
+            node_bin = shutil.which("node")
+            if node_bin:
+                scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+                self.assertGreaterEqual(len(scripts), 1)
+                with tempfile.TemporaryDirectory() as td:
+                    for idx, js_src in enumerate(scripts):
+                        js_file = Path(td) / f"reload_zoom_{mode}_{idx}.js"
+                        js_file.write_text(js_src, encoding="utf-8")
+                        chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+                        self.assertEqual(chk.returncode, 0, f"JS syntax error ({mode} #{idx}):\n{chk.stderr}")
+
+        html = paper_viewer.render_viewer_html(mode="mcp-app")
+
+        def extract_fn(header: str) -> str:
+            start = html.index(header)
+            brace = html.index(") {", start) + 2
+            depth = 0
+            for idx in range(brace, len(html)):
+                ch = html[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return html[start:idx + 1]
+            raise AssertionError(f"Unbalanced braces for {header}")
+
+        fn_block = "\n\n".join([
+            extract_fn("function hydrateUiState("),
+            extract_fn("function isViewerLayoutVisible("),
+            extract_fn("function getEffectiveViewerWidth("),
+            extract_fn("function computePageWidth("),
+            extract_fn("function syncZoomToolbarUi("),
+            extract_fn("function cardsNeedZoomSync("),
+            extract_fn("function applyZoom("),
+            extract_fn("function flushPendingViewportRestore("),
+            extract_fn("function syncViewportAfterLayoutChange("),
+            extract_fn("function captureViewerScrollAnchor("),
+            extract_fn("function restoreViewerScrollAnchor("),
+            extract_fn("function buildPages("),
+            extract_fn("function applyLoadedMeta("),
+            extract_fn("function updateCurrentPageOnScroll("),
+        ])
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js required to execute frontend reload zoom/scroll regression tests")
+
+        with tempfile.TemporaryDirectory() as td:
+            harness = Path(td) / "test_reload_zoom_scroll.mjs"
+            harness.write_text(
+                f"""
+const IS_MCP_APP = false;
+const MCP_BRIDGE = null;
+let zhVisible = true;
+let rightPaneMode = 'zh';
+let texWrap = true;
+let texSyntaxOn = true;
+let texTreeVisible = true;
+let texEngine = 'auto';
+let splitDir = 'row';
+let zhFilterMode = 'all';
+let autoFollow = true;
+let showPdfLockMarks = false;
+let zoomMode = 'fit';
+let zoomScale = 1.0;
+let lastValidViewerWidth = 0;
+let lastAppliedPageWidth = 0;
+let lastKnownViewportAnchor = null;
+let pendingViewportRestore = null;
+let hasHydratedUiState = false;
+let currentMeta = null;
+let currentZh = null;
+let currentTex = null;
+let currentPdfPath = '/tmp/paper.pdf';
+let currentPaperDir = '/tmp';
+let currentTexPath = '';
+let currentTexUri = '';
+let currentFile = 'paper.pdf';
+let currentPage = 1;
+let fileSwitchEpoch = 1;
+let viewerScrollLockSeq = 0;
+let suppressNextAutoFollow = false;
+let diffPdfState = null;
+let texDirty = false;
+let texSaving = false;
+let texCompiling = false;
+let textAbortCtrl = null;
+let mcpPageObserver = null;
+const activeBlobUrls = new Set();
+
+const rafQueue = [];
+function requestAnimationFrame(cb) {{ rafQueue.push(cb); return rafQueue.length; }}
+function flushRaf() {{
+  let guard = 0;
+  while (rafQueue.length && guard++ < 10) {{
+    const batch = rafQueue.splice(0, rafQueue.length);
+    for (const fn of batch) fn();
+  }}
+}}
+
+const PAD_TOP = 14;
+const PAD_BOTTOM = 36;
+const GAP = 14;
+const VIEWER_TOP = 40;
+
+function makeClassList(initial = []) {{
+  const s = new Set(initial);
+  return {{
+    add: (c) => s.add(c),
+    remove: (c) => s.delete(c),
+    toggle: (c, force) => {{
+      if (force === undefined) {{ if (s.has(c)) s.delete(c); else s.add(c); }}
+      else if (force) s.add(c); else s.delete(c);
+    }},
+    contains: (c) => s.has(c),
+  }};
+}}
+
+function makeCardEl() {{
+  const props = new Map();
+  const card = {{
+    className: '',
+    dataset: {{}},
+    children: [],
+    style: {{
+      width: '',
+      aspectRatio: '',
+      setProperty: (k, v) => props.set(k, v),
+      getPropertyValue: (k) => props.get(k) || '',
+    }},
+    appendChild(ch) {{ this.children.push(ch); return ch; }},
+    addEventListener() {{}},
+    get offsetWidth() {{
+      if (viewer._hidden) return 0;
+      return parseFloat(this.style.width) || 0;
+    }},
+    get offsetHeight() {{
+      if (viewer._hidden) return 0;
+      const w = parseFloat(this.style.width) || 0;
+      const pw = Number(this.dataset.pw) || 612;
+      const ph = Number(this.dataset.ph) || 792;
+      return w * (ph / pw);
+    }},
+    getBoundingClientRect() {{
+      if (viewer._hidden) return {{ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }};
+      const cards = viewerInner.children;
+      let y = PAD_TOP;
+      for (const c of cards) {{
+        const h = c.offsetHeight;
+        if (c === this) {{
+          const top = VIEWER_TOP + y - viewer.scrollTop;
+          const w = c.offsetWidth;
+          return {{ top, bottom: top + h, left: 16, right: 16 + w, width: w, height: h }};
+        }}
+        y += h + GAP;
+      }}
+      return {{ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }};
+    }},
+  }};
+  return card;
+}}
+
+const viewerInner = {{
+  children: [],
+  replaceChildren(frag) {{
+    this.children = Array.isArray(frag.children) ? [...frag.children] : [frag];
+    viewer._clampScroll();
+  }},
+  appendChild(el) {{
+    if (Array.isArray(el.children) && el._isFrag) this.children.push(...el.children);
+    else this.children.push(el);
+    viewer._clampScroll();
+  }},
+}};
+
+const viewer = {{
+  _w: 760,
+  _h: 700,
+  _hidden: false,
+  _scrollTop: 0,
+  _scrollLeft: 0,
+  get clientWidth() {{ return this._hidden ? 0 : this._w; }},
+  get clientHeight() {{ return this._hidden ? 0 : this._h; }},
+  get scrollHeight() {{
+    if (this._hidden) return 0;
+    const cards = viewerInner.children;
+    if (!cards.length) return PAD_TOP + PAD_BOTTOM;
+    let total = PAD_TOP + PAD_BOTTOM + Math.max(0, cards.length - 1) * GAP;
+    for (const c of cards) total += c.offsetHeight;
+    return Math.round(total);
+  }},
+  get scrollWidth() {{
+    if (this._hidden) return 0;
+    const cards = viewerInner.children;
+    let maxW = this._w;
+    for (const c of cards) maxW = Math.max(maxW, (parseFloat(c.style.width) || 0) + 32);
+    return Math.round(maxW);
+  }},
+  get scrollTop() {{ return this._scrollTop; }},
+  set scrollTop(v) {{
+    const maxY = Math.max(0, this.scrollHeight - this.clientHeight);
+    this._scrollTop = Math.max(0, Math.min(maxY, Number(v) || 0));
+  }},
+  get scrollLeft() {{ return this._scrollLeft; }},
+  set scrollLeft(v) {{
+    const maxX = Math.max(0, this.scrollWidth - this.clientWidth);
+    this._scrollLeft = Math.max(0, Math.min(maxX, Number(v) || 0));
+  }},
+  _clampScroll() {{
+    this.scrollTop = this._scrollTop;
+    this.scrollLeft = this._scrollLeft;
+  }},
+  getBoundingClientRect() {{
+    if (this._hidden) return {{ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }};
+    return {{ top: VIEWER_TOP, bottom: VIEWER_TOP + this._h, left: 0, right: this._w, width: this._w, height: this._h }};
+  }},
+  querySelectorAll(sel) {{
+    if (sel === '.page-card') return viewerInner.children;
+    return [];
+  }},
+  querySelector(sel) {{
+    if (sel === '.page-card') return viewerInner.children[0] || null;
+    const m = sel.match(/^\.page-card\[data-page="(\d+)"\]$/);
+    if (m) return viewerInner.children.find(c => c.dataset.page === m[1]) || null;
+    return null;
+  }},
+}};
+
+const zoomLabel = {{ textContent: '适应' }};
+const fitBtn = {{ classList: makeClassList(['active']) }};
+const pageInput = {{ value: 1, max: 10 }};
+const pageCountEl = {{ textContent: '0' }};
+const updatedAt = {{ textContent: '' }};
+const liveDot = {{ classList: makeClassList() }};
+const diffPdfBanner = {{ classList: makeClassList() }};
+const publishSharedPdfBtn = {{ style: {{ display: 'none' }} }};
+const cleanCacheRecompileBtn = {{ style: {{ display: 'none' }} }};
+const exitDiffPdfBtn = {{ textContent: '' }};
+
+const document = {{
+  activeElement: null,
+  querySelectorAll(sel) {{ return viewer.querySelectorAll(sel); }},
+  createDocumentFragment() {{
+    return {{ _isFrag: true, children: [], appendChild(el) {{ this.children.push(el); return el; }} }};
+  }},
+  createElement(tag) {{
+    if (tag === 'div') return makeCardEl();
+    return {{ tag, style: {{}}, dataset: {{}}, appendChild() {{}}, addEventListener() {{}} }};
+  }},
+}};
+
+function applyLayoutState() {{}}
+function suppressAutoFollowBriefly() {{}}
+function attachPageInteraction() {{}}
+function renderPdfOverlays() {{}}
+function loadTextLayer() {{}}
+function revokeAllBlobUrls() {{}}
+function updateOpenTexButton() {{}}
+function indexMetaLinks() {{}}
+function syncFileDropdown() {{}}
+function showToast() {{}}
+function loadGitStatus() {{}}
+function loadComments() {{}}
+function loadVenueRefs() {{}}
+function isTexPaneVisible() {{ return false; }}
+function loadProjectFiles() {{}}
+function ensureMcpPageLoaded() {{}}
+function highlightZhCards() {{}}
+function loadTex() {{}}
+
+{fn_block}
+
+function makeMeta(mtime, pages = 10) {{
+  return {{
+    file: 'paper.pdf',
+    pdf_path: '/tmp/paper.pdf',
+    paper_dir: '/tmp',
+    files: ['paper.pdf'],
+    page_count: pages,
+    mtime,
+    mtime_str: '12:00:0' + mtime,
+    pages: Array.from({{ length: pages }}, () => ({{ w: 612, h: 792 }})),
+  }};
+}}
+
+function expectedScrollTopFor(page, relY) {{
+  const c = viewer.querySelector(`.page-card[data-page="${{page}}"]`);
+  const cardTop = (c.getBoundingClientRect().top - viewer.getBoundingClientRect().top) + viewer.scrollTop;
+  return Math.max(0, Math.round(cardTop + relY * c.offsetHeight));
+}}
+
+function assertClose(actual, expected, tol, label) {{
+  if (Math.abs(actual - expected) > tol) {{
+    throw new Error(`${{label}}: expected ${{expected}} ±${{tol}}, got ${{actual}}`);
+  }}
+}}
+
+// ---- Test A: Hidden/collapsed reload in fit mode MUST NOT shrink to 240px and MUST restore exact page+offset on reveal ----
+applyLoadedMeta(makeMeta(1), false, false, fileSwitchEpoch);
+flushRaf();
+const initialW = parseFloat(viewerInner.children[0].style.width);
+assertClose(initialW, 724, 0, 'Initial fit width');
+
+// Scroll to Page 6, relY = 0.45
+const targetTopA = expectedScrollTopFor(6, 0.45);
+viewer.scrollTop = targetTopA;
+updateCurrentPageOnScroll();
+if (currentPage !== 6) throw new Error('Expected currentPage=6, got ' + currentPage);
+
+// Hide/collapse viewer (e.g. switched away from Sidecar tab)
+viewer._hidden = true;
+viewer._clampScroll(); // browser clamps scrollTop to 0 when hidden!
+updateCurrentPageOnScroll(); // spurious scroll event during collapse must NOT reset currentPage
+if (currentPage !== 6) throw new Error('Hidden scroll event clobbered currentPage: ' + currentPage);
+
+// Recompile PDF while hidden
+applyLoadedMeta(makeMeta(2), true, true, fileSwitchEpoch);
+flushRaf();
+const hiddenCardW = parseFloat(viewerInner.children[0].style.width);
+if (hiddenCardW < 700) {{
+  throw new Error(`Hidden reload shrank page width to ${{hiddenCardW}}px (expected 724px, never 240px)!`);
+}}
+if (zoomLabel.textContent !== '适应' || !fitBtn.classList.contains('active')) {{
+  throw new Error('Fit toolbar state corrupted during hidden reload');
+}}
+if (!pendingViewportRestore) {{
+  throw new Error('Expected pendingViewportRestore to be queued while viewer is hidden');
+}}
+
+// Reveal viewer at a NEW wider size (880px)
+viewer._hidden = false;
+viewer._w = 880;
+syncViewportAfterLayoutChange();
+flushRaf();
+const revealedW = parseFloat(viewerInner.children[0].style.width);
+assertClose(revealedW, 844, 0, 'Revealed fit width for 880px viewer');
+const expectedAfterReveal = expectedScrollTopFor(6, 0.45);
+assertClose(viewer.scrollTop, expectedAfterReveal, 2, 'Reading position restored after hidden reload + width change');
+if (currentPage !== 6 || viewer.scrollLeft !== 0) {{
+  throw new Error(`Expected page=6 scrollLeft=0 after reveal, got page=${{currentPage}} left=${{viewer.scrollLeft}}`);
+}}
+
+// ---- Test B: Visible reload where container width changes asynchronously before rAF (e.g. scrollbar settles) ----
+viewer._w = 760;
+applyZoom({{ preserveScroll: true, skipIfHidden: true }});
+viewer.scrollTop = expectedScrollTopFor(7, 0.60);
+updateCurrentPageOnScroll();
+applyLoadedMeta(makeMeta(3), true, true, fileSwitchEpoch);
+// Simulate scrollbar appearing before rAF fires
+viewer._w = 745;
+flushRaf();
+assertClose(parseFloat(viewerInner.children[0].style.width), 709, 0, 'Post-rAF fit width after scrollbar');
+assertClose(viewer.scrollTop, expectedScrollTopFor(7, 0.60), 2, 'Post-rAF reading position after width change');
+
+// ---- Test C: Manual zoom (145%, horizontal pan scrollLeft=180) survives reload ----
+zoomMode = 'manual';
+zoomScale = 1.45;
+applyZoom();
+viewer.scrollTop = expectedScrollTopFor(5, 0.55);
+viewer.scrollLeft = 180;
+updateCurrentPageOnScroll();
+applyLoadedMeta(makeMeta(4), true, true, fileSwitchEpoch);
+flushRaf();
+assertClose(parseFloat(viewerInner.children[0].style.width), Math.round(760 * 1.45), 0, 'Manual zoom width preserved');
+if (zoomLabel.textContent !== '145%' || fitBtn.classList.contains('active')) {{
+  throw new Error(`Manual zoom UI corrupted: label=${{zoomLabel.textContent}} active=${{fitBtn.classList.contains('active')}}`);
+}}
+assertClose(viewer.scrollTop, expectedScrollTopFor(5, 0.55), 2, 'Manual zoom vertical position preserved');
+assertClose(viewer.scrollLeft, 180, 2, 'Manual zoom horizontal pan preserved');
+
+// ---- Test D: forceRebuild=true (manual reload button) rebuilds even with same mtime while preserving zoom+scroll ----
+const prevCardRef = viewerInner.children[0];
+applyLoadedMeta(makeMeta(4), true, false, fileSwitchEpoch, true);
+flushRaf();
+if (viewerInner.children[0] === prevCardRef) {{
+  throw new Error('forceRebuild=true did not rebuild DOM cards');
+}}
+assertClose(parseFloat(viewerInner.children[0].style.width), Math.round(760 * 1.45), 0, 'forceRebuild preserved manual zoom width');
+assertClose(viewer.scrollTop, expectedScrollTopFor(5, 0.55), 2, 'forceRebuild preserved reading position');
+
+// ---- Test E: applyZoom({{preserveScroll: true}}) preserves reading position during window/splitter resize ----
+zoomMode = 'fit';
+viewer._w = 760;
+applyZoom({{ preserveScroll: true, skipIfHidden: true }});
+viewer.scrollTop = expectedScrollTopFor(8, 0.35);
+updateCurrentPageOnScroll();
+viewer._w = 920;
+applyZoom({{ preserveScroll: true, skipIfHidden: true }});
+assertClose(parseFloat(viewerInner.children[0].style.width), 884, 0, 'Resize fit width');
+assertClose(viewer.scrollTop, expectedScrollTopFor(8, 0.35), 2, 'Reading position preserved across resize');
+
+// ---- Test F: Cold start while hidden (empty DOM, lastValidViewerWidth=0) recovers to fitted width on first reveal ----
+viewerInner.children = [];
+lastValidViewerWidth = 0;
+lastAppliedPageWidth = 0;
+lastKnownViewportAnchor = null;
+pendingViewportRestore = null;
+viewer._hidden = true;
+viewer._w = 780;
+applyLoadedMeta(makeMeta(5), false, false, fileSwitchEpoch);
+flushRaf();
+if (parseFloat(viewerInner.children[0].style.width) !== 240) {{
+  throw new Error('Expected cold-start hidden fallback 240px before any width is known');
+}}
+viewer._hidden = false;
+syncViewportAfterLayoutChange();
+flushRaf();
+assertClose(parseFloat(viewerInner.children[0].style.width), 744, 0, 'Cold-start hidden cards refitted on first reveal');
+
+// ---- Test G: Explicit user navigation cancels stale pendingViewportRestore ----
+viewer.scrollTop = expectedScrollTopFor(6, 0.5);
+updateCurrentPageOnScroll();
+viewer._hidden = true;
+applyLoadedMeta(makeMeta(6), true, true, fileSwitchEpoch);
+if (!pendingViewportRestore) throw new Error('Expected pendingViewportRestore');
+viewerScrollLockSeq += 1; // user explicitly navigated
+viewer._hidden = false;
+if (flushPendingViewportRestore()) {{
+  throw new Error('Stale pendingViewportRestore should have been cancelled by viewerScrollLockSeq');
+}}
+
+// ---- Test H: hydrateUiState runs once on boot and does NOT clobber live zoom on same-paper reload ----
+if (hasHydratedUiState) throw new Error('Expected hasHydratedUiState=false before boot hydration');
+hydrateUiState({{ zoomMode: 'fit', zoomScale: 1.0 }});
+if (!hasHydratedUiState) throw new Error('hydrateUiState must set hasHydratedUiState=true');
+// Verify applyOpenPaperPayload guards hydrateUiState with !hasHydratedUiState
+console.log('RELOAD_ZOOM_SCROLL_OK');
+""",
+                encoding="utf-8",
+            )
+            res = subprocess.run([node_bin, str(harness)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(res.returncode, 0, f"Reload zoom/scroll test failed:\n{res.stdout}\n{res.stderr}")
+            self.assertIn("RELOAD_ZOOM_SCROLL_OK", res.stdout)
+
+        # Verify structural guards in applyOpenPaperPayload, ResizeObserver, visibilitychange, and reloadBtn
+        open_body = extract_fn("async function applyOpenPaperPayload(")
+        self.assertIn("if (sc.ui_state && !hasHydratedUiState)", open_body)
+        self.assertIn("if (vw < 120) return;", html)
+        self.assertIn("if (flushPendingViewportRestore())", html)
+        self.assertIn("const needsFitSync = zoomMode === 'fit' && cardsNeedZoomSync();", html)
+        self.assertIn("syncViewportAfterLayoutChange();", html)
+        self.assertIn("loadMeta(true, false, true);", html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

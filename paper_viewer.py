@@ -8647,6 +8647,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     let justDraggedZhSelection = false;
     let zoomMode = 'fit';
     let zoomScale = 1.0;
+    let lastValidViewerWidth = 0;
+    let lastAppliedPageWidth = 0;
+    let lastKnownViewportAnchor = null;
+    let pendingViewportRestore = null; // { anchor, epoch, lockSeq, preserveScroll }
+    let hasHydratedUiState = false;
 
     let regionsByPage = {};
     let regionsById = {};
@@ -8725,6 +8730,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
     function hydrateUiState(uiState) {
       if (!uiState || typeof uiState !== 'object') return;
+      hasHydratedUiState = true;
       if (typeof uiState.zhVisible === 'boolean') zhVisible = uiState.zhVisible;
       if (uiState.rightPaneMode === 'zh' || uiState.rightPaneMode === 'tex' || uiState.rightPaneMode === 'both') rightPaneMode = uiState.rightPaneMode;
       if (typeof uiState.texWrap === 'boolean') texWrap = uiState.texWrap;
@@ -8740,7 +8746,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         zoomScale = uiState.zoomScale;
       }
       applyLayoutState(false);
-      if (zoomMode === 'manual') applyZoom();
+      applyZoom({ preserveScroll: true, skipIfHidden: true });
     }
 
     function suppressAutoFollowBriefly(ms = 750) {
@@ -10742,15 +10748,15 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         projectPickerState.activeProjectRoot = sc.active_project_root || '';
         updateProjectSwitchBtnLabel();
       }
-      if (sc.ui_state) {
-        hydrateUiState(sc.ui_state);
-      }
       const incomingPdfPath = sc.pdf_path || sc.meta?.pdf_path || '';
       const incomingFile = sc.file || sc.meta?.file || '';
       const switchedPdf = exitedRemoteCollab
         || !currentMeta
         || (Boolean(incomingPdfPath) && incomingPdfPath !== currentPdfPath)
         || (Boolean(incomingFile) && incomingFile !== currentFile);
+      if (sc.ui_state && !hasHydratedUiState) {
+        hydrateUiState(sc.ui_state);
+      }
       if (sc.has_paper === false) {
         showEmptyGuide(sc.note || '');
         return;
@@ -10810,6 +10816,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         activeTexItemId = null;
         activeTexRange = null;
         currentPage = 1;
+        lastKnownViewportAnchor = null;
+        pendingViewportRestore = null;
         selectedZhId = null;
         clearPickedItems(true);
         closeReviewComposer();
@@ -11088,6 +11096,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const targetPage = Math.max(1, Math.min(currentMeta ? currentMeta.page_count : lnk.p, Number(lnk.p)));
       const pageCard = viewer.querySelector(`.page-card[data-page="${targetPage}"]`);
       suppressAutoFollowBriefly(750);
+      viewerScrollLockSeq += 1;
       currentPage = targetPage;
       pageInput.value = targetPage;
       if (pageCard) {
@@ -11114,6 +11123,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const prev = jumpHistory.pop();
       updateBackJumpBtn();
       suppressAutoFollowBriefly(750);
+      viewerScrollLockSeq += 1;
       const maxPage = currentMeta ? currentMeta.page_count : prev.page;
       const safePage = Math.max(1, Math.min(maxPage || 1, Number(prev.page) || 1));
       currentPage = safePage;
@@ -12152,7 +12162,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         scheduleSaveUiState();
       }
       requestAnimationFrame(() => {
-        if (zoomMode === 'fit') applyZoom();
+        if (!flushPendingViewportRestore() && zoomMode === 'fit') {
+          applyZoom({ preserveScroll: true, skipIfHidden: true });
+        }
         if (showTex) {
           if (!currentTex && !texInFlight && (currentPdfPath || currentFile || !IS_MCP_APP)) {
             loadTex(false, false);
@@ -15064,7 +15076,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
       if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
       if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '✕ 返回原论文 PDF';
-      const w = computePageWidth();
+      const w = computePageWidth(anchor ? anchor.pageWidth : 0);
       fileSwitchEpoch += 1;
       if (textAbortCtrl) {
         try { textAbortCtrl.abort(); } catch (_) {}
@@ -15078,14 +15090,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const frag = document.createDocumentFragment();
       for (let i = 0; i < info.page_count; i++) {
         const p = info.pages[i] || { w: 612, h: 792 };
+        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
+        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
-        card.dataset.pw = String(p.w);
-        card.dataset.ph = String(p.h);
+        card.dataset.pw = String(pw);
+        card.dataset.ph = String(ph);
         card.style.width = w + 'px';
-        card.style.setProperty('--page-scale', (w / p.w).toFixed(5));
-        card.style.aspectRatio = `${p.w} / ${p.h}`;
+        card.style.setProperty('--page-scale', (w / pw).toFixed(5));
+        card.style.aspectRatio = `${pw} / ${ph}`;
         const img = document.createElement('img');
         img.loading = IS_MCP_APP ? 'eager' : (Math.abs((i + 1) - prevPg) <= 1 ? 'eager' : 'lazy');
         img.draggable = false;
@@ -15101,11 +15115,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         frag.appendChild(card);
         cards.push(card);
       }
+      lastAppliedPageWidth = w;
+      syncZoomToolbarUi();
       if (typeof viewerInner.replaceChildren === 'function') {
         viewerInner.replaceChildren(frag);
       } else {
         viewerInner.textContent = '';
         viewerInner.appendChild(frag);
+      }
+      if (isViewerLayoutVisible() && cardsNeedZoomSync()) {
+        applyZoom({ preserveScroll: false, skipIfHidden: true });
       }
       const restoredPg = restoreViewerScrollAnchor(anchor);
       if (IS_MCP_APP && MCP_BRIDGE) {
@@ -15129,9 +15148,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           }
         }
       }
-      requestAnimationFrame(() => {
-        if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
-      });
+      if (!isViewerLayoutVisible()) {
+        pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: true };
+      } else {
+        pendingViewportRestore = null;
+        requestAnimationFrame(() => {
+          if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) {
+            if (!isViewerLayoutVisible()) {
+              pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: true };
+              return;
+            }
+            if (cardsNeedZoomSync()) {
+              applyZoom({ preserveScroll: false, skipIfHidden: true });
+            }
+            restoreViewerScrollAnchor(anchor);
+            lastKnownViewportAnchor = captureViewerScrollAnchor();
+          }
+        });
+      }
     }
 
     function exitDiffPdfMode() {
@@ -15386,25 +15420,156 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    function computePageWidth() {
-      const avail = Math.max(240, viewer.clientWidth - 36);
-      if (zoomMode === 'fit') return Math.min(avail, 960);
-      return Math.round(760 * zoomScale);
+    function isViewerLayoutVisible() {
+      if (!viewer) return false;
+      const vw = viewer.clientWidth || 0;
+      const vh = viewer.clientHeight || 0;
+      if (vw < 120 || vh <= 0) return false;
+      const vRect = typeof viewer.getBoundingClientRect === 'function' ? viewer.getBoundingClientRect() : null;
+      return Boolean(vRect && vRect.width >= 120 && vRect.height > 0);
     }
 
-    function applyZoom() {
-      const w = computePageWidth();
-      document.querySelectorAll('.page-card').forEach(card => {
+    function getEffectiveViewerWidth(fallbackPageWidth = 0) {
+      const vw = viewer ? (viewer.clientWidth || 0) : 0;
+      if (vw >= 120) {
+        lastValidViewerWidth = vw;
+        return vw;
+      }
+      if (viewer && typeof viewer.getBoundingClientRect === 'function') {
+        const rectW = Math.round(viewer.getBoundingClientRect().width || 0);
+        if (rectW >= 120) {
+          lastValidViewerWidth = rectW;
+          return rectW;
+        }
+      }
+      if (lastValidViewerWidth >= 120) {
+        return lastValidViewerWidth;
+      }
+      if (Number.isFinite(fallbackPageWidth) && fallbackPageWidth >= 240) {
+        return Math.round(fallbackPageWidth) + 36;
+      }
+      if (viewer && typeof viewer.querySelector === 'function') {
+        const existingCard = viewer.querySelector('.page-card');
+        if (existingCard) {
+          const cardW = parseFloat(existingCard.style.width) || existingCard.offsetWidth || 0;
+          if (cardW >= 240) return Math.round(cardW) + 36;
+        }
+      }
+      return 0;
+    }
+
+    function computePageWidth(fallbackPageWidth = 0) {
+      if (zoomMode === 'fit') {
+        const effVw = getEffectiveViewerWidth(fallbackPageWidth);
+        if (effVw > 0) {
+          return Math.min(Math.max(240, effVw - 36), 960);
+        }
+        if (Number.isFinite(fallbackPageWidth) && fallbackPageWidth >= 240) {
+          return Math.min(Math.round(fallbackPageWidth), 960);
+        }
+        return 240;
+      }
+      const safeScale = (Number.isFinite(zoomScale) && zoomScale >= 0.45 && zoomScale <= 5.0) ? zoomScale : 1.0;
+      return Math.round(760 * safeScale);
+    }
+
+    function syncZoomToolbarUi() {
+      if (zoomLabel) {
+        zoomLabel.textContent = zoomMode === 'fit' ? '适应' : Math.round(zoomScale * 100) + '%';
+      }
+      if (fitBtn) {
+        fitBtn.classList.toggle('active', zoomMode === 'fit');
+      }
+    }
+
+    function cardsNeedZoomSync() {
+      if (!viewer || typeof viewer.querySelector !== 'function') return false;
+      const firstCard = viewer.querySelector('.page-card');
+      if (!firstCard) return false;
+      const targetW = computePageWidth();
+      const curW = parseFloat(firstCard.style.width) || firstCard.offsetWidth || 0;
+      return Math.abs(curW - targetW) >= 0.5;
+    }
+
+    function applyZoom(opts = {}) {
+      const preserveAnchor = Boolean(opts && opts.preserveScroll === true);
+      const explicitAnchor = (opts && opts.anchor) || null;
+      const fallbackW = (opts && Number.isFinite(opts.fallbackWidth)) ? opts.fallbackWidth : 0;
+      const skipIfHidden = Boolean(opts && opts.skipIfHidden === true);
+      if (skipIfHidden && zoomMode === 'fit' && (!viewer || (viewer.clientWidth || 0) < 120)) {
+        syncZoomToolbarUi();
+        return false;
+      }
+      const cards = document.querySelectorAll('.page-card');
+      const w = computePageWidth(fallbackW);
+      let anyWidthChanged = false;
+      cards.forEach(card => {
+        const curW = parseFloat(card.style.width) || 0;
+        if (Math.abs(curW - w) >= 0.5) anyWidthChanged = true;
+      });
+      const anchor = (preserveAnchor && anyWidthChanged && cards.length)
+        ? (explicitAnchor || captureViewerScrollAnchor())
+        : null;
+      cards.forEach(card => {
         card.style.width = w + 'px';
         const pw = Number(card.dataset.pw) || 612;
         card.style.setProperty('--page-scale', (w / pw).toFixed(5));
       });
-      zoomLabel.textContent = zoomMode === 'fit' ? '适应' : Math.round(zoomScale * 100) + '%';
-      fitBtn.classList.toggle('active', zoomMode === 'fit');
+      lastAppliedPageWidth = w;
+      syncZoomToolbarUi();
+      if (anchor) {
+        restoreViewerScrollAnchor(anchor);
+      }
+      return anyWidthChanged;
+    }
+
+    function flushPendingViewportRestore() {
+      if (!pendingViewportRestore) return false;
+      const pending = pendingViewportRestore;
+      if (pending.epoch !== fileSwitchEpoch || pending.lockSeq !== viewerScrollLockSeq) {
+        pendingViewportRestore = null;
+        return false;
+      }
+      if (!isViewerLayoutVisible()) return false;
+      pendingViewportRestore = null;
+      const prevW = lastAppliedPageWidth;
+      applyZoom({ preserveScroll: false, skipIfHidden: true });
+      if (pending.preserveScroll && pending.anchor) {
+        restoreViewerScrollAnchor(pending.anchor);
+        requestAnimationFrame(() => {
+          if (pending.epoch !== fileSwitchEpoch || pending.lockSeq !== viewerScrollLockSeq) return;
+          if (!isViewerLayoutVisible()) return;
+          if (cardsNeedZoomSync()) {
+            applyZoom({ preserveScroll: false, skipIfHidden: true });
+          }
+          restoreViewerScrollAnchor(pending.anchor);
+          lastKnownViewportAnchor = captureViewerScrollAnchor();
+        });
+      } else if (prevW !== lastAppliedPageWidth) {
+        requestAnimationFrame(() => {
+          if (pending.epoch !== fileSwitchEpoch || pending.lockSeq !== viewerScrollLockSeq) return;
+          if (!isViewerLayoutVisible()) return;
+          if (cardsNeedZoomSync()) {
+            applyZoom({ preserveScroll: false, skipIfHidden: true });
+          }
+        });
+      }
+      return true;
+    }
+
+    function syncViewportAfterLayoutChange() {
+      if (!isViewerLayoutVisible()) return;
+      const vw = viewer.clientWidth || 0;
+      if (vw >= 120) lastValidViewerWidth = vw;
+      if (flushPendingViewportRestore()) return;
+      if (zoomMode === 'fit' && cardsNeedZoomSync()) {
+        applyZoom({ preserveScroll: true, skipIfHidden: true });
+      }
     }
 
     function setZoomAround(newScale, clientX, clientY) {
       viewerScrollLockSeq += 1;
+      pendingViewportRestore = null;
       const clamped = Math.max(0.45, Math.min(5.0, newScale));
       const rect = viewer.getBoundingClientRect();
       const relX = (clientX !== undefined ? clientX - rect.left : viewer.clientWidth / 2);
@@ -15421,6 +15586,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
 
       viewer.scrollLeft = Math.max(0, ratioX * viewer.scrollWidth - relX);
       viewer.scrollTop = Math.max(0, ratioY * viewer.scrollHeight - relY);
+      if (isViewerLayoutVisible()) {
+        captureViewerScrollAnchor();
+      }
     }
 
     let panState = null;
@@ -15884,13 +16052,41 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const prevTop = (viewer && viewer.scrollTop) || 0;
       const prevLeft = (viewer && viewer.scrollLeft) || 0;
       const cards = viewer ? viewer.querySelectorAll('.page-card') : [];
+      const firstCardW = (cards && cards.length)
+        ? (parseFloat(cards[0].style.width) || cards[0].offsetWidth || 0)
+        : 0;
+      const fallbackPageW = firstCardW >= 240 ? firstCardW : (lastAppliedPageWidth || 0);
+      const fallbackAnchor = () => {
+        if (lastKnownViewportAnchor) {
+          return {
+            ...lastKnownViewportAnchor,
+            zoomMode,
+            zoomScale,
+            pageWidth: lastKnownViewportAnchor.pageWidth || fallbackPageW,
+            viewerWidth: lastValidViewerWidth || lastKnownViewportAnchor.viewerWidth || 0,
+          };
+        }
+        return {
+          page: currentPage || 1,
+          relY: 0,
+          relX: 0,
+          scrollTop: prevTop,
+          scrollLeft: prevLeft,
+          zoomMode,
+          zoomScale,
+          pageWidth: fallbackPageW,
+          viewerWidth: lastValidViewerWidth || 0,
+        };
+      };
       if (!cards || !cards.length) {
-        return { page: currentPage || 1, relY: 0, scrollTop: prevTop, scrollLeft: prevLeft };
+        return fallbackAnchor();
       }
       const vRect = typeof viewer.getBoundingClientRect === 'function' ? viewer.getBoundingClientRect() : null;
-      if (!vRect || !vRect.height) {
-        return { page: currentPage || 1, relY: 0, scrollTop: prevTop, scrollLeft: prevLeft };
+      const vw = (viewer && viewer.clientWidth) || (vRect ? Math.round(vRect.width || 0) : 0);
+      if (!vRect || !vRect.height || vw < 120) {
+        return fallbackAnchor();
       }
+      lastValidViewerWidth = vw;
       const probeY = vRect.top + Math.min(80, vRect.height * 0.15);
       let anchorCard = null;
       for (const c of cards) {
@@ -15901,13 +16097,30 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         }
       }
       if (!anchorCard) anchorCard = cards[cards.length - 1];
-      const pg = Number(anchorCard.dataset.page) || currentPage || 1;
       const cRect = anchorCard.getBoundingClientRect();
+      const cardH = cRect.height || anchorCard.offsetHeight || 0;
+      if (cardH <= 0) {
+        return fallbackAnchor();
+      }
+      const pg = Number(anchorCard.dataset.page) || currentPage || 1;
       const cardTopInViewer = (cRect.top - vRect.top) + prevTop;
-      const cardH = Math.max(1, cRect.height || anchorCard.offsetHeight || 1);
       const rawRel = (prevTop - cardTopInViewer) / cardH;
       const relY = Number.isFinite(rawRel) ? Math.max(-0.25, Math.min(1.05, rawRel)) : 0;
-      return { page: pg, relY, scrollTop: prevTop, scrollLeft: prevLeft };
+      const maxScrollX = Math.max(0, (viewer.scrollWidth || 0) - (viewer.clientWidth || 0));
+      const relX = maxScrollX > 0 ? Math.max(0, Math.min(1, prevLeft / maxScrollX)) : 0;
+      const snap = {
+        page: pg,
+        relY,
+        relX,
+        scrollTop: prevTop,
+        scrollLeft: prevLeft,
+        zoomMode,
+        zoomScale,
+        pageWidth: parseFloat(anchorCard.style.width) || cRect.width || fallbackPageW,
+        viewerWidth: vw,
+      };
+      lastKnownViewportAnchor = snap;
+      return snap;
     }
 
     function restoreViewerScrollAnchor(anchor) {
@@ -15919,17 +16132,28 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!targetCard) return clampedPg;
       const vRect = typeof viewer.getBoundingClientRect === 'function' ? viewer.getBoundingClientRect() : null;
       const cRect = typeof targetCard.getBoundingClientRect === 'function' ? targetCard.getBoundingClientRect() : null;
-      if (vRect && cRect && (cRect.height || targetCard.offsetHeight)) {
+      if (vRect && vRect.height > 0 && cRect && (cRect.height || targetCard.offsetHeight)) {
         const cardTopInViewer = (cRect.top - vRect.top) + (viewer.scrollTop || 0);
         const cardH = Math.max(1, cRect.height || targetCard.offsetHeight || 1);
-        const desiredTop = Math.max(0, Math.round(cardTopInViewer + (anchor.relY || 0) * cardH));
+        const desiredTop = (clampedPg === 1 && Number.isFinite(anchor.scrollTop) && anchor.scrollTop <= 1 && (anchor.relY || 0) <= 0)
+          ? 0
+          : Math.max(0, Math.round(cardTopInViewer + (anchor.relY || 0) * cardH));
         viewer.scrollTop = desiredTop;
       } else if (Number.isFinite(anchor.scrollTop)) {
         viewer.scrollTop = Math.max(0, anchor.scrollTop);
       }
-      viewer.scrollLeft = Math.max(0, anchor.scrollLeft || 0);
+      if (zoomMode === 'fit') {
+        viewer.scrollLeft = 0;
+      } else {
+        const maxScrollX = Math.max(0, (viewer.scrollWidth || 0) - (viewer.clientWidth || 0));
+        if (maxScrollX > 0 && Number.isFinite(anchor.relX)) {
+          viewer.scrollLeft = Math.max(0, Math.min(maxScrollX, Math.round(anchor.relX * maxScrollX)));
+        } else {
+          viewer.scrollLeft = Math.max(0, anchor.scrollLeft || 0);
+        }
+      }
       currentPage = clampedPg;
-      if (document.activeElement !== pageInput) {
+      if (pageInput && document.activeElement !== pageInput) {
         pageInput.value = clampedPg;
       }
       return clampedPg;
@@ -15938,8 +16162,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function buildPages(meta, preserveScroll = false, epoch = fileSwitchEpoch, explicitAnchor = null) {
       const anchor = preserveScroll ? (explicitAnchor || captureViewerScrollAnchor()) : null;
       const lockSeq = ++viewerScrollLockSeq;
-      if (preserveScroll) suppressAutoFollowBriefly(900);
-      const w = computePageWidth();
+      if (preserveScroll) {
+        suppressAutoFollowBriefly(900);
+      } else {
+        lastKnownViewportAnchor = null;
+        pendingViewportRestore = null;
+      }
+      const w = computePageWidth(anchor ? anchor.pageWidth : 0);
 
       if (IS_MCP_APP) {
         revokeAllBlobUrls();
@@ -15954,14 +16183,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const hintPg = anchor ? Math.max(1, Math.min(meta.page_count || 1, Number(anchor.page) || 1)) : 1;
       for (let i = 0; i < meta.page_count; i++) {
         const p = pagesArr[i] || { w: 612, h: 792 };
+        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
+        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
-        card.dataset.pw = String(p.w);
-        card.dataset.ph = String(p.h);
+        card.dataset.pw = String(pw);
+        card.dataset.ph = String(ph);
         card.style.width = w + 'px';
-        card.style.setProperty('--page-scale', (w / p.w).toFixed(5));
-        card.style.aspectRatio = `${p.w} / ${p.h}`;
+        card.style.setProperty('--page-scale', (w / pw).toFixed(5));
+        card.style.aspectRatio = `${pw} / ${ph}`;
 
         const img = document.createElement('img');
         img.loading = IS_MCP_APP ? 'eager' : (Math.abs((i + 1) - hintPg) <= 1 ? 'eager' : 'lazy');
@@ -15990,11 +16221,17 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         cards.push(card);
       }
 
+      lastAppliedPageWidth = w;
+      syncZoomToolbarUi();
       if (typeof viewerInner.replaceChildren === 'function') {
         viewerInner.replaceChildren(frag);
       } else {
         viewerInner.textContent = '';
         viewerInner.appendChild(frag);
+      }
+
+      if (isViewerLayoutVisible() && cardsNeedZoomSync()) {
+        applyZoom({ preserveScroll: false, skipIfHidden: true });
       }
 
       let restoredPg = 1;
@@ -16045,9 +16282,24 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         loadTextLayer(meta.file, epoch);
       }
 
-      if (preserveScroll && anchor) {
+      if (!isViewerLayoutVisible()) {
+        pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: Boolean(preserveScroll && anchor) };
+      } else {
+        pendingViewportRestore = null;
         requestAnimationFrame(() => {
-          if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
+          if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) {
+            if (!isViewerLayoutVisible()) {
+              pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: Boolean(preserveScroll && anchor) };
+              return;
+            }
+            if (cardsNeedZoomSync()) {
+              applyZoom({ preserveScroll: false, skipIfHidden: true });
+            }
+            if (preserveScroll && anchor) {
+              restoreViewerScrollAnchor(anchor);
+              lastKnownViewportAnchor = captureViewerScrollAnchor();
+            }
+          }
         });
       }
     }
@@ -17261,7 +17513,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    function applyLoadedMeta(meta, preserveScroll = false, isAuto = false, epoch = fileSwitchEpoch) {
+    function applyLoadedMeta(meta, preserveScroll = false, isAuto = false, epoch = fileSwitchEpoch, forceRebuild = false) {
       if (!meta || epoch !== fileSwitchEpoch) return;
       const prevTexMtime = currentMeta ? currentMeta.tex_mtime : 0;
       if (meta.pdf_path) currentPdfPath = meta.pdf_path;
@@ -17274,7 +17526,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
       updateOpenTexButton();
       const filesChanged = !currentMeta || JSON.stringify(currentMeta.files || []) !== JSON.stringify(meta.files || []);
-      const changed = !currentMeta || currentMeta.file !== meta.file || currentMeta.mtime !== meta.mtime;
+      const changed = forceRebuild || !currentMeta || currentMeta.file !== meta.file || currentMeta.mtime !== meta.mtime;
       if (changed) {
         liveDot.classList.add('updating');
         currentMeta = meta;
@@ -17360,7 +17612,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       }
     }
 
-    async function loadMeta(preserveScroll = false, isAuto = false) {
+    async function loadMeta(preserveScroll = false, isAuto = false, forceRebuild = false) {
       if (isAuto && (metaInFlight || document.hidden)) return;
       if (IS_MCP_APP && !currentPdfPath && !currentFile) return;
       const epoch = fileSwitchEpoch;
@@ -17393,7 +17645,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (reqFile && meta.file !== reqFile && currentFile === reqFile) {
           currentFile = meta.file;
         }
-        applyLoadedMeta(meta, preserveScroll, isAuto, epoch);
+        applyLoadedMeta(meta, preserveScroll, isAuto, epoch, forceRebuild);
       } catch (e) {
         if (e?.name !== 'AbortError') console.error(e);
       } finally {
@@ -17462,6 +17714,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     function updateCurrentPageOnScroll() {
       const cards = viewer.querySelectorAll('.page-card');
       if (!cards.length) return;
+      if (!isViewerLayoutVisible()) return;
       const vRect = viewer.getBoundingClientRect();
       const vTop = vRect.top;
       const vBot = vRect.bottom;
@@ -17488,6 +17741,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!suppressNextAutoFollow) {
           highlightZhCards(true);
         }
+      }
+      if (!pendingViewportRestore) {
+        captureViewerScrollAnchor();
       }
     }
 
@@ -17634,7 +17890,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         zhPane.style.flex = `0 0 ${pct.toFixed(1)}%`;
         viewer.style.flex = `1 1 ${(100 - pct).toFixed(1)}%`;
       }
-      if (zoomMode === 'fit') applyZoom();
+      if (zoomMode === 'fit') applyZoom({ preserveScroll: true, skipIfHidden: true });
       if (isTexPaneVisible()) {
         if (texWrap) scheduleRenderTexGutter(80);
         scheduleRenderTexHighlight(60);
@@ -17882,8 +18138,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       setZoomAround(base - 0.2);
     };
     fitBtn.onclick = () => {
+      viewerScrollLockSeq += 1;
+      pendingViewportRestore = null;
       zoomMode = 'fit';
-      applyZoom();
+      applyZoom({ preserveScroll: true });
       viewer.scrollLeft = 0;
       scheduleSaveUiState();
     };
@@ -19027,9 +19285,11 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (metaAbortCtrl) metaAbortCtrl.abort();
       if (zhAbortCtrl) zhAbortCtrl.abort();
       if (textAbortCtrl) textAbortCtrl.abort();
-      currentMeta = null;
+      if (isViewerLayoutVisible()) {
+        captureViewerScrollAnchor();
+      }
       currentZh = null;
-      loadMeta(true, false);
+      loadMeta(true, false, true);
       loadZh(false);
       if (isTexPaneVisible() && !texDirty) {
         loadTex(false, false);
@@ -19057,7 +19317,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     });
     viewer.addEventListener('scroll', updateCurrentPageOnScroll, { passive: true });
     window.addEventListener('resize', () => {
-      if (zoomMode === 'fit') applyZoom();
+      if (!flushPendingViewportRestore() && zoomMode === 'fit') {
+        applyZoom({ preserveScroll: true, skipIfHidden: true });
+      }
       if (isTexPaneVisible()) {
         scheduleRenderTexGutter(80);
         scheduleRenderTexHighlight(60);
@@ -19092,9 +19354,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (viewer) {
         const viewerRo = new ResizeObserver(() => {
           const vw = viewer.clientWidth || 0;
-          if (vw === _roViewerLastW) return;
+          if (vw < 120) return; // Hidden/collapsed pane: never shrink pages to 240px or clobber scrollTop
+          lastValidViewerWidth = vw;
+          if (flushPendingViewportRestore()) {
+            _roViewerLastW = vw;
+            return;
+          }
+          const needsFitSync = zoomMode === 'fit' && cardsNeedZoomSync();
+          if (vw === _roViewerLastW && !needsFitSync) return;
           _roViewerLastW = vw;
-          if (zoomMode === 'fit') applyZoom();
+          if (zoomMode === 'fit') applyZoom({ preserveScroll: true, skipIfHidden: true });
         });
         viewerRo.observe(viewer);
       }
@@ -19193,6 +19462,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
+        requestAnimationFrame(() => {
+          syncViewportAfterLayoutChange();
+        });
         if (!IS_MCP_APP || currentPdfPath || currentFile) {
           loadMeta(true, true);
           loadZh(true);
@@ -20797,7 +21069,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         exitDiffPdfBtn.textContent = '📄 切回公共 PDF';
       }
 
-      const w = computePageWidth();
+      const w = computePageWidth(anchor ? anchor.pageWidth : 0);
       fileSwitchEpoch += 1;
       if (textAbortCtrl) {
         try { textAbortCtrl.abort(); } catch (_) {}
@@ -20811,14 +21083,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cards = [];
       const frag = document.createDocumentFragment();
       info.pages.forEach((p, i) => {
+        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
+        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
-        card.dataset.pw = String(p.w || 612);
-        card.dataset.ph = String(p.h || 792);
+        card.dataset.pw = String(pw);
+        card.dataset.ph = String(ph);
         card.style.width = w + 'px';
-        card.style.setProperty('--page-scale', (w / (p.w || 612)).toFixed(5));
-        card.style.aspectRatio = `${p.w || 612} / ${p.h || 792}`;
+        card.style.setProperty('--page-scale', (w / pw).toFixed(5));
+        card.style.aspectRatio = `${pw} / ${ph}`;
         const img = document.createElement('img');
         img.draggable = false;
         img.alt = `User Build Page ${i + 1}`;
@@ -20835,23 +21109,43 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
           if (!rect.width || !rect.height) return;
           const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
           const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-          runSynctexInverse(i + 1, nx * (p.w || 612), ny * (p.h || 792), nx, ny);
+          runSynctexInverse(i + 1, nx * pw, ny * ph, nx, ny);
         });
         card.dataset.previewUrl = `${collabState.apiBase}/user_pdf/page/${i}.svg?user=${encodeURIComponent(uName)}&v=${encodeURIComponent(info.pdf_mtime || Date.now())}`;
         frag.appendChild(card);
         cards.push(card);
       });
+      lastAppliedPageWidth = w;
+      syncZoomToolbarUi();
       if (typeof viewerInner.replaceChildren === 'function') {
         viewerInner.replaceChildren(frag);
       } else {
         viewerInner.textContent = '';
         viewerInner.appendChild(frag);
       }
+      if (isViewerLayoutVisible() && cardsNeedZoomSync()) {
+        applyZoom({ preserveScroll: false, skipIfHidden: true });
+      }
       const restoredPg = restoreViewerScrollAnchor(anchor);
       observeCollabPreviewCards(cards, epoch, restoredPg);
-      requestAnimationFrame(() => {
-        if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
-      });
+      if (!isViewerLayoutVisible()) {
+        pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: true };
+      } else {
+        pendingViewportRestore = null;
+        requestAnimationFrame(() => {
+          if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) {
+            if (!isViewerLayoutVisible()) {
+              pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: true };
+              return;
+            }
+            if (cardsNeedZoomSync()) {
+              applyZoom({ preserveScroll: false, skipIfHidden: true });
+            }
+            restoreViewerScrollAnchor(anchor);
+            lastKnownViewportAnchor = captureViewerScrollAnchor();
+          }
+        });
+      }
     }
 
     async function collabPublishSharedPdf() {
@@ -20923,7 +21217,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (publishSharedPdfBtn) publishSharedPdfBtn.style.display = 'none';
       if (cleanCacheRecompileBtn) cleanCacheRecompileBtn.style.display = 'none';
       if (exitDiffPdfBtn) exitDiffPdfBtn.textContent = '📄 切回公共 PDF';
-      const w = computePageWidth();
+      const w = computePageWidth(anchor ? anchor.pageWidth : 0);
       fileSwitchEpoch += 1;
       if (textAbortCtrl) {
         try { textAbortCtrl.abort(); } catch (_) {}
@@ -20936,14 +21230,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cards = [];
       const frag = document.createDocumentFragment();
       info.pages.forEach((p, i) => {
+        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
+        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
-        card.dataset.pw = String(p.w || 612);
-        card.dataset.ph = String(p.h || 792);
+        card.dataset.pw = String(pw);
+        card.dataset.ph = String(ph);
         card.style.width = w + 'px';
-        card.style.setProperty('--page-scale', (w / (p.w || 612)).toFixed(5));
-        card.style.aspectRatio = `${p.w || 612} / ${p.h || 792}`;
+        card.style.setProperty('--page-scale', (w / pw).toFixed(5));
+        card.style.aspectRatio = `${pw} / ${ph}`;
         const img = document.createElement('img');
         img.draggable = false;
         img.alt = `Draft Preview Page ${i + 1}`;
@@ -20959,17 +21255,37 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         frag.appendChild(card);
         cards.push(card);
       });
+      lastAppliedPageWidth = w;
+      syncZoomToolbarUi();
       if (typeof viewerInner.replaceChildren === 'function') {
         viewerInner.replaceChildren(frag);
       } else {
         viewerInner.textContent = '';
         viewerInner.appendChild(frag);
       }
+      if (isViewerLayoutVisible() && cardsNeedZoomSync()) {
+        applyZoom({ preserveScroll: false, skipIfHidden: true });
+      }
       const restoredPg = restoreViewerScrollAnchor(anchor);
       observeCollabPreviewCards(cards, epoch, restoredPg);
-      requestAnimationFrame(() => {
-        if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) restoreViewerScrollAnchor(anchor);
-      });
+      if (!isViewerLayoutVisible()) {
+        pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: true };
+      } else {
+        pendingViewportRestore = null;
+        requestAnimationFrame(() => {
+          if (epoch === fileSwitchEpoch && lockSeq === viewerScrollLockSeq) {
+            if (!isViewerLayoutVisible()) {
+              pendingViewportRestore = { anchor, epoch, lockSeq, preserveScroll: true };
+              return;
+            }
+            if (cardsNeedZoomSync()) {
+              applyZoom({ preserveScroll: false, skipIfHidden: true });
+            }
+            restoreViewerScrollAnchor(anchor);
+            lastKnownViewportAnchor = captureViewerScrollAnchor();
+          }
+        });
+      }
     }
 
     async function collabMergeCommitDraft() {
