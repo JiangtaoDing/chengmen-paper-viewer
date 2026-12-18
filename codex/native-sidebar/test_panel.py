@@ -30,6 +30,30 @@ class PanelTest(unittest.TestCase):
         self.assertIn("__CHENGMEN_MCP_BRIDGE__", resource["text"])
         self.assertIn("error", self.call("resources/read", uri="ui://other"))
 
+    def test_chat_and_menu_share_one_native_resource(self):
+        direct = Panel(self.root, host_mode="app", direct=True)
+        result = direct.handle_message(
+            dict(jsonrpc="2.0", id=5, method="tools/list", params={})
+        )["result"]
+        opener = next(t for t in result["tools"] if t["name"] == "open_paper")
+        self.assertNotIn("entrypoints", opener["_meta"]["openai/ui"])
+        self.assertEqual(opener["_meta"]["ui"]["resourceUri"], URI)
+        self.assertEqual(
+            opener["_meta"]["openai/ui"]["preferredDisplayMode"], "fullscreen"
+        )
+        self.test_entrypoint()
+
+    def test_upgrade_guard(self):
+        from install import standard_entry
+
+        legacy = dict(
+            command="python", args=["-B", "/tools/chengmen-paper-viewer/mcp_server.py"]
+        )
+        self.assertTrue(standard_entry(legacy))
+        self.assertFalse(standard_entry(dict(legacy, enabled=False)))
+        self.assertFalse(standard_entry(dict(legacy, env={"CUSTOM": "1"})))
+        self.assertFalse(standard_entry(dict(legacy, args=["/another/mcp_server.py"])))
+
     def test_open(self):
         pdf = self.root / "sample.pdf"
         with pymupdf.open() as doc:

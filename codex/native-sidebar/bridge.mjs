@@ -188,6 +188,12 @@ function initChengmenMcpBridge() {
           connected = true;
           connectError = null;
           const ctx = app.getHostContext();
+          // Older Codex tool registrations start inline. Request a pane once per mount.
+          if (ctx?.displayMode !== 'fullscreen' &&
+              (!ctx?.availableDisplayModes || ctx.availableDisplayModes.includes('fullscreen'))) {
+            app.requestDisplayMode({mode: 'fullscreen'}).catch(err =>
+              console.warn('Chengmen panel request declined:', err.message));
+          }
           if (ctx) {
             lastHostContext = { ...(lastHostContext || {}), ...ctx };
             applyHostContextToDocument(lastHostContext);

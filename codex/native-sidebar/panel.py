@@ -34,6 +34,15 @@ for tool in TOOLS:
 
 
 class Panel(cm.ChengmenMcpServer):
+    def __init__(self, *args, direct=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.direct = direct
+        self.tools = copy.deepcopy(TOOLS)
+        if direct:
+            # Keep one manual menu item even when both servers are installed.
+            opener = next(t for t in self.tools if t["name"] == "open_paper")
+            opener["_meta"]["openai/ui"].pop("entrypoints")
+
     @staticmethod
     def _read_ui_html():
         bridge = (HERE / "mcp_bridge.js").read_text(encoding="utf-8")
@@ -65,9 +74,11 @@ class Panel(cm.ChengmenMcpServer):
             return reply
         result = reply["result"]
         if method == "initialize":
-            result["serverInfo"].update(name="chengmen-panel", title=TITLE)
+            result["serverInfo"].update(
+                name="chengmen-direct" if self.direct else "chengmen-panel", title=TITLE
+            )
         elif method == "tools/list":
-            result["tools"] = TOOLS
+            result["tools"] = self.tools
         elif method == "resources/list":
             result["resources"] = [RESOURCE]
         elif method == "resources/read":
@@ -84,5 +95,9 @@ class Panel(cm.ChengmenMcpServer):
 
 if __name__ == "__main__":
     sys.exit(
-        Panel(Path.home() / ".chengmen_paper_viewer", host_mode="app").serve_stdio()
+        Panel(
+            Path.home() / ".chengmen_paper_viewer",
+            host_mode="app",
+            direct="--direct" in sys.argv[1:],
+        ).serve_stdio()
     )

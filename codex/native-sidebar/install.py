@@ -53,6 +53,77 @@ def prepare(home, python):
     return market
 
 
+def standard_entry(entry):
+    """Only migrate plain Chengmen registrations, never custom commands or policies."""
+    if set(entry) != {"command", "args"}:
+        return False
+    if Path(entry["command"]).stem.lower() not in {"python", "python3", "pythonw"}:
+        return False
+    args = list(entry["args"])
+    if args[:2] == ["-X", "utf8"]:
+        args = args[2:]
+    if args[:1] == ["-B"]:
+        args = args[1:]
+    if not args:
+        return False
+    script = Path(args[0]).as_posix()
+    if script.endswith("/codex/native-sidebar/panel.py"):
+        return args[1:] == ["--direct"]
+    if script.endswith("/chengmen-codex/native-entry/panel.py"):
+        return len(args) == 1
+    if not script.endswith("/chengmen-paper-viewer/mcp_server.py"):
+        return False
+    return args[1:] in ([], ["--host-mode", "auto"]) or (
+        len(args) == 3
+        and args[1] == "--data-dir"
+        and Path(args[2]) == Path.home() / ".chengmen_paper_viewer"
+    )
+
+
+def register_direct(cli, home, python):
+    config = home / "config.toml"
+    servers = json.loads(
+        subprocess.check_output([cli, "mcp", "list", "--json"], encoding="utf-8")
+    )
+    if any(s["name"] == "chengmen_viewer" for s in servers):
+        try:
+            import tomllib
+        except ImportError:
+            print(
+                "Keeping existing chengmen_viewer. Use Python 3.11+ to check legacy settings."
+            )
+            return False
+        entry = (
+            tomllib.loads(config.read_text(encoding="utf-8-sig"))
+            .get("mcp_servers", {})
+            .get("chengmen_viewer", {})
+            if config.exists()
+            else {}
+        )
+        if not standard_entry(entry):
+            print(
+                "Preserved custom chengmen_viewer configuration. Use chengmen_panel.open_paper."
+            )
+            return False
+    subprocess.run(
+        [
+            cli,
+            "mcp",
+            "add",
+            "chengmen_viewer",
+            "--",
+            str(python),
+            "-X",
+            "utf8",
+            "-B",
+            str(HERE / "panel.py"),
+            "--direct",
+        ],
+        check=True,
+    )
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -110,7 +181,9 @@ def main():
     subprocess.run([cli, "plugin", "marketplace", "add", str(market)], check=True)
     subprocess.run([cli, "plugin", "add", NAME + "@" + MARKET], check=True)
     subprocess.run([cli, "mcp", "get", "chengmen_panel"], check=True)
-    print("Restart Codex and open Chengmen from the conversation panel menu.")
+    if register_direct(cli, home, python):
+        subprocess.run([cli, "mcp", "get", "chengmen_viewer"], check=True)
+    print("Restart Codex once, then ask: Open my paper in Chengmen.")
 
 
 if __name__ == "__main__":

@@ -10,9 +10,9 @@ cd chengmen-sidebar
 python codex/native-sidebar/install.py
 ```
 
-重启 Codex，在会话右侧「＋」里选择 **Chengmen 论文双语阅读器**，或说“用 chengmen_panel 在原生侧栏打开当前论文”。看到 127.0.0.1 地址栏说明打开的是网页版。[安装要求、旧版迁移和排查](codex/native-sidebar/README.md)
+安装后重启一次 Codex，在论文项目里直接说 **“打开当前论文双语阅读器”** 或 **“在右侧打开 main.pdf”**。插件会请求在会话右侧显示原生面板，无需先点「＋」。脚本同时注册独立的对话入口 chengmen_viewer 和菜单插件 chengmen_panel。看到 127.0.0.1 地址栏说明打开的是网页版。[安装要求、旧版迁移和排查](codex/native-sidebar/README.md)
 
-For Codex Desktop use the source installer above, restart Codex and select Chengmen from the conversation panel menu. The bundled frontend does not require npm. Antigravity users can continue with the existing installation below.
+For Codex Desktop use the source installer above, restart Codex once, then ask “Open my paper in Chengmen.” The bundled frontend does not require npm. Antigravity users can continue with the existing installation below.
 
 ## Antigravity & standalone viewer
 

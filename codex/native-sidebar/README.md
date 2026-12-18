@@ -23,23 +23,26 @@ python codex/native-sidebar/install.py --codex $cli
 
 ## 从旧版升级
 
-如果看到 127.0.0.1 地址栏，当前打开的是网页。请先保存修改再关闭网页标签。在旧版安装目录之外克隆本仓库，执行上面的命令。若已安装此脚本生成的 chengmen-sidebar 版本，可在专用、无本地修改的克隆里执行 `git pull --ff-only` 后再运行安装命令。移除或停用与新面板重名的旧插件前，请先保存所有修改。旧的独立 chengmen_viewer MCP 服务无法创建原生面板。不要在 Antigravity 的安装目录里覆盖安装。
+如果看到 127.0.0.1 地址栏，当前打开的是网页。请先保存修改再关闭网页标签。在旧版安装目录之外克隆本仓库，执行上面的命令。若已安装此脚本生成的 chengmen-sidebar 版本，可在专用、无本地修改的克隆里执行 `git pull --ff-only` 后再运行安装命令。移除或停用与新面板重名的旧插件前，请先保存所有修改。Python 3.11 及以上可自动迁移标准旧版 chengmen_viewer 注册。自定义命令、环境变量、禁用状态或权限设置会保留。在这些情况下可直接说“用 chengmen_panel 打开当前论文”。不要在 Antigravity 的安装目录里覆盖安装。
 
 ## 打开与验证
 
-重启 Codex，查看对话侧栏的加号菜单中是否有「Chengmen 论文双语阅读器」。也可以要求助手用 chengmen_panel.open_paper 打开指定 PDF 的绝对路径。空参数会恢复最近的论文或显示选择界面。中文对照需要对应的 `*_zh.json` 文件。重新编译只更新 PDF，不会翻译新文本。修改正文后需要单独更新中文对照及定位信息，sync_paper_companion 用于校验。阅读器继续使用本机的 ~/.chengmen_paper_viewer 状态目录。源码编辑和编译会操作本地文件，请仅打开可信项目。
+安装后重启一次 Codex。在项目中直接说 **“打开当前论文双语阅读器”**。有多篇论文时可指定 PDF 文件名或绝对路径。插件通过 chengmen_panel 提供菜单及对话入口，同时在 Codex 用户配置里注册 chengmen_viewer 供只加载独立工具的会话使用。两者共享阅读器，只有前者添加菜单项。若宿主以卡片启动，前端会在支持时请求展开为原生面板。空参数会恢复最近的论文或显示选择界面。中文对照需要对应的 `*_zh.json` 文件。重新编译只更新 PDF，不会翻译新文本。修改正文后需要单独更新中文对照及定位信息，sync_paper_companion 用于校验。阅读器继续使用本机的 ~/.chengmen_paper_viewer 状态目录。源码编辑和编译会操作本地文件，请仅打开可信项目。
 
-用 `codex mcp get chengmen_panel` 查看注册信息。若服务已启用但未出现菜单项，请检查当前客户端对 thread 入口的支持。服务注册成功仅说明后端已配置。Windows 隔离安装、协议测试和模拟宿主渲染已验证，真实桌面菜单、协同及编译仍待验证。
+用 `codex mcp get chengmen_panel` 和 `codex mcp get chengmen_viewer` 检查注册。后者的标准启动参数以 `panel.py --direct` 结尾。若服务已启用但未出现菜单项，请检查当前客户端对 thread 入口的支持。服务注册成功仅说明后端已配置。Windows 隔离安装、协议测试和模拟宿主渲染已验证，真实桌面菜单、协同及编译仍待验证。
 
 桥接代码基于本仓库 680e01f 的 mcp_app，移除了 Antigravity 专用的辅助面板请求。界面复用仓库根目录的阅读器代码。仅开发者重建前端时需要 Node.js 20+ 和 npm。可在此目录运行以下命令复测（Python 环境需已安装根目录 requirements.txt 中的依赖）。
 
 ```sh
 npm ci --ignore-scripts
 npm run build
+node --test test_bridge.mjs
 python test_panel.py
 ```
 
 ## 卸载
+
+独立入口存放在 Codex 用户配置里，仅停用菜单插件不会移除它。先运行 `codex mcp get chengmen_viewer`，确认指向本仓库的 `panel.py --direct` 后再执行 `codex mcp remove chengmen_viewer`。若显示自定义服务，请保留该配置。再卸载菜单插件。
 
 ```sh
 codex plugin remove chengmen-paper-viewer@chengmen-sidebar
