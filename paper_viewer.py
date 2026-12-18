@@ -11096,7 +11096,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const targetPage = Math.max(1, Math.min(currentMeta ? currentMeta.page_count : lnk.p, Number(lnk.p)));
       const pageCard = viewer.querySelector(`.page-card[data-page="${targetPage}"]`);
       suppressAutoFollowBriefly(750);
-      viewerScrollLockSeq += 1;
+      cancelPendingViewportRestore();
       currentPage = targetPage;
       pageInput.value = targetPage;
       if (pageCard) {
@@ -11123,7 +11123,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const prev = jumpHistory.pop();
       updateBackJumpBtn();
       suppressAutoFollowBriefly(750);
-      viewerScrollLockSeq += 1;
+      cancelPendingViewportRestore();
       const maxPage = currentMeta ? currentMeta.page_count : prev.page;
       const safePage = Math.max(1, Math.min(maxPage || 1, Number(prev.page) || 1));
       currentPage = safePage;
@@ -11937,7 +11937,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       suppressAutoFollowBriefly(750);
-      viewerScrollLockSeq += 1;
+      cancelPendingViewportRestore();
       currentPage = primary.page;
       pageInput.value = primary.page;
       ensureMcpPageLoaded(primary.page, 8);
@@ -12030,7 +12030,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       suppressAutoFollowBriefly(750);
-      viewerScrollLockSeq += 1;
+      cancelPendingViewportRestore();
       currentPage = primary.page;
       pageInput.value = primary.page;
       ensureMcpPageLoaded(primary.page, 8);
@@ -14047,7 +14047,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         return;
       }
       suppressAutoFollowBriefly(750);
-      viewerScrollLockSeq += 1;
+      cancelPendingViewportRestore();
       currentPage = pageNum;
       pageInput.value = pageNum;
       ensureMcpPageLoaded(pageNum, 8);
@@ -15090,8 +15090,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const frag = document.createDocumentFragment();
       for (let i = 0; i < info.page_count; i++) {
         const p = info.pages[i] || { w: 612, h: 792 };
-        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
-        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
+        const rawW = Number(p && p.w);
+        const rawH = Number(p && p.h);
+        const pw = (Number.isFinite(rawW) && rawW > 0) ? rawW : 612;
+        const ph = (Number.isFinite(rawH) && rawH > 0) ? rawH : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
@@ -15162,7 +15164,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               applyZoom({ preserveScroll: false, skipIfHidden: true });
             }
             restoreViewerScrollAnchor(anchor);
-            lastKnownViewportAnchor = captureViewerScrollAnchor();
+            captureViewerScrollAnchor();
           }
         });
       }
@@ -15458,14 +15460,16 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       return 0;
     }
 
+    function cancelPendingViewportRestore() {
+      viewerScrollLockSeq += 1;
+      pendingViewportRestore = null;
+    }
+
     function computePageWidth(fallbackPageWidth = 0) {
       if (zoomMode === 'fit') {
         const effVw = getEffectiveViewerWidth(fallbackPageWidth);
         if (effVw > 0) {
           return Math.min(Math.max(240, effVw - 36), 960);
-        }
-        if (Number.isFinite(fallbackPageWidth) && fallbackPageWidth >= 240) {
-          return Math.min(Math.round(fallbackPageWidth), 960);
         }
         return 240;
       }
@@ -15496,7 +15500,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const explicitAnchor = (opts && opts.anchor) || null;
       const fallbackW = (opts && Number.isFinite(opts.fallbackWidth)) ? opts.fallbackWidth : 0;
       const skipIfHidden = Boolean(opts && opts.skipIfHidden === true);
-      if (skipIfHidden && zoomMode === 'fit' && (!viewer || (viewer.clientWidth || 0) < 120)) {
+      if (skipIfHidden && zoomMode === 'fit' && !isViewerLayoutVisible()) {
         syncZoomToolbarUi();
         return false;
       }
@@ -15510,11 +15514,13 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const anchor = (preserveAnchor && anyWidthChanged && cards.length)
         ? (explicitAnchor || captureViewerScrollAnchor())
         : null;
-      cards.forEach(card => {
-        card.style.width = w + 'px';
-        const pw = Number(card.dataset.pw) || 612;
-        card.style.setProperty('--page-scale', (w / pw).toFixed(5));
-      });
+      if (anyWidthChanged) {
+        cards.forEach(card => {
+          card.style.width = w + 'px';
+          const pw = Number(card.dataset.pw) || 612;
+          card.style.setProperty('--page-scale', (w / pw).toFixed(5));
+        });
+      }
       lastAppliedPageWidth = w;
       syncZoomToolbarUi();
       if (anchor) {
@@ -15538,17 +15544,23 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         restoreViewerScrollAnchor(pending.anchor);
         requestAnimationFrame(() => {
           if (pending.epoch !== fileSwitchEpoch || pending.lockSeq !== viewerScrollLockSeq) return;
-          if (!isViewerLayoutVisible()) return;
+          if (!isViewerLayoutVisible()) {
+            pendingViewportRestore = pending;
+            return;
+          }
           if (cardsNeedZoomSync()) {
             applyZoom({ preserveScroll: false, skipIfHidden: true });
           }
           restoreViewerScrollAnchor(pending.anchor);
-          lastKnownViewportAnchor = captureViewerScrollAnchor();
+          captureViewerScrollAnchor();
         });
       } else if (prevW !== lastAppliedPageWidth) {
         requestAnimationFrame(() => {
           if (pending.epoch !== fileSwitchEpoch || pending.lockSeq !== viewerScrollLockSeq) return;
-          if (!isViewerLayoutVisible()) return;
+          if (!isViewerLayoutVisible()) {
+            pendingViewportRestore = pending;
+            return;
+          }
           if (cardsNeedZoomSync()) {
             applyZoom({ preserveScroll: false, skipIfHidden: true });
           }
@@ -15568,8 +15580,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     }
 
     function setZoomAround(newScale, clientX, clientY) {
-      viewerScrollLockSeq += 1;
-      pendingViewportRestore = null;
+      cancelPendingViewportRestore();
       const clamped = Math.max(0.45, Math.min(5.0, newScale));
       const rect = viewer.getBoundingClientRect();
       const relX = (clientX !== undefined ? clientX - rect.left : viewer.clientWidth / 2);
@@ -16183,8 +16194,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const hintPg = anchor ? Math.max(1, Math.min(meta.page_count || 1, Number(anchor.page) || 1)) : 1;
       for (let i = 0; i < meta.page_count; i++) {
         const p = pagesArr[i] || { w: 612, h: 792 };
-        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
-        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
+        const rawW = Number(p && p.w);
+        const rawH = Number(p && p.h);
+        const pw = (Number.isFinite(rawW) && rawW > 0) ? rawW : 612;
+        const ph = (Number.isFinite(rawH) && rawH > 0) ? rawH : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
@@ -16297,7 +16310,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             }
             if (preserveScroll && anchor) {
               restoreViewerScrollAnchor(anchor);
-              lastKnownViewportAnchor = captureViewerScrollAnchor();
+              captureViewerScrollAnchor();
             }
           }
         });
@@ -17700,13 +17713,35 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (!maxPages) return;
       const target = Math.max(1, Math.min(maxPages, Number(n) || 1));
       suppressAutoFollowBriefly(750);
-      viewerScrollLockSeq += 1;
+      cancelPendingViewportRestore();
       currentPage = target;
       ensureMcpPageLoaded(target, 8);
-      const el = viewer.querySelector(`.page-card[data-page="${target}"]`);
-      if (el) {
-        scrollChildIntoContainer(viewer, el, 'start', 'smooth');
-        pageInput.value = target;
+      if (!isViewerLayoutVisible()) {
+        if (pageInput) pageInput.value = target;
+        const targetAnchor = {
+          page: target,
+          relY: 0,
+          relX: 0,
+          scrollTop: 0,
+          scrollLeft: 0,
+          zoomMode,
+          zoomScale,
+          pageWidth: lastAppliedPageWidth || 0,
+          viewerWidth: lastValidViewerWidth || 0,
+        };
+        lastKnownViewportAnchor = targetAnchor;
+        pendingViewportRestore = {
+          anchor: targetAnchor,
+          epoch: fileSwitchEpoch,
+          lockSeq: viewerScrollLockSeq,
+          preserveScroll: true,
+        };
+      } else {
+        const el = viewer.querySelector(`.page-card[data-page="${target}"]`);
+        if (el) {
+          scrollChildIntoContainer(viewer, el, 'start', 'smooth');
+          if (pageInput) pageInput.value = target;
+        }
       }
       highlightZhCards(true, true);
     }
@@ -17715,21 +17750,65 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cards = viewer.querySelectorAll('.page-card');
       if (!cards.length) return;
       if (!isViewerLayoutVisible()) return;
+      if (pendingViewportRestore && (pendingViewportRestore.epoch !== fileSwitchEpoch || pendingViewportRestore.lockSeq !== viewerScrollLockSeq)) {
+        pendingViewportRestore = null;
+      }
       const vRect = viewer.getBoundingClientRect();
       const vTop = vRect.top;
       const vBot = vRect.bottom;
+      const prevTop = viewer.scrollTop || 0;
+      const prevLeft = viewer.scrollLeft || 0;
+      const vw = viewer.clientWidth || Math.round(vRect.width || 0);
+      if (vw >= 120) lastValidViewerWidth = vw;
+      const probeY = vTop + Math.min(80, vRect.height * 0.15);
+      let anchorCard = null;
+      let anchorRect = null;
       let best = Number(cards[0].dataset.page) || 1;
-      if (viewer.scrollHeight > viewer.clientHeight + 8 && viewer.scrollTop + viewer.clientHeight >= viewer.scrollHeight - 4) {
-        best = Number(cards[cards.length - 1].dataset.page) || best;
-      } else {
-        let bestVisible = -1;
-        for (const c of cards) {
-          const cr = c.getBoundingClientRect();
+      const atBottom = viewer.scrollHeight > viewer.clientHeight + 8 && prevTop + viewer.clientHeight >= viewer.scrollHeight - 4;
+      let bestVisible = -1;
+      for (const c of cards) {
+        const cr = c.getBoundingClientRect();
+        if (!anchorCard && cr.bottom >= probeY) {
+          anchorCard = c;
+          anchorRect = cr;
+        }
+        if (!atBottom) {
           const vis = Math.max(0, Math.min(vBot, cr.bottom) - Math.max(vTop, cr.top));
           if (vis > bestVisible) {
             bestVisible = vis;
             best = Number(c.dataset.page) || best;
           }
+        }
+      }
+      if (atBottom) {
+        best = Number(cards[cards.length - 1].dataset.page) || best;
+      }
+      if (!anchorCard) {
+        anchorCard = cards[cards.length - 1];
+        anchorRect = anchorCard.getBoundingClientRect();
+      }
+      if (!pendingViewportRestore && anchorCard && anchorRect) {
+        const cardH = anchorRect.height || anchorCard.offsetHeight || 0;
+        if (cardH > 0) {
+          const pg = Number(anchorCard.dataset.page) || best || 1;
+          const cardTopInViewer = (anchorRect.top - vTop) + prevTop;
+          const rawRel = (prevTop - cardTopInViewer) / cardH;
+          const relY = Number.isFinite(rawRel) ? Math.max(-0.25, Math.min(1.05, rawRel)) : 0;
+          const maxScrollX = Math.max(0, (viewer.scrollWidth || 0) - (viewer.clientWidth || 0));
+          const relX = maxScrollX > 0 ? Math.max(0, Math.min(1, prevLeft / maxScrollX)) : 0;
+          const firstCardW = parseFloat(cards[0].style.width) || cards[0].offsetWidth || 0;
+          const fallbackPageW = firstCardW >= 240 ? firstCardW : (lastAppliedPageWidth || 0);
+          lastKnownViewportAnchor = {
+            page: pg,
+            relY,
+            relX,
+            scrollTop: prevTop,
+            scrollLeft: prevLeft,
+            zoomMode,
+            zoomScale,
+            pageWidth: parseFloat(anchorCard.style.width) || anchorRect.width || fallbackPageW,
+            viewerWidth: vw,
+          };
         }
       }
       if (document.activeElement !== pageInput) {
@@ -17741,9 +17820,6 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         if (!suppressNextAutoFollow) {
           highlightZhCards(true);
         }
-      }
-      if (!pendingViewportRestore) {
-        captureViewerScrollAnchor();
       }
     }
 
@@ -17935,6 +18011,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       activeTexItemId = null;
       activeTexRange = null;
       currentPage = 1;
+      lastKnownViewportAnchor = null;
+      pendingViewportRestore = null;
       selectedZhId = null;
       activeSent = null;
       hoverSent = null;
@@ -18138,8 +18216,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       setZoomAround(base - 0.2);
     };
     fitBtn.onclick = () => {
-      viewerScrollLockSeq += 1;
-      pendingViewportRestore = null;
+      cancelPendingViewportRestore();
       zoomMode = 'fit';
       applyZoom({ preserveScroll: true });
       viewer.scrollLeft = 0;
@@ -18147,12 +18224,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     };
 
     viewer.addEventListener('wheel', (e) => {
-      if (!e.ctrlKey && !e.metaKey) return;
+      if (!e.ctrlKey && !e.metaKey) {
+        cancelPendingViewportRestore();
+        return;
+      }
       e.preventDefault();
       const base = zoomMode === 'fit' ? (computePageWidth() / 760) : zoomScale;
       const factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
       setZoomAround(base * factor, e.clientX, e.clientY);
     }, { passive: false });
+    viewer.addEventListener('touchstart', () => {
+      cancelPendingViewportRestore();
+    }, { passive: true });
 
     let panMode = false;
     let spaceHeld = false;
@@ -18479,6 +18562,18 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
     });
 
     viewer.addEventListener('mousedown', (e) => {
+      const vRect = typeof viewer.getBoundingClientRect === 'function' ? viewer.getBoundingClientRect() : null;
+      if (
+        vRect
+        && (
+          e.clientX >= vRect.left + (viewer.clientWidth || 0)
+          || e.clientY >= vRect.top + (viewer.clientHeight || 0)
+        )
+      ) {
+        // User clicked native scrollbar track/thumb: cancel any pending restore so it never snaps back
+        cancelPendingViewportRestore();
+        return;
+      }
       const isMiddle = e.button === 1;
       if (e.button !== 0 && !isMiddle) return;
       // Let native browser text selection work when dragging on PDF text (unless in panMode / Space / middle click)
@@ -18500,6 +18595,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const dy = e.clientY - panState.startY;
       if (!panState.moved && Math.hypot(dx, dy) > 4) {
         panState.moved = true;
+        cancelPendingViewportRestore();
         viewer.classList.add('panning');
         hoverPill.style.display = 'none';
       }
@@ -19285,11 +19381,12 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       if (metaAbortCtrl) metaAbortCtrl.abort();
       if (zhAbortCtrl) zhAbortCtrl.abort();
       if (textAbortCtrl) textAbortCtrl.abort();
-      if (isViewerLayoutVisible()) {
+      const hasActiveMeta = Boolean(currentMeta);
+      if (hasActiveMeta && isViewerLayoutVisible()) {
         captureViewerScrollAnchor();
       }
       currentZh = null;
-      loadMeta(true, false, true);
+      loadMeta(hasActiveMeta, false, true);
       loadZh(false);
       if (isTexPaneVisible() && !texDirty) {
         loadTex(false, false);
@@ -19353,8 +19450,8 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       let _roViewerLastW = 0;
       if (viewer) {
         const viewerRo = new ResizeObserver(() => {
+          if (!isViewerLayoutVisible()) return; // Hidden or vertically collapsed pane: never shrink or clobber scrollTop
           const vw = viewer.clientWidth || 0;
-          if (vw < 120) return; // Hidden/collapsed pane: never shrink pages to 240px or clobber scrollTop
           lastValidViewerWidth = vw;
           if (flushPendingViewportRestore()) {
             _roViewerLastW = vw;
@@ -19513,7 +19610,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
             if (receivedInitialToolResult || currentMeta) return;
             if (st) {
               if (Array.isArray(st.recent_papers)) recentPapers = st.recent_papers;
-              if (st.ui_state) hydrateUiState(st.ui_state);
+              if (st.ui_state && !hasHydratedUiState) hydrateUiState(st.ui_state);
             }
             const reqPdf = (overrideArgs && overrideArgs.pdf_path) || (st && st.last_pdf) || '';
             const reqDir = (overrideArgs && overrideArgs.paper_dir) || '';
@@ -21083,8 +21180,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cards = [];
       const frag = document.createDocumentFragment();
       info.pages.forEach((p, i) => {
-        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
-        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
+        const rawW = Number(p && p.w);
+        const rawH = Number(p && p.h);
+        const pw = (Number.isFinite(rawW) && rawW > 0) ? rawW : 612;
+        const ph = (Number.isFinite(rawH) && rawH > 0) ? rawH : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
@@ -21142,7 +21241,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               applyZoom({ preserveScroll: false, skipIfHidden: true });
             }
             restoreViewerScrollAnchor(anchor);
-            lastKnownViewportAnchor = captureViewerScrollAnchor();
+            captureViewerScrollAnchor();
           }
         });
       }
@@ -21230,8 +21329,10 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
       const cards = [];
       const frag = document.createDocumentFragment();
       info.pages.forEach((p, i) => {
-        const pw = (Number(p.w) > 0) ? Number(p.w) : 612;
-        const ph = (Number(p.h) > 0) ? Number(p.h) : 792;
+        const rawW = Number(p && p.w);
+        const rawH = Number(p && p.h);
+        const pw = (Number.isFinite(rawW) && rawW > 0) ? rawW : 612;
+        const ph = (Number.isFinite(rawH) && rawH > 0) ? rawH : 792;
         const card = document.createElement('div');
         card.className = 'page-card';
         card.dataset.page = String(i + 1);
@@ -21282,7 +21383,7 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
               applyZoom({ preserveScroll: false, skipIfHidden: true });
             }
             restoreViewerScrollAnchor(anchor);
-            lastKnownViewportAnchor = captureViewerScrollAnchor();
+            captureViewerScrollAnchor();
           }
         });
       }
@@ -22130,6 +22231,9 @@ __MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
         currentMeta = null;
         currentZh = null;
         currentTex = null;
+        currentPage = 1;
+        lastKnownViewportAnchor = null;
+        pendingViewportRestore = null;
         texDirty = false;
         texConflictPending = false;
         if (typeof viewerInner !== 'undefined' && viewerInner) viewerInner.textContent = '';

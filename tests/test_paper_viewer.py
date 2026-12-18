@@ -5480,8 +5480,8 @@ console.log('SIDECAR_BRIDGE_VM_OK');
         repo_root = Path(__file__).resolve().parent.parent
         pjson = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8-sig"))
         cjson = json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(pjson["version"], "1.1.4")
-        self.assertEqual(cjson["version"], "1.1.4")
+        self.assertEqual(pjson["version"], cjson["version"])
+        self.assertGreaterEqual(tuple(int(x) for x in pjson["version"].split(".")), (1, 1, 4))
         self.assertEqual(
             set(pjson.keys()),
             {"name", "displayName", "version", "description", "logo", "suggestedPrompts", "author", "homepage", "repository"},
@@ -5816,6 +5816,9 @@ let currentFile = 'main_icml2027.pdf';
 let currentMeta = {{ file: 'main_icml2027.pdf' }};
 let currentZh = {{ items: [] }};
 let currentTex = {{ available: true }};
+let currentPage = 7;
+let lastKnownViewportAnchor = {{ page: 7, relY: 0.4 }};
+let pendingViewportRestore = {{ anchor: {{ page: 7 }}, epoch: 1, lockSeq: 1, preserveScroll: true }};
 let texDirty = false;
 let texConflictPending = false;
 let diffPdfState = {{ active: true }};
@@ -6038,6 +6041,9 @@ if (collabState.remoteRpcUrl || collabState.connected) {{
 if (viewerInner.textContent !== '' || zhList.textContent !== '' || currentMeta !== null) {{
   throw new Error('Remote paper DOM/state was not cleared for empty workspace');
 }}
+if (currentPage !== 1 || lastKnownViewportAnchor !== null || pendingViewportRestore !== null) {{
+  throw new Error('leaveRemoteCollabForLocalSwitch did not clear viewport anchor/page state');
+}}
 if (viewer.children.length !== 2 || viewer.children[0] !== diffPdfBanner || viewer.children[1] !== viewerInner) {{
   throw new Error('#viewer children (#diffPdfBanner/#viewerInner) must remain intact');
 }}
@@ -6073,11 +6079,22 @@ console.log('V114_PV_VM_OK');
             self.assertIn("V114_PV_VM_OK", r_pv.stdout)
 
     def test_reload_preserves_zoom_and_reading_position(self):
-        """Regression test: PDF reload preserves fit/manual zoom and exact reading position across hidden/visible/resize transitions."""
+        """Regression test (v1.1.5 / PR #12): PDF reload preserves fit/manual zoom and exact reading position across hidden/visible/collapse/jump/resize transitions."""
+        repo_root = Path(__file__).resolve().parent.parent
+        pjson = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8-sig"))
+        cjson = json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(pjson["version"], "1.1.5")
+        self.assertEqual(cjson["version"], "1.1.5")
+        self.assertEqual(
+            set(pjson.keys()),
+            {"name", "displayName", "version", "description", "logo", "suggestedPrompts", "author", "homepage", "repository"},
+        )
+
         for mode in ("mcp-app", "http"):
             html = paper_viewer.render_viewer_html(mode=mode)
             p3_idx = html.index("Phase 3: Multi-User Live OT")
             self.assertNotIn(".innerHTML", html[p3_idx:])
+            self.assertNotIn("viewer.textContent", html)
             node_bin = shutil.which("node")
             if node_bin:
                 scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
@@ -6095,20 +6112,45 @@ console.log('V114_PV_VM_OK');
             start = html.index(header)
             brace = html.index(") {", start) + 2
             depth = 0
-            for idx in range(brace, len(html)):
+            in_str = None
+            esc = False
+            idx = brace
+            n = len(html)
+            while idx < n:
                 ch = html[idx]
-                if ch == "{":
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_str:
+                        in_str = None
+                    idx += 1
+                    continue
+                if ch == "/" and idx + 1 < n and html[idx + 1] == "/" and html[idx - 1] in (" ", "\t", "\n", "\r", ";"):
+                    nl = html.find("\n", idx + 2)
+                    idx = n if nl == -1 else nl + 1
+                    continue
+                if ch == "/" and idx + 1 < n and html[idx + 1] == "*":
+                    end_c = html.find("*/", idx + 2)
+                    idx = n if end_c == -1 else end_c + 2
+                    continue
+                if ch in ("'", '"', "`"):
+                    in_str = ch
+                elif ch == "{":
                     depth += 1
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
                         return html[start:idx + 1]
+                idx += 1
             raise AssertionError(f"Unbalanced braces for {header}")
 
         fn_block = "\n\n".join([
             extract_fn("function hydrateUiState("),
             extract_fn("function isViewerLayoutVisible("),
             extract_fn("function getEffectiveViewerWidth("),
+            extract_fn("function cancelPendingViewportRestore("),
             extract_fn("function computePageWidth("),
             extract_fn("function syncZoomToolbarUi("),
             extract_fn("function cardsNeedZoomSync("),
@@ -6118,8 +6160,12 @@ console.log('V114_PV_VM_OK');
             extract_fn("function captureViewerScrollAnchor("),
             extract_fn("function restoreViewerScrollAnchor("),
             extract_fn("function buildPages("),
+            extract_fn("function enterDiffPdfMode("),
+            extract_fn("function exitDiffPdfMode("),
             extract_fn("function applyLoadedMeta("),
+            extract_fn("function jumpToPage("),
             extract_fn("function updateCurrentPageOnScroll("),
+            extract_fn("async function applyOpenPaperPayload("),
         ])
 
         node_bin = shutil.which("node")
@@ -6257,10 +6303,11 @@ const viewer = {{
   _w: 760,
   _h: 700,
   _hidden: false,
+  _collapsedH: false,
   _scrollTop: 0,
   _scrollLeft: 0,
   get clientWidth() {{ return this._hidden ? 0 : this._w; }},
-  get clientHeight() {{ return this._hidden ? 0 : this._h; }},
+  get clientHeight() {{ return (this._hidden || this._collapsedH) ? 0 : this._h; }},
   get scrollHeight() {{
     if (this._hidden) return 0;
     const cards = viewerInner.children;
@@ -6292,7 +6339,8 @@ const viewer = {{
   }},
   getBoundingClientRect() {{
     if (this._hidden) return {{ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }};
-    return {{ top: VIEWER_TOP, bottom: VIEWER_TOP + this._h, left: 0, right: this._w, width: this._w, height: this._h }};
+    const h = this._collapsedH ? 0 : this._h;
+    return {{ top: VIEWER_TOP, bottom: VIEWER_TOP + h, left: 0, right: this._w, width: this._w, height: h }};
   }},
   querySelectorAll(sel) {{
     if (sel === '.page-card') return viewerInner.children;
@@ -6313,9 +6361,29 @@ const pageCountEl = {{ textContent: '0' }};
 const updatedAt = {{ textContent: '' }};
 const liveDot = {{ classList: makeClassList() }};
 const diffPdfBanner = {{ classList: makeClassList() }};
+const diffPdfBannerText = {{ textContent: '' }};
 const publishSharedPdfBtn = {{ style: {{ display: 'none' }} }};
 const cleanCacheRecompileBtn = {{ style: {{ display: 'none' }} }};
 const exitDiffPdfBtn = {{ textContent: '' }};
+const emptyGuide = {{ classList: makeClassList() }};
+const hoverPill = {{ style: {{ display: 'none' }} }};
+let openPayloadSeq = 0;
+let recentPapers = [];
+let currentZhPath = '';
+let metaAbortCtrl = null, zhAbortCtrl = null;
+let projectFilesData = null;
+let projectSymbols = {{ citations: [], labels: [], macros: [], figures: [] }};
+let currentTexErrorLines = new Set();
+let lastCompileDiag = {{ diagnostics: [], logTail: '', tab: 'all', open: false }};
+let inlineCardEdit = null, commentsData = null, historyData = null, venueRefsData = null;
+let vrSearchResults = [];
+const vrSearchSelectedIds = new Set();
+let texConflictPending = false, activeTexItemId = null, activeTexRange = null;
+let selectedZhId = null, activeSent = null, hoverSent = null;
+let hoveredPdfLink = null, hoveredItemId = null, hoveredPage = null;
+let jumpHistory = [];
+const itemById = {{}};
+const projectPickerState = {{ activeProjectName: '', activeProjectRoot: '' }};
 
 const document = {{
   activeElement: null,
@@ -6347,6 +6415,23 @@ function loadProjectFiles() {{}}
 function ensureMcpPageLoaded() {{}}
 function highlightZhCards() {{}}
 function loadTex() {{}}
+function loadMeta() {{}}
+function loadZh() {{}}
+function applyLoadedZh() {{}}
+function updateProjectSwitchBtnLabel() {{}}
+function showEmptyGuide() {{}}
+function hideEmptyGuide() {{}}
+function closeAssetPreview() {{}}
+function closeTexAutocomplete() {{}}
+function closeVenueRefsModal() {{}}
+function clearPickedItems() {{}}
+function closeReviewComposer() {{}}
+function updateBackJumpBtn() {{}}
+function hideSelectionActionBar() {{}}
+function scrollChildIntoContainer(container, child) {{
+  const top = (child.getBoundingClientRect().top - container.getBoundingClientRect().top) + container.scrollTop;
+  container.scrollTop = Math.max(0, Math.round(top));
+}}
 
 {fn_block}
 
@@ -6499,11 +6584,170 @@ if (flushPendingViewportRestore()) {{
   throw new Error('Stale pendingViewportRestore should have been cancelled by viewerScrollLockSeq');
 }}
 
-// ---- Test H: hydrateUiState runs once on boot and does NOT clobber live zoom on same-paper reload ----
-if (hasHydratedUiState) throw new Error('Expected hasHydratedUiState=false before boot hydration');
-hydrateUiState({{ zoomMode: 'fit', zoomScale: 1.0 }});
-if (!hasHydratedUiState) throw new Error('hydrateUiState must set hasHydratedUiState=true');
-// Verify applyOpenPaperPayload guards hydrateUiState with !hasHydratedUiState
+// ---- Test H: Two-call applyOpenPaperPayload hydrates ui_state once and does NOT clobber live manual zoom ----
+hasHydratedUiState = false;
+await applyOpenPaperPayload({{
+  has_paper: true,
+  pdf_path: '/tmp/paper.pdf',
+  file: 'paper.pdf',
+  ui_state: {{ zoomMode: 'fit', zoomScale: 1.0 }},
+  meta: makeMeta(7),
+  zh: {{ items: [] }},
+}});
+flushRaf();
+if (!hasHydratedUiState || zoomMode !== 'fit') throw new Error('Initial applyOpenPaperPayload did not hydrate ui_state');
+// User manually zooms to 155%
+zoomMode = 'manual';
+zoomScale = 1.55;
+applyZoom();
+// Same-paper background reload carrying stale ui_state must NOT reset manual 155% zoom
+await applyOpenPaperPayload({{
+  has_paper: true,
+  pdf_path: '/tmp/paper.pdf',
+  file: 'paper.pdf',
+  ui_state: {{ zoomMode: 'fit', zoomScale: 1.0 }},
+  meta: makeMeta(8),
+  zh: {{ items: [] }},
+}});
+flushRaf();
+if (zoomMode !== 'manual' || Math.abs(zoomScale - 1.55) > 1e-6) {{
+  throw new Error(`Same-paper applyOpenPaperPayload clobbered live zoom: ${{zoomMode}} ${{zoomScale}}`);
+}}
+
+// ---- Test I: Hidden reload -> reveal at different width in MANUAL zoom preserves relX * maxScrollX ----
+viewer._w = 760;
+viewer._hidden = false;
+zoomMode = 'manual';
+zoomScale = 1.5;
+applyZoom();
+const maxXBefore = Math.max(0, viewer.scrollWidth - viewer.clientWidth);
+const targetRelX = 0.6;
+viewer.scrollTop = expectedScrollTopFor(6, 0.4);
+viewer.scrollLeft = Math.round(targetRelX * maxXBefore);
+updateCurrentPageOnScroll();
+viewer._hidden = true;
+viewer._clampScroll();
+applyLoadedMeta(makeMeta(9), true, true, fileSwitchEpoch);
+viewer._hidden = false;
+viewer._w = 900;
+syncViewportAfterLayoutChange();
+flushRaf();
+const maxXAfter = Math.max(0, viewer.scrollWidth - viewer.clientWidth);
+assertClose(parseFloat(viewerInner.children[0].style.width), Math.round(760 * 1.5), 0, 'Hidden manual zoom width');
+assertClose(viewer.scrollTop, expectedScrollTopFor(6, 0.4), 2, 'Hidden manual zoom vertical restore');
+assertClose(viewer.scrollLeft, Math.round(targetRelX * maxXAfter), 2, 'Hidden manual zoom relX horizontal restore');
+
+// ---- Test J: Vertical collapse (clientWidth >= 120, clientHeight === 0) must NOT clobber fit width or scroll ----
+zoomMode = 'fit';
+viewer._w = 760;
+viewer._collapsedH = false;
+applyZoom({{ preserveScroll: true, skipIfHidden: true }});
+viewer.scrollTop = expectedScrollTopFor(5, 0.3);
+updateCurrentPageOnScroll();
+viewer._collapsedH = true;
+viewer._w = 400; // width changed while vertically collapsed!
+const changedWhileCollapsed = applyZoom({{ preserveScroll: true, skipIfHidden: true }});
+if (changedWhileCollapsed) throw new Error('applyZoom(skipIfHidden) must skip when vertically collapsed (clientHeight===0)');
+if (parseFloat(viewerInner.children[0].style.width) !== 724) {{
+  throw new Error('Vertically collapsed applyZoom mutated card width');
+}}
+viewer._collapsedH = false;
+viewer._w = 760;
+
+// ---- Test K: flushPendingViewportRestore re-queues pending if viewer re-hides before rAF fires ----
+viewer.scrollTop = expectedScrollTopFor(7, 0.5);
+updateCurrentPageOnScroll();
+viewer._hidden = true;
+applyLoadedMeta(makeMeta(10), true, true, fileSwitchEpoch);
+viewer._hidden = false;
+syncViewportAfterLayoutChange();
+// Re-hide BEFORE rAF fires!
+viewer._hidden = true;
+flushRaf();
+if (!pendingViewportRestore) {{
+  throw new Error('flushPendingViewportRestore dropped pending when viewer re-hid before rAF');
+}}
+viewer._hidden = false;
+syncViewportAfterLayoutChange();
+flushRaf();
+assertClose(viewer.scrollTop, expectedScrollTopFor(7, 0.5), 2, 'Re-queued pendingViewportRestore recovered on next reveal');
+
+// ---- Test L: Real jumpToPage + updateCurrentPageOnScroll cancels stale pendingViewportRestore & updates anchor ----
+viewer.scrollTop = expectedScrollTopFor(4, 0.25);
+updateCurrentPageOnScroll();
+viewer._hidden = true;
+applyLoadedMeta(makeMeta(11), true, true, fileSwitchEpoch);
+if (!pendingViewportRestore) throw new Error('Expected pendingViewportRestore during hidden reload');
+viewer._hidden = false;
+jumpToPage(8);
+if (pendingViewportRestore !== null) throw new Error('Visible jumpToPage must clear pendingViewportRestore');
+updateCurrentPageOnScroll();
+if (!lastKnownViewportAnchor || lastKnownViewportAnchor.page !== 8) {{
+  throw new Error('updateCurrentPageOnScroll failed to update lastKnownViewportAnchor after jumpToPage: ' + JSON.stringify(lastKnownViewportAnchor));
+}}
+// Also: hidden jumpToPage(3) followed by a hidden PDF reload MUST preserve page 3 on reveal!
+viewer._hidden = true;
+jumpToPage(3);
+if (!pendingViewportRestore || pendingViewportRestore.anchor.page !== 3 || !lastKnownViewportAnchor || lastKnownViewportAnchor.page !== 3) {{
+  throw new Error('Hidden jumpToPage must queue reveal restore and update lastKnownViewportAnchor to page 3');
+}}
+applyLoadedMeta(makeMeta(115), true, true, fileSwitchEpoch);
+viewer._hidden = false;
+syncViewportAfterLayoutChange();
+flushRaf();
+if (currentPage !== 3) throw new Error('Hidden jumpToPage + hidden reload did not land on page 3 on reveal, got ' + currentPage);
+
+// ---- Test M: User scroll/pan gesture (cancelPendingViewportRestore) cancels in-flight rAF snap-back ----
+viewer.scrollTop = expectedScrollTopFor(4, 0.5);
+updateCurrentPageOnScroll();
+applyLoadedMeta(makeMeta(12), true, true, fileSwitchEpoch);
+// Before rAF fires, user manually scrolls to page 9
+cancelPendingViewportRestore();
+const userTop = expectedScrollTopFor(9, 0.2);
+viewer.scrollTop = userTop;
+updateCurrentPageOnScroll();
+flushRaf();
+assertClose(viewer.scrollTop, userTop, 2, 'Stale reload rAF snapped user back after manual scroll');
+
+// ---- Test N: Page count shrinking after recompile (Page 9 of 10 -> 5 pages) clamps cleanly to Page 5 ----
+viewer.scrollTop = expectedScrollTopFor(9, 0.6);
+updateCurrentPageOnScroll();
+applyLoadedMeta(makeMeta(13, 5), true, true, fileSwitchEpoch);
+flushRaf();
+if (currentPage !== 5 || viewerInner.children.length !== 5) {{
+  throw new Error(`Expected clamped page 5 after shrink, got page=${{currentPage}} cards=${{viewerInner.children.length}}`);
+}}
+
+// ---- Test O: enterDiffPdfMode + exitDiffPdfMode preserves zoom/reading position & guards null/Infinity dims ----
+viewer.scrollTop = expectedScrollTopFor(4, 0.45);
+updateCurrentPageOnScroll();
+const preDiffCard0 = viewerInner.children[0];
+enterDiffPdfMode({{
+  ok: true,
+  diff_id: 'd1',
+  rev_a: 'HEAD~1',
+  rev_b: 'WORKTREE',
+  page_count: 5,
+  pages: [null, {{ w: Infinity, h: -5 }}, {{ w: 612, h: 792 }}, {{ w: 612, h: 792 }}, {{ w: 612, h: 792 }}],
+}});
+flushRaf();
+if (!diffPdfState || !diffPdfState.active) {{
+  throw new Error('enterDiffPdfMode did not activate diffPdfState');
+}}
+if (viewerInner.children[0] === preDiffCard0) {{
+  throw new Error('enterDiffPdfMode did not rebuild DOM cards');
+}}
+if (viewerInner.children[0].dataset.pw !== '612' || viewerInner.children[1].dataset.pw !== '612' || viewerInner.children[1].dataset.ph !== '792') {{
+  throw new Error('enterDiffPdfMode failed null/Infinity dimension guard');
+}}
+assertClose(viewer.scrollTop, expectedScrollTopFor(4, 0.45), 2, 'enterDiffPdfMode preserved scroll');
+exitDiffPdfMode();
+flushRaf();
+if (diffPdfState !== null) {{
+  throw new Error('exitDiffPdfMode did not clear diffPdfState');
+}}
+assertClose(viewer.scrollTop, expectedScrollTopFor(4, 0.45), 2, 'exitDiffPdfMode preserved scroll');
+
 console.log('RELOAD_ZOOM_SCROLL_OK');
 """,
                 encoding="utf-8",
@@ -6512,14 +6756,17 @@ console.log('RELOAD_ZOOM_SCROLL_OK');
             self.assertEqual(res.returncode, 0, f"Reload zoom/scroll test failed:\n{res.stdout}\n{res.stderr}")
             self.assertIn("RELOAD_ZOOM_SCROLL_OK", res.stdout)
 
-        # Verify structural guards in applyOpenPaperPayload, ResizeObserver, visibilitychange, and reloadBtn
+        # Verify structural guards in applyOpenPaperPayload, ResizeObserver, visibilitychange, wheel/pan, and reloadBtn
         open_body = extract_fn("async function applyOpenPaperPayload(")
         self.assertIn("if (sc.ui_state && !hasHydratedUiState)", open_body)
-        self.assertIn("if (vw < 120) return;", html)
+        self.assertIn("if (!isViewerLayoutVisible()) return;", html)
         self.assertIn("if (flushPendingViewportRestore())", html)
         self.assertIn("const needsFitSync = zoomMode === 'fit' && cardsNeedZoomSync();", html)
         self.assertIn("syncViewportAfterLayoutChange();", html)
-        self.assertIn("loadMeta(true, false, true);", html)
+        self.assertIn("loadMeta(hasActiveMeta, false, true);", html)
+        self.assertIn("function cancelPendingViewportRestore()", html)
+        self.assertIn("if (st.ui_state && !hasHydratedUiState) hydrateUiState(st.ui_state);", html)
+        self.assertIn("viewer.addEventListener('touchstart'", html)
 
 
 if __name__ == "__main__":
