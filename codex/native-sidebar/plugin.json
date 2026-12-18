@@ -5,10 +5,12 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Chengmen 论文双语阅读器",
-    "shortDescription": "在会话侧栏打开 LaTeX 论文和中文对照",
+    "shortDescription": "Codex 原生会话侧栏 · PDF、中文对照与 LaTeX",
     "logo": "./logo.svg",
     "defaultPrompt": [
-      "在侧栏打开当前项目的论文双语阅读器"
+      "用 Chengmen 原生侧栏打开当前项目的论文",
+      "Open the paper in the native Chengmen conversation panel"
     ]
-  }
+  },
+  "skills": "./skills/"
 }

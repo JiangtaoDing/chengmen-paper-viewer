@@ -1,12 +1,12 @@
 {
   "mcpServers": {
-    "chengmen_viewer": {
+    "chengmen_panel": {
       "command": "python",
       "args": [
+        "-X",
+        "utf8",
         "-B",
-        "mcp_server.py",
-        "--host-mode",
-        "auto"
+        "codex/native-sidebar/panel.py"
       ]
     }
   }

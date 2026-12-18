@@ -345,16 +345,12 @@ function Install-IntoDir(
     if ($ConfigureCodex) {
         $mcpObj = @{
             mcpServers = @{
-                chengmen_viewer = @{
+                chengmen_panel = @{
                     command = $PythonExe
                     cwd = $DestDir.Replace("\", "/")
                     args = @(
-                        "-B",
-                        (Join-Path $DestDir "mcp_server.py").Replace("\", "/"),
-                        "--data-dir",
-                        $DataDir.Replace("\", "/"),
-                        "--host-mode",
-                        "auto"
+                        "-X", "utf8", "-B",
+                        (Join-Path $DestDir "codex/native-sidebar/panel.py").Replace("\", "/")
                     )
                 }
             }
@@ -446,6 +442,15 @@ if (-not $PythonCmd) {
     throw "Python 3.9+ not found on PATH. Please install Python 3.9+ first."
 }
 Write-Host "[1/5] Python: $PythonCmd" -ForegroundColor Green
+
+if ($Target -eq "codex" -and $PSScriptRoot -and -not ($InstallDir -or $Version -or $SkipPip -or $Mirror) -and $Channel -eq "stable" -and $Repo -eq "JiangtaoDing/chengmen-paper-viewer") {
+    $nativeInstaller = Join-Path $PSScriptRoot "codex/native-sidebar/install.py"
+    if (Test-Path -LiteralPath $nativeInstaller) {
+        & $PythonCmd $nativeInstaller
+        if ($LASTEXITCODE -ne 0) { throw "Codex native panel installation failed." }
+        return
+    }
+}
 
 if (-not $SkipPip) {
     & $PythonCmd -c "import pymupdf" 2>$null
@@ -554,6 +559,9 @@ try {
         [void]$NewRelSet.Add($rel)
     }
 
+    if ($Target -ne "antigravity" -and (-not $NewRelSet.Contains("codex/native-sidebar/panel.py") -or -not $NewRelSet.Contains("codex/native-sidebar/mcp_bridge.js"))) {
+        throw "Archive predates native panels. Run python codex/native-sidebar/install.py from the main checkout."
+    }
     Write-Host "[4/5] Installing release files (target=$Target)..." -ForegroundColor Green
     $AgyDataDir = Join-Path $HOME ".gemini\antigravity\plugin_data\chengmen-paper-viewer"
     if (-not (Test-Path (Split-Path $AgyDataDir -Parent))) {

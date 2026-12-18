@@ -31,14 +31,12 @@ for tool in TOOLS:
             },
         )
         tool["inputSchema"]["properties"].pop("open_browser", None)
-    elif not tool["name"].startswith("app_"):
-        tool["_meta"] = {"ui": {"visibility": ["app"]}}
 
 
 class Panel(cm.ChengmenMcpServer):
     @staticmethod
     def _read_ui_html():
-        bridge = (HERE / "dist" / "mcp_bridge.js").read_text(encoding="utf-8")
+        bridge = (HERE / "mcp_bridge.js").read_text(encoding="utf-8")
         html = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js=bridge)
         if not bridge.strip() or not 0 < len(html.encode("utf-8")) < cm.MAX_HTML_BYTES:
             raise RuntimeError("Invalid panel resource. Run install.py again.")

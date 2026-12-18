@@ -25,9 +25,9 @@
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "Chengmen Paper Viewer",
-    "shortDescription": "Bilingual vector-SVG LaTeX PDF viewer & lock guard",
-    "longDescription": "Open compiled English LaTeX PDFs alongside synchronized Chinese paragraph/sentence companions, validate anchor & TeX span alignment, inspect paragraph locks before editing, and launch the full local browser IDE with SyncTeX and LAN co-editing.",
+    "displayName": "Chengmen 论文双语阅读器",
+    "shortDescription": "Codex 原生会话侧栏 · PDF、中文对照与 LaTeX",
+    "longDescription": "Open a bilingual PDF in the native Codex thread panel, inspect paragraph locks, edit LaTeX and compile locally.",
     "developerName": "Jiangtao Ding",
     "category": "Productivity",
     "capabilities": [
@@ -40,9 +40,8 @@
     "composerIcon": "./assets/logo.svg",
     "logo": "./assets/logo.svg",
     "defaultPrompt": [
-      "Open my LaTeX paper PDF in Chengmen Paper Viewer and sync its Chinese companion",
-      "在 Chengmen Paper Viewer 中打开当前论文并查看已锁定段落",
-      "Verify bilingual companion anchors and LaTeX source alignment for this paper"
+      "用 Chengmen 原生侧栏打开当前项目的论文",
+      "Open the paper in the native Chengmen conversation panel"
     ],
     "brandColor": "#2563EB"
   }

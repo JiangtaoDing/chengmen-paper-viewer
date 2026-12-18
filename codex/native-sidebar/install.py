@@ -27,6 +27,10 @@ def prepare(home, python):
     (plugin / ".codex-plugin").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(HERE / "plugin.json", plugin / ".codex-plugin" / "plugin.json")
     shutil.copyfile(ROOT / "assets" / "logo.svg", plugin / "logo.svg")
+    for path in (ROOT / "skills").glob("*/SKILL.md"):
+        target = plugin / "skills" / path.parent.name
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target / "SKILL.md")
     server = {
         "command": str(python),
         "args": ["-X", "utf8", "-B", str(HERE / "panel.py")],
@@ -55,17 +59,38 @@ def main():
         "--codex", default="codex", help="Codex executable with plugin support"
     )
     args = parser.parse_args()
-    cli = shutil.which(args.codex)
-    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
-    if not cli or not npm:
-        parser.error(
-            "Install Node.js/npm and a Codex CLI with plugin support, or specify --codex."
+    candidates = [shutil.which(args.codex)]
+    if os.name == "nt" and args.codex == "codex":
+        # Prefer the desktop CLI over older npm shims on PATH.
+        ps = shutil.which("powershell.exe")
+        if ps:
+            result = subprocess.run(
+                [
+                    ps,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-AppxPackage OpenAI.Codex | Select-Object -First 1).InstallLocation",
+                ],
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+            root = result.stdout.strip()
+            if root:
+                candidates.insert(
+                    0, str(Path(root) / "app" / "resources" / "codex.exe")
+                )
+    for cli in candidates:
+        if not cli or not Path(cli).is_file():
+            continue
+        probe = subprocess.run(
+            [cli, "plugin", "marketplace", "add", "--help"], capture_output=True
         )
-    subprocess.run(
-        [cli, "plugin", "marketplace", "add", "--help"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+        if probe.returncode == 0 and b"marketplace add" in probe.stdout:
+            break
+    else:
+        parser.error("Use --codex with a CLI supporting codex plugin marketplace add.")
     home = (
         Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         .expanduser()
@@ -78,10 +103,6 @@ def main():
         [str(python), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
         check=True,
     )
-    subprocess.run(
-        [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=HERE, check=True
-    )
-    subprocess.run([npm, "run", "build"], cwd=HERE, check=True)
     subprocess.run(
         [str(python), "-B", str(HERE / "test_panel.py")], cwd=HERE, check=True
     )

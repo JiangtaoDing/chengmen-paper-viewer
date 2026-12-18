@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const entryFile = path.join(__dirname, 'bridge.mjs');
-const outDir = path.join(__dirname, 'dist');
+const outDir = __dirname;
 const outFile = path.join(outDir, 'mcp_bridge.js');
 
 fs.mkdirSync(outDir, { recursive: true });

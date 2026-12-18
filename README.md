@@ -1,5 +1,21 @@
 # Chengmen Paper Viewer (`chengmen-paper-viewer`)
 
+## Codex Desktop 原生侧栏 / Native conversation panel
+
+**Codex 用户请从 main 安装原生侧栏。** 旧版 v1.1.5 Release 的 Codex 安装入口会打开网页。以下命令使用单独的目录，不会替换 Antigravity。已安装旧版的用户请先保存当前编辑。
+
+```sh
+git clone --branch main --single-branch https://github.com/JiangtaoDing/chengmen-paper-viewer.git chengmen-sidebar
+cd chengmen-sidebar
+python codex/native-sidebar/install.py
+```
+
+重启 Codex，在会话右侧「＋」里选择 **Chengmen 论文双语阅读器**，或说“用 chengmen_panel 在原生侧栏打开当前论文”。看到 127.0.0.1 地址栏说明打开的是网页版。[安装要求、旧版迁移和排查](codex/native-sidebar/README.md)
+
+For Codex Desktop use the source installer above, restart Codex and select Chengmen from the conversation panel menu. The bundled frontend does not require npm. Antigravity users can continue with the existing installation below.
+
+## Antigravity & standalone viewer
+
 > 中英双栏实时矢量论文预览、右侧 LaTeX 源码直改与防误改协作台 · Bilingual Live Vector-SVG Paper Viewer, In-Place `.tex` Editor & Antigravity Plugin
 
 A lightweight, zero-intrusion **live bilingual preview, in-place `.tex` source editor, navigation, and lock-guarded co-writing toolkit** for writing English LaTeX research papers (ICML / NeurIPS / ICLR / ACL / CVPR / IEEE, single-column or two-column) — available as a **native Antigravity UI Sidecar + MCP plugin** and as a **standalone local HTTP viewer** for any browser or AI coding agent.
