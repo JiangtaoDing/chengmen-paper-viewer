@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 import pymupdf
-from panel import Panel, URI, MIME
+from panel import Panel, URI, MIME, LEGACY_URI
+import paper_viewer
 
 
 class PanelTest(unittest.TestCase):
@@ -53,6 +54,24 @@ class PanelTest(unittest.TestCase):
         self.assertFalse(standard_entry(dict(legacy, enabled=False)))
         self.assertFalse(standard_entry(dict(legacy, env={"CUSTOM": "1"})))
         self.assertFalse(standard_entry(dict(legacy, args=["/another/mcp_server.py"])))
+
+    def test_codex_svg_transport_is_scoped(self):
+        shared = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js="")
+        self.assertNotIn("codexVectorURL", shared)
+        self.assertIn("URL.createObjectURL(new Blob([svgRes.svg]", shared)
+        for uri in (URI, LEGACY_URI):
+            item = self.call("resources/read", uri=uri)["result"]["contents"][0]
+            self.assertEqual(item["uri"], uri)
+            html = item["text"]
+            self.assertEqual(html.count("await codexVectorURL(svgRes.svg)"), 2)
+            self.assertNotIn("URL.createObjectURL(new Blob([svgRes.svg]", html)
+            self.assertIn("return codexVectorURL(ab)", html)
+            self.assertIn("decodeGzipBase64ToBlobUrl(fullGzB64", html)
+            self.assertIn("reader.readAsDataURL(new Blob([bytes]", html)
+            self.assertIn("app_get_page_png", html)
+        self.assertEqual(
+            shared, paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js="")
+        )
 
     def test_open(self):
         pdf = self.root / "sample.pdf"
