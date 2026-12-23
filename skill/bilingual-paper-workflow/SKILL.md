@@ -28,7 +28,9 @@ hard-lock enforcement via `paper_lock.py`.
 3. **Atomic Edit–Compile–Sync loop**: Whenever you edit `.tex` and recompile `.pdf`,
    always update the matching entry in `<pdf_stem>_zh.json` (`zh`, `lines`,
    `en_preview`, `anchor`, `sent_align`, `is_todo`) in the same step so both panes
-   stay faithfully synchronized.
+   stay faithfully synchronized. For compile or refresh requests use
+   `sync_paper_companion` for validation when available. The current viewer reloads
+   automatically. Never invoke `open_paper` or start a new viewer to refresh it.
 4. **Respect paragraph locks (`.paper_viewer/<stem>.locks.json` or `<stem>.locks.json`)**:
    Never modify locked sections or `.locks.json` files; ask the user to unlock a card
    in the viewer UI if revisions are needed.

@@ -34,6 +34,7 @@
       idleRetryCount: 0,
       hostNoticeToasted: false,
       lastActionError: '',
+      unconfirmedVersion: '',
       pendingApplyConfirm: false,
       pendingApplyConfirmTimer: null,
       pendingApplyWarnText: '',
@@ -107,8 +108,7 @@
 
     function isEditorIdleForAutoUpdate() {
       if (document.hidden) return false;
-      if (typeof texDirty !== 'undefined' && texDirty) return false;
-      if (typeof texCompiling !== 'undefined' && texCompiling) return false;
+      if (hasPendingPaperEdits()) return false;
       if (typeof collabState !== 'undefined' && collabState && (collabState.connected || collabState.connecting)) return false;
       if (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running) return false;
       return true;
@@ -132,7 +132,25 @@
       return false;
     }
 
+    function reloadWhenReady(ready) {
+      if (hasPendingPaperEdits()) {
+        showToast('已保留当前编辑，保存并结束编译后再刷新阅读器');
+      } else if (!ready) {
+        showToast('未能确认新版服务已就绪，已保留当前页面，请稍后再刷新');
+      } else {
+        window.location.reload();
+        return;
+      }
+      updaterUiState.busy = false;
+      renderUpdaterUi(updaterUiState.data || {});
+    }
+
     async function triggerPostUpdateReload(res) {
+      if (res?.status) renderUpdaterUi(res.status);
+      if (hasPendingPaperEdits()) {
+        showToast('版本已切换，已保留当前编辑。保存或结束编译后请重新加载阅读器');
+        return;
+      }
       const targetVer = String((res && res.new_version) || '').trim();
       const verb = targetVer ? `v${targetVer}` : '新版本';
       if (IS_MCP_APP) {
@@ -160,8 +178,7 @@
             const rData = await rResp.json().catch(() => null);
             if (rData && rData.instanceId) oldInstanceId = String(rData.instanceId);
           } catch (_) {}
-          await waitForServerVersionReady('/healthz', targetVer, oldInstanceId, 30);
-          window.location.reload();
+          reloadWhenReady(await waitForServerVersionReady('/healthz', targetVer, oldInstanceId, 30));
           return;
         }
         showToast(
@@ -169,10 +186,7 @@
             ? `✅ 已切换至 ${verb}，正在热重载界面（重开局域网房间即可启用新版协同服务）...`
             : `✅ 已切换至 ${verb}，正在热重载界面...`
         );
-        if (targetVer) {
-          await waitForServerVersionReady('/healthz', targetVer, '', 12);
-        }
-        setTimeout(() => { window.location.reload(); }, 200);
+        reloadWhenReady(!targetVer || await waitForServerVersionReady('/healthz', targetVer, '', 12));
         return;
       }
       showToast(`✅ 已切换至 ${verb}，正在重启本地服务...`);
@@ -188,9 +202,8 @@
         });
         const rData = await rResp.json().catch(() => null);
         if (rData && rData.instanceId) oldInstanceId = String(rData.instanceId);
-        await waitForServerVersionReady('/api/healthz', targetVer, oldInstanceId, 30);
       } catch (_) {}
-      window.location.reload();
+      reloadWhenReady(await waitForServerVersionReady('/api/healthz', targetVer, oldInstanceId, 30));
     }
 
     function computeUiStaleState(data) {
@@ -215,6 +228,7 @@
       updaterUiState.data = data;
       const stale = computeUiStaleState(data);
       const curVer = stale.curVer;
+      if (updaterUiState.unconfirmedVersion && (updaterUiState.unconfirmedVersion === curVer || (data.ok && data.update_available === false && data.latest_version && data.current_version))) updaterUiState.unconfirmedVersion = '';
       const displayVer = stale.displayVer;
       const latVer = String(data.latest_version || '');
       const hasUpd = Boolean(data.update_available);
@@ -275,6 +289,9 @@
         if (updaterUiState.busy) {
           updStatusLine.textContent = '⏳ 正在执行更新/校验操作，请勿关闭窗口...';
           updStatusLine.style.color = '';
+        } else if (updaterUiState.unconfirmedVersion && !updaterUiState.lastActionError) {
+          updStatusLine.textContent = '⚠ 更新请求超时，结果尚未确认。请先检查更新，避免重复安装。';
+          updStatusLine.style.color = 'var(--todo, #f6b73c)';
         } else if (updaterUiState.pendingReloadConfirm) {
           updStatusLine.textContent = updaterUiState.pendingReloadWarnText || '⚠ 刷新页面将重新加载界面，请在 8 秒内再次点击确认刷新。';
           updStatusLine.style.color = 'var(--todo, #f6b73c)';
@@ -390,12 +407,13 @@
 
     async function runUpdaterApply({ fromAuto = false } = {}) {
       if (updaterUiState.busy) return;
+      if (fromAuto && updaterUiState.unconfirmedVersion) return;
       if (fromAuto && !isEditorIdleForAutoUpdate()) return;
       // Sandboxed Antigravity Sidecar / WebViews silently block window.confirm() (always returns false).
       // Use an in-popover two-step click confirmation instead when busy so updates work reliably everywhere!
       if (!fromAuto && !isEditorIdleForAutoUpdate()) {
         const busyWarn = [];
-        if (typeof texDirty !== 'undefined' && texDirty) busyWarn.push('有未保存的 LaTeX 源码');
+        if (hasPendingPaperEdits()) busyWarn.push('有未保存的编辑或正在保存、编译');
         if (typeof collabState !== 'undefined' && collabState && collabState.connected) busyWarn.push('当前正在多人协同房间中');
         if (typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running) busyWarn.push('本机局域网房间运行中');
         if (busyWarn.length && !updaterUiState.pendingApplyConfirm) {
@@ -416,11 +434,15 @@
       }
       clearUpdaterConfirmState();
       updaterUiState.lastActionError = '';
+      const target = updaterUiState.data?.latest_version;
+      updaterUiState.unconfirmedVersion = '';
+      let awaitingApply = true;
       updaterUiState.busy = true;
       renderUpdaterUi(updaterUiState.data || {});
       try {
         showToast(fromAuto ? '⬇ 正在后台自动下载并校验新版本...' : '⬇ 正在下载并校验新版本（如直连较慢将自动切换国内镜像）...');
         const res = await callUpdaterApi('apply', { auto_pip: false });
+        awaitingApply = false;
         if (!res || !res.ok) {
           const msg = String((res && res.error) || '更新失败');
           updaterUiState.lastActionError = `更新失败：${msg}`;
@@ -440,6 +462,28 @@
         await triggerPostUpdateReload(res);
       } catch (err) {
         const emsg = String((err && err.message) || err);
+        if (awaitingApply && target && (err?.code === -32001 || /-32001|timed?\s*out|超时/i.test(emsg))) {
+          // The host can stop waiting while the worker is still installing.
+          // Only query local status. Never repeat apply or reload a dirty editor.
+          updaterUiState.unconfirmedVersion = target;
+          showToast('更新请求超时，正在核对本机版本…');
+          for (const delay of [0, 2000, 5000]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            let status;
+            try {
+              status = await callUpdaterApi('status');
+            } catch {
+              break;
+            }
+            if (!status?.ok) break;
+            renderUpdaterUi(status);
+            if (!updaterUiState.unconfirmedVersion) {
+              showToast(`本机已安装 v${status.current_version}，请保存编辑后重新打开阅读器`);
+              return;
+            }
+          }
+          return;
+        }
         updaterUiState.lastActionError = `更新异常：${emsg}`;
         showToast('❌ ' + updaterUiState.lastActionError);
       } finally {
@@ -562,8 +606,10 @@
           return;
         }
         const reloadWarn = [];
-        if (typeof texDirty !== 'undefined' && texDirty) reloadWarn.push('有未保存的 LaTeX 修改（刷新将丢弃）');
-        if (typeof texCompiling !== 'undefined' && texCompiling) reloadWarn.push('正在编译 LaTeX');
+        if (hasPendingPaperEdits()) {
+          showToast('请先保存或取消编辑，等待编译结束后再刷新阅读器');
+          return;
+        }
         if (!IS_MCP_APP && typeof lanRoomState !== 'undefined' && lanRoomState && lanRoomState.running) {
           reloadWarn.push('局域网协同房间正在运行（重启服务会断开）');
         } else if (typeof collabState !== 'undefined' && collabState && collabState.connected) {
@@ -590,7 +636,7 @@
         renderUpdaterUi(updaterUiState.data || {});
         if (IS_MCP_APP) {
           showToast('🔄 正在刷新加载新版界面...');
-          setTimeout(() => { window.location.reload(); }, 120);
+          setTimeout(() => reloadWhenReady(true), 120);
           return;
         }
         // Standalone HTTP mode: restart local Python server so the refreshed page serves updated disk code
@@ -616,9 +662,8 @@
             return;
           }
           if (rData && rData.instanceId) oldInstanceId = String(rData.instanceId);
-          await waitForServerVersionReady('/api/healthz', targetVer, oldInstanceId, 24);
         } catch (_) {}
-        window.location.reload();
+        reloadWhenReady(await waitForServerVersionReady('/api/healthz', targetVer, oldInstanceId, 24));
       };
     }
 

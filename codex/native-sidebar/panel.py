@@ -26,7 +26,12 @@ for tool in TOOLS:
         tool.update(
             title=TITLE,
             icons=[dict(src=ICON, mimeType="image/svg+xml")],
-            description="Open a bilingual LaTeX paper in the Codex conversation side panel. With no arguments resume the last paper.",
+            description=(
+                "Open a Codex side panel only when explicitly asked to open a paper. "
+                "Each call can create a new tab. Never call to refresh, compile or verify. "
+                "Existing panels refresh automatically. Use sync_paper_companion for validation. "
+                "With no arguments resume the last paper."
+            ),
             _meta={
                 "ui": {"resourceUri": URI},
                 "openai/ui": {"entrypoints": [{"type": "thread"}], **MODES},

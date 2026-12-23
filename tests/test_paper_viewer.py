@@ -4514,6 +4514,8 @@ async function callUpdaterApi(action) {{
 }}
 async function triggerPostUpdateReload() {{ reloadCalls += 1; }}
 
+let texSaving = false, inlineCardEdit = null;
+{extract_fn("function hasPendingPaperEdits(")}
 {fn_idle}
 {fn_clear}
 {fn_stale}
@@ -4553,6 +4555,42 @@ async function triggerPostUpdateReload() {{ reloadCalls += 1; }}
   if (updaterUiState.lastActionError !== '') {{
     throw new Error('Expected lastActionError cleared on retry');
   }}
+  // A late MCP reply must not prompt a second install or discard editor changes.
+  collabState.connected = false;
+  let actualReloads = 0;
+  window.location = {{ reload() {{ actualReloads++; }} }};
+  {extract_fn("function reloadWhenReady(")}
+  reloadWhenReady(false);
+  inlineCardEdit = {{dirty:true}};
+  reloadWhenReady(true);
+  if (actualReloads) throw new Error('Reload without a ready server or during an edit');
+  await runUpdaterApply({{fromAuto:true}});
+  if (applyCalls !== 2) throw new Error('Auto update during inline editing');
+  inlineCardEdit = null;
+  const calls = [];
+  const updated = {{ ...statusWithUpd, ok: true, current_version: '1.0.7', update_available: false }};
+  let statusAvailable = true;
+  callUpdaterApi = async action => {{
+    calls.push(action);
+    if (action === 'apply') throw new Error('MCP error -32001: Request timed out');
+    if (!statusAvailable) throw new Error('Disconnected');
+    return updated;
+  }};
+  renderUpdaterUi(statusWithUpd);
+  await runUpdaterApply();
+  if (calls.join() !== 'apply,status' || reloadCalls !== 1 || updaterUiState.lastActionError ||
+      updaterUiState.unconfirmedVersion || updaterUiState.data.current_version !== '1.0.7') {{
+    throw new Error('Did not recover a successful install after MCP timeout');
+  }}
+  statusAvailable = false;
+  renderUpdaterUi(statusWithUpd);
+  await runUpdaterApply();
+  await runUpdaterApply({{ fromAuto: true }});
+  if (calls.join() !== 'apply,status,apply,status' || !updStatusLine.textContent.includes('尚未确认')) {{
+    throw new Error('Unconfirmed update should wait for a status check');
+  }}
+  renderUpdaterUi(updated);
+  if (updaterUiState.unconfirmedVersion) throw new Error('Late status failed to clear timeout');
   clearUpdaterConfirmState();
   console.log('V107_UPDATER_UI_OK');
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
@@ -5937,6 +5975,8 @@ const MCP_BRIDGE = {{
 {fn_load_async}
 {fn_clear}
 {fn_leave}
+let texSaving = false, texCompiling = false, inlineCardEdit = null;
+{extract_fn("function hasPendingPaperEdits(")}
 {fn_hws}
 
 // (a) Canonical Windows/CJK URI matching + strict wsKey isolation in sessionStorage & disk
@@ -6083,8 +6123,8 @@ console.log('V114_PV_VM_OK');
         repo_root = Path(__file__).resolve().parent.parent
         pjson = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8-sig"))
         cjson = json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(pjson["version"], "1.2.0")
-        self.assertEqual(cjson["version"], "1.2.0")
+        self.assertEqual(pjson["version"], "1.2.1")
+        self.assertEqual(cjson["version"], "1.2.1")
         self.assertEqual(
             set(pjson.keys()),
             {"name", "displayName", "version", "description", "logo", "suggestedPrompts", "author", "homepage", "repository"},
@@ -6165,6 +6205,7 @@ console.log('V114_PV_VM_OK');
             extract_fn("function applyLoadedMeta("),
             extract_fn("function jumpToPage("),
             extract_fn("function updateCurrentPageOnScroll("),
+            extract_fn("function hasPendingPaperEdits("),
             extract_fn("async function applyOpenPaperPayload("),
         ])
 
@@ -6613,6 +6654,21 @@ flushRaf();
 if (zoomMode !== 'manual' || Math.abs(zoomScale - 1.55) > 1e-6) {{
   throw new Error(`Same-paper applyOpenPaperPayload clobbered live zoom: ${{zoomMode}} ${{zoomScale}}`);
 }}
+
+// A delayed host switch must not erase edits made after requesting another paper.
+const fileSelect = {{ value: 'another.pdf' }};
+for (const mode of ['source','card','saving','compiling']) {{
+  texDirty = mode === 'source';
+  inlineCardEdit = mode === 'card' ? {{dirty:true}} : null;
+  texSaving = mode === 'saving';
+  texCompiling = mode === 'compiling';
+  await applyOpenPaperPayload({{pdf_path:'/tmp/another.pdf',file:'another.pdf'}});
+  if (currentFile !== 'paper.pdf' || fileSelect.value !== 'paper.pdf' || !hasPendingPaperEdits()) {{
+    throw new Error('Switched away while editing ' + mode);
+  }}
+}}
+texDirty = texSaving = texCompiling = false;
+inlineCardEdit = null;
 
 // ---- Test I: Hidden reload -> reveal at different width in MANUAL zoom preserves relX * maxScrollX ----
 viewer._w = 760;

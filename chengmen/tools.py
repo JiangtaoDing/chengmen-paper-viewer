@@ -8,7 +8,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "open_paper",
         "title": "Chengmen Paper Viewer",
         "description": (
-            "Open or navigate a compiled English LaTeX PDF alongside its synchronized Chinese "
+            "Only for explicit requests to open or navigate a paper. Never call after compilation "
+            "to refresh or verify output. Use sync_paper_companion for validation. "
+            "Open an English LaTeX PDF alongside its synchronized Chinese "
             "companion in the Chengmen Paper Viewer UI. All parameters are optional; calling "
             "with `{}` restores the most recently opened paper or opens the paper picker."
         ),
@@ -53,7 +55,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "sync_paper_companion",
         "title": "Sync Paper Companion",
         "description": (
-            "Re-validate Chinese companion JSON (`*_zh.json`) alignment against both the compiled PDF "
+            "Use after compiling or editing a paper to check it without opening any UI. "
+            "Existing viewers refresh automatically. Re-validate Chinese companion JSON (`*_zh.json`) alignment against both the compiled PDF "
             "regions and the LaTeX source spans, reporting matched counts, missing IDs, `.tex` path, and warnings."
         ),
         "inputSchema": {

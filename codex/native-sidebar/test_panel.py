@@ -1,4 +1,5 @@
 """Offline protocol checks using a synthetic, single-page paper."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +73,39 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(
             shared, paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js="")
         )
+
+    def test_recompile_sync_keeps_current_panel(self):
+        tools = {t["name"]: t for t in self.call("tools/list")["result"]["tools"]}
+        self.assertIn("new tab", tools["open_paper"]["description"])
+        self.assertNotIn("resourceUri", tools["sync_paper_companion"].get("_meta", {}).get("ui", {}))
+        pdf = self.root / "main.pdf"
+        zh = self.root / "main_zh.json"
+        args = {"pdf_path": str(pdf), "zh_path": str(zh)}
+
+        def rebuild(n):
+            with pymupdf.open() as doc:
+                for _ in range(n):
+                    doc.new_page().insert_text((60, 160), f"Revision {n} is ready.")
+                pdf.write_bytes(doc.tobytes())
+            item = dict(id="P1", anchor=f"Revision {n}", zh=f"第{n}版。")
+            zh.write_text(json.dumps(dict(file=pdf.name, items=[item])), encoding="utf-8")
+
+        def tool(name):
+            result = self.call("tools/call", name=name, arguments=args)["result"]
+            self.assertFalse(result.get("isError"), result.get("content"))
+            return result["structuredContent"]
+
+        rebuild(1)
+        tool("open_paper")
+        state = self.server.store.load()
+        self.server._ensure_browser_viewer = lambda *a: self.fail("Launched a browser")
+        self.server._handlers["open_paper"] = lambda *a: self.fail("Reopened the panel")
+        for n in (2, 3, 4):
+            rebuild(n)
+            self.assertEqual(tool("sync_paper_companion")["pdf_matched_count"], 1)
+            self.assertEqual(tool("app_get_meta")["page_count"], n)
+            self.assertEqual(tool("app_get_zh")["items"][0]["zh"], f"第{n}版。")
+            self.assertEqual(self.server.store.load(), state)
 
     def test_open(self):
         pdf = self.root / "sample.pdf"

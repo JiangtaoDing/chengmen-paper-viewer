@@ -317,7 +317,7 @@
           return;
         }
         if (!projectPickerState.autoSwitchByWorkspace) return;
-        if (texDirty) {
+        if (hasPendingPaperEdits()) {
           showToast('当前协同源码有未保存修改，请先保存或断开协同再切换工作区');
           return;
         }
@@ -373,7 +373,7 @@
       if (!projectPickerState.autoSwitchByWorkspace) return;
       const pickerOpen = Boolean(emptyGuide && emptyGuide.classList.contains('open'));
       if (pickerOpen && currentMeta) return;
-      if (texDirty) return;
+      if (hasPendingPaperEdits()) return;
       if (!rec || !rec.pdf_path) {
         if (pickerOpen && !currentMeta) {
           projectPickerState.lastAutoSwitchedWsKey = wsKey;
@@ -477,11 +477,18 @@
       if (emptyGuide) emptyGuide.classList.remove('open');
     }
 
+    let paperRequestSeq = 0;
     async function selectPaperViaMcp(args) {
       if (!IS_MCP_APP || !MCP_BRIDGE) return;
       try {
+        if (hasPendingPaperEdits()) {
+          showToast('请先保存或取消编辑，等待编译结束后再切换论文');
+          return;
+        }
+        const request = ++paperRequestSeq;
         liveDot.classList.add('updating');
         const payload = await MCP_BRIDGE.callTool('app_select_paper', args || {}, 10);
+        if (request !== paperRequestSeq) return;
         await applyOpenPaperPayload(payload);
       } catch (e) {
         console.error(e);
@@ -493,6 +500,16 @@
 
     async function applyOpenPaperPayload(sc) {
       if (!sc || typeof sc !== 'object') return;
+      const incomingPdfPath = sc.pdf_path || sc.meta?.pdf_path || '';
+      const incomingFile = sc.file || sc.meta?.file || '';
+      const switching = (incomingPdfPath && incomingPdfPath !== currentPdfPath)
+        || (incomingFile && incomingFile !== currentFile)
+        || (sc._explicitLocalOpen && collabState?.remoteRpcUrl);
+      if (switching && hasPendingPaperEdits()) {
+        if (fileSelect) fileSelect.value = currentFile;
+        showToast('已保留当前论文，请保存或取消编辑，等待编译结束后再切换');
+        return;
+      }
       const payloadSeq = ++openPayloadSeq;
       let exitedRemoteCollab = false;
       if (sc._explicitLocalOpen && typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl) {
@@ -516,8 +533,6 @@
         projectPickerState.activeProjectRoot = sc.active_project_root || '';
         updateProjectSwitchBtnLabel();
       }
-      const incomingPdfPath = sc.pdf_path || sc.meta?.pdf_path || '';
-      const incomingFile = sc.file || sc.meta?.file || '';
       const switchedPdf = exitedRemoteCollab
         || !currentMeta
         || (Boolean(incomingPdfPath) && incomingPdfPath !== currentPdfPath)
@@ -630,6 +645,7 @@
         await loadTex(false, false);
       }
 
+      if (epoch !== fileSwitchEpoch || payloadSeq !== openPayloadSeq) return;
       if (sc.jump_id && itemById[sc.jump_id]) {
         jumpToZhItem(sc.jump_id, true);
         if (isTexPaneVisible()) {

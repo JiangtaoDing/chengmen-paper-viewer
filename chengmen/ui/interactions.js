@@ -1341,7 +1341,7 @@
       rescueCollabConnectionNow();
     });
     window.__CHENGMEN_SKIP_BG_SYNC__ = () => Boolean(
-      (typeof texDirty !== 'undefined' && texDirty)
+      hasPendingPaperEdits()
       || (typeof diffPdfState !== 'undefined' && diffPdfState && diffPdfState.active)
       || (typeof projectPickerState !== 'undefined' && projectPickerState && projectPickerState.autoSwitchByWorkspace === false)
     );

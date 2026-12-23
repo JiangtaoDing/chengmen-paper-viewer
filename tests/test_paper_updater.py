@@ -53,6 +53,41 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class TestPaperUpdaterAndRelease(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_git_update_stops_at_release_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dest = root / "origin", root / "installed"
+
+            def git(repo, *args):
+                return subprocess.run(
+                    ["git", *args], cwd=repo, check=True, capture_output=True,
+                    encoding="utf-8", timeout=15,
+                ).stdout.strip()
+
+            _make_minimal_plugin_tree(src, "1.2.0")
+            git(src, "init", "-b", "main")
+            git(src, "config", "user.name", "Test")
+            git(src, "config", "user.email", "test@example.com")
+            git(src, "add", ".")
+            git(src, "commit", "-m", "installed")
+            git(root, "clone", str(src), str(dest))
+            _make_minimal_plugin_tree(src, "1.2.1")
+            git(src, "commit", "-am", "release")
+            git(src, "tag", "-a", "v1.2.1", "-m", "release")
+            (src / "unreleased").write_text("main only")
+            git(src, "add", ".")
+            git(src, "commit", "-m", "unreleased")
+            git(src, "tag", "v1.2.2")  # wrong plugin version
+            updater = paper_updater.PaperUpdater(plugin_root=dest, data_dir=root / "data")
+            result = updater._apply_git_update("1.2.1", paper_updater.detect_install_info(dest), auto_pip=False)
+            self.assertEqual(result["new_version"], "1.2.1")
+            self.assertEqual(git(dest, "branch", "--show-current"), "main")
+            self.assertEqual(git(dest, "rev-parse", "HEAD"), git(src, "rev-parse", "v1.2.1^{}"))
+            with self.assertRaisesRegex(RuntimeError, "版本不一致"):
+                updater._apply_git_update("1.2.2", paper_updater.detect_install_info(dest), auto_pip=False)
+            self.assertFalse((dest / "unreleased").exists())
+
     def test_semver_comparison_and_validation(self) -> None:
         self.assertTrue(paper_updater.is_newer_version("1.0.0", "0.9.2"))
         self.assertTrue(paper_updater.is_newer_version("1.0.0", "1.0.0-beta.2"))

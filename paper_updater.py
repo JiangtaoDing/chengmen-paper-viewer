@@ -93,6 +93,7 @@ HOST_RELOAD_PREFIXES: tuple[str, ...] = (
     "mcp_config.json",
     ".mcp.json",
     ".codex-plugin/",
+    "codex/native-sidebar/",
     "sidecars/paper_viewer/sidecar.json",
     "rules/",
     "skills/",
@@ -936,7 +937,7 @@ def _normalize_mcp_json_for_reload_hash(path: Path) -> str:
         if not isinstance(scfg, dict):
             norm_servers[sname] = scfg
             continue
-        if sname != "chengmen_viewer":
+        if sname not in ("chengmen_viewer", "chengmen_panel"):
             norm_servers[sname] = scfg
             continue
         raw_cmd = str(scfg.get("command") or "").strip()
@@ -955,6 +956,8 @@ def _normalize_mcp_json_for_reload_hash(path: Path) -> str:
                 continue
             if tok.replace("\\", "/").endswith("mcp_server.py"):
                 norm_args.append("mcp_server.py")
+            elif sname == "chengmen_panel" and tok.replace("\\", "/").endswith("codex/native-sidebar/panel.py"):
+                norm_args.append("codex/native-sidebar/panel.py")
             else:
                 norm_args.append(tok)
             idx += 1
@@ -1401,26 +1404,35 @@ class PaperUpdater:
         prev_host_hashes = self._snapshot_host_config_hashes()
         prev_collab_hashes = self._snapshot_collab_server_hashes()
 
-        rc_f, _, err_f = _run_git(self.plugin_root, ["fetch", "--tags", "origin"], timeout=35.0)
-        if rc_f != 0:
-            raise RuntimeError(f"git fetch 失败: {err_f}")
-
         branch = install.get("git_branch") or ""
-        is_prerelease = (channel == "beta") or ("-" in str(target_version or ""))
+        is_prerelease = channel == "beta" or "-" in target_version
+        tag = f"refs/tags/v{target_version}"
+        # Fetch once, then install the exact release, even when main has moved on.
+        rc, _, error = _run_git(self.plugin_root, ["fetch", "--tags", "origin"], timeout=35.0)
+        if rc:
+            raise RuntimeError(f"git fetch 失败: {error}")
+        rc, raw, error = _run_git(self.plugin_root, ["show", f"{tag}:plugin.json"])
+        if rc:
+            raise RuntimeError(f"无法读取 v{target_version} 的插件清单: {error}")
+        try:
+            tagged_version = json.loads(raw.lstrip("\ufeff"))["version"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"v{target_version} 插件清单无效") from exc
+        if tagged_version != target_version:
+            raise RuntimeError(f"发布标签与插件版本不一致: {target_version} / {tagged_version}")
         if branch and branch != "HEAD" and not is_prerelease:
-            rc_p, out_p, err_p = _run_git(self.plugin_root, ["pull", "--ff-only"], timeout=35.0)
-            if rc_p != 0:
-                raise RuntimeError(
-                    "git pull --ff-only 失败（本地分支有独立提交或已分叉，请先执行 "
-                    f"git checkout main && git pull 或改用一键 Release 安装脚本）: {err_p or out_p}"
-                )
+            rc, _, _ = _run_git(self.plugin_root, ["merge-base", "--is-ancestor", "HEAD", tag])
+            if rc:
+                raise RuntimeError(f"当前分支无法快进到 v{target_version}，已保留本地提交。")
+            cmd = ["merge", "--ff-only", tag]
         else:
-            tag = f"v{target_version}"
-            rc_c, out_c, err_c = _run_git(self.plugin_root, ["checkout", tag], timeout=20.0)
-            if rc_c != 0:
-                raise RuntimeError(f"git checkout {tag} 失败: {err_c or out_c}")
-
+            cmd = ["checkout", "--detach", tag]
+        rc, out, error = _run_git(self.plugin_root, cmd, timeout=20.0)
+        if rc:
+            raise RuntimeError(f"切换至 v{target_version} 失败: {error or out}")
         new_ver = get_local_version(self.plugin_root)
+        if new_ver != target_version:
+            raise RuntimeError(f"更新后版本不符，期望 v{target_version}，实际 v{new_ver}")
         new_server_hash = (
             sha256_text_normalized(self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs")
             if (self.plugin_root / "sidecars" / "paper_viewer" / "server.mjs").is_file()
@@ -1540,6 +1552,7 @@ class PaperUpdater:
                 return {
                     "ok": True,
                     "already_latest": True,
+                    "status": self.get_status(),
                     "current_version": local_ver,
                     "new_version": local_ver,
                     "message": f"当前已是最新版本 v{local_ver}。",

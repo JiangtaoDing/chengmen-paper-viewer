@@ -463,6 +463,12 @@
 
     fileSelect.addEventListener('change', () => {
       const nextFile = fileSelect.value;
+      if (nextFile === currentFile) return;
+      if (hasPendingPaperEdits()) {
+        fileSelect.value = currentFile;
+        showToast('请先保存或取消编辑，等待编译结束后再切换论文');
+        return;
+      }
       if (IS_MCP_APP) {
         if (MCP_BRIDGE) {
           selectPaperViaMcp({ paper_dir: currentPaperDir || undefined, file: nextFile });
@@ -473,6 +479,7 @@
       if (metaAbortCtrl) metaAbortCtrl.abort();
       if (zhAbortCtrl) zhAbortCtrl.abort();
       if (textAbortCtrl) textAbortCtrl.abort();
+      inlineCardEdit = null;
       currentFile = nextFile;
       currentMeta = null;
       currentZh = null;

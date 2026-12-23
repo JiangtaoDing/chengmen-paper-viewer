@@ -395,6 +395,11 @@
     let texDirty = false;
     let texSaving = false;
     let texCompiling = false;
+
+    function hasPendingPaperEdits() {
+      return Boolean(texDirty || texSaving || texCompiling
+        || inlineCardEdit?.dirty || inlineCardEdit?.saving || inlineCardEdit?.compiling);
+    }
     let texConflictPending = false;
     let activeTexItemId = null;
     let activeTexRange = null;

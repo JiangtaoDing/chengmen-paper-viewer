@@ -217,13 +217,15 @@ def build_release(
         raise ValueError(f"plugin.json version is not valid SemVer: {version!r}")
 
     # Enforce cross-manifest version parity with .codex-plugin/plugin.json when present
-    codex_pj = repo_root / ".codex-plugin" / "plugin.json"
-    if codex_pj.is_file():
+    for rel in (".codex-plugin/plugin.json", "codex/native-sidebar/plugin.json"):
+        codex_pj = repo_root / rel
+        if not codex_pj.is_file():
+            continue
         codex_meta = json.loads(codex_pj.read_text(encoding="utf-8-sig"))
         codex_ver = str((codex_meta or {}).get("version") or "").strip()
         if paper_updater.compare_versions(codex_ver, version) != 0:
             raise ValueError(
-                f".codex-plugin/plugin.json version '{codex_ver}' does not match plugin.json version '{version}'."
+                f"{rel} version '{codex_ver}' does not match plugin.json version '{version}'."
             )
 
     clean_tag = tag.strip()

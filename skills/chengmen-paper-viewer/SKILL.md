@@ -1,7 +1,7 @@
 ---
 name: chengmen-paper-viewer
 description: >-
-  Open, navigate, synchronize, and lock-guard English LaTeX research paper PDFs
+  Handle LaTeX recompilation and in-place preview refresh. Open, navigate, synchronize, and lock-guard English LaTeX research paper PDFs
   with Chinese paragraph/sentence companions across Antigravity, OpenAI Codex,
   and Claude Code using the Chengmen Paper Viewer MCP plugin (`open_paper`,
   `list_paper_locks`, `sync_paper_companion`, and paragraph lock protection).
@@ -31,7 +31,7 @@ lock protection against accidental agent edits.
 
 ## Standard Co-Writing Workflow
 
-### 1. Open or Initialize the Paper in the Side Pane
+### 1. Open only when the user explicitly requests a viewer
 1. If `<pdf_stem>_zh.json` does not exist yet, read the `.tex` manuscript (and
    compiled `.pdf` if available) and generate `<pdf_dir>/.paper_viewer/<stem>_zh.json`
    following `zh_template.json`:
@@ -63,9 +63,12 @@ lock protection against accidental agent edits.
    ask the user to click Unlock in the Chengmen Paper Viewer UI).
 3. Recompile the PDF (`pdflatex` / `xelatex`).
 4. Update the matching cards in `<pdf_stem>_zh.json` in the same step.
-5. Call `sync_paper_companion` to verify anchor and `.tex` span alignment, or call
-   `open_paper(pdf_path=..., jump_id=...)` to focus the updated paragraph in the
-   viewer.
+5. Use `sync_paper_companion(pdf_path=...)` to verify alignment without opening a UI.
+   The existing panel polls for PDF and companion changes and preserves the reading position.
+   For compile, refresh, sync or verification requests, never call `open_paper` (even with
+   `{}`, `jump_id` or `open_browser: false`), start a second viewer, or open a PDF tab.
+   This also applies if the current tab is hidden or its state is unknown.
+   If the user explicitly requests a new viewer or another paper, invoke one opener once.
 
 ### 3. Keep the LaTeX Submission Directory Clean
 - Store `*_zh.json` inside `<pdf_dir>/.paper_viewer/` (or outside via `zh_path`).
