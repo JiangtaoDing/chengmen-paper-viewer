@@ -836,9 +836,11 @@ console.log(JSON.stringify(out));
         self.assertEqual(codex_pj["skills"], "./skills/")
         self.assertEqual(codex_pj["mcpServers"], "./.mcp.json")
         mcp_cfg = json.loads(mcp_json_path.read_text(encoding="utf-8-sig"))
-        self.assertIn("chengmen_viewer", mcp_cfg.get("mcpServers", {}))
-        self.assertIn("--host-mode", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
-        self.assertIn("auto", mcp_cfg["mcpServers"]["chengmen_viewer"]["args"])
+        self.assertIn("chengmen_panel", mcp_cfg["mcpServers"])
+        args = mcp_cfg["mcpServers"]["chengmen_panel"]["args"]
+        self.assertEqual(args[-1], "codex/native-sidebar/panel.py")
+        self.assertTrue((REPO_ROOT / args[-1]).is_file())
+        self.assertTrue((REPO_ROOT / "codex/native-sidebar/mcp_bridge.js").is_file())
 
         # 2. H1: list_backups() and _prune_old_backups() MUST sort by created_at timestamp, NOT lexicographical dir name
         #    ('v1.0.9_...' lexicographically > 'v1.0.10_...', so lexicographical sorting broke rollback after v1.0.10!)

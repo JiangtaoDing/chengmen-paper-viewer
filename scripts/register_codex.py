@@ -43,12 +43,12 @@ def register(plugin: Path, data_dir: Path) -> Path:
 
     mcp_path = plugin / ".mcp.json"
     mcp = json.loads(mcp_path.read_text(encoding="utf-8-sig"))
-    server = mcp["mcpServers"]["chengmen_viewer"]
+    server = mcp["mcpServers"]["chengmen_panel"]
     server.update(
         command=sys.executable,
         cwd=plugin.as_posix(),
-        args=["-B", (plugin / "mcp_server.py").as_posix(),
-              "--data-dir", data_dir.resolve().as_posix(), "--host-mode", "auto"],
+        args=["-X", "utf8", "-B", (plugin / "codex/native-sidebar/panel.py").as_posix()],
+        env={**server.get("env", {}), "CHENGMEN_PANEL_DATA": data_dir.resolve().as_posix()},
     )
     write_json(mcp_path, mcp)
     write_json(market, config)

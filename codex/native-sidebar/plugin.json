@@ -1,0 +1,16 @@
+{
+  "name": "chengmen-paper-viewer",
+  "version": "1.2.0",
+  "description": "Chengmen 论文双语阅读器 · 在会话侧栏并排阅读英文论文和中文对照",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Chengmen 论文双语阅读器",
+    "shortDescription": "Codex 原生会话侧栏 · PDF、中文对照与 LaTeX",
+    "logo": "./logo.svg",
+    "defaultPrompt": [
+      "用 Chengmen 原生侧栏打开当前项目的论文",
+      "Open the paper in the native Chengmen conversation panel"
+    ]
+  },
+  "skills": "./skills/"
+}

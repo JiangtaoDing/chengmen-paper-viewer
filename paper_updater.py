@@ -755,7 +755,8 @@ def validate_runtime_files(root: Path, files: set[str]) -> None:
     if (root / "chengmen").is_dir():
         required.update({
             "chengmen/__init__.py", "chengmen/runtime.mjs", "chengmen/frontend.py",
-            "chengmen/tools.py", "scripts/register_codex.py", ".codex-plugin/plugin.json",
+            "chengmen/tools.py", "scripts/register_codex.py",
+            "codex/native-sidebar/panel.py", "codex/native-sidebar/mcp_bridge.js", ".codex-plugin/plugin.json",
             ".mcp.json", "mcp_config.json", "chengmen/ui/scripts.json",
         })
         if "chengmen/ui/scripts.json" in files:
@@ -846,8 +847,10 @@ def _merge_customized_mcp_json(existing_bytes: bytes, incoming_bytes: bytes) -> 
     new_servers = new_obj.get("mcpServers")
     if not isinstance(old_servers, dict) or not isinstance(new_servers, dict):
         return None
-    old_srv = old_servers.get("chengmen_viewer")
-    new_srv = new_servers.get("chengmen_viewer")
+    panel = "chengmen_panel" in new_servers
+    name = "chengmen_panel" if panel else "chengmen_viewer"
+    old_srv = old_servers.get(name, old_servers.get("chengmen_viewer"))
+    new_srv = new_servers.get(name)
     if not isinstance(old_srv, dict) or not isinstance(new_srv, dict):
         return None
 
@@ -885,6 +888,16 @@ def _merge_customized_mcp_json(existing_bytes: bytes, incoming_bytes: bytes) -> 
         merged_env = dict(new_srv.get("env") or {}) if isinstance(new_srv.get("env"), dict) else {}
         merged_env.update(old_srv["env"])
         merged_srv["env"] = merged_env
+
+    if panel:
+        if old_data_dir:
+            merged_srv.setdefault("env", {}).setdefault("CHENGMEN_PANEL_DATA", old_data_dir)
+        if old_cwd:
+            new_args = [Path(old_cwd, arg).as_posix() if arg == "codex/native-sidebar/panel.py" else arg
+                        for arg in new_args]
+        merged_srv["args"] = new_args
+        new_servers[name] = merged_srv
+        return (json.dumps(new_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     # Start from incoming release args so deprecated flags are dropped and updated defaults
     # (e.g. --host-mode auto) take effect, while preserving user's custom script path and --data-dir.

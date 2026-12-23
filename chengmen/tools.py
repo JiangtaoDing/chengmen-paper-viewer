@@ -28,7 +28,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "open_browser": {
                     "type": "boolean",
-                    "description": "Start or reuse a local viewer for the selected PDF and return its loopback URL. Defaults to true in the Codex plugin and false in Antigravity. Set false for metadata only.",
+                    "description": "Start or reuse a local viewer for the selected PDF and return its loopback URL. Enabled by default when CHENGMEN_VIEWER_UI=browser. Set false for metadata only.",
                 },
             },
             "additionalProperties": False,

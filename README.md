@@ -1,5 +1,21 @@
 # Chengmen Paper Viewer (`chengmen-paper-viewer`)
 
+## Codex Desktop 原生侧栏 / Native conversation panel
+
+**Codex 用户请从 main 安装原生侧栏。** 旧版 v1.1.5 Release 的 Codex 安装入口会打开网页。以下命令使用单独的目录，不会替换 Antigravity。已安装旧版的用户请先保存当前编辑。
+
+```sh
+git clone --branch main --single-branch https://github.com/JiangtaoDing/chengmen-paper-viewer.git chengmen-sidebar
+cd chengmen-sidebar
+python codex/native-sidebar/install.py
+```
+
+安装后重启一次 Codex，在论文项目里直接说 **“打开当前论文双语阅读器”** 或 **“在右侧打开 main.pdf”**。插件会请求在会话右侧显示原生面板，无需先点「＋」。脚本同时注册独立的对话入口 chengmen_viewer 和菜单插件 chengmen_panel。看到 127.0.0.1 地址栏说明打开的是网页版。[安装要求、旧版迁移和排查](codex/native-sidebar/README.md)
+
+For Codex Desktop use the source installer above, restart Codex once, then ask “Open my paper in Chengmen.” The bundled frontend does not require npm. Antigravity users can continue with the existing installation below.
+
+## Antigravity & standalone viewer
+
 > 中英双栏实时矢量论文预览、右侧 LaTeX 源码直改与防误改协作台 · Bilingual Live Vector-SVG Paper Viewer, In-Place `.tex` Editor & Antigravity Plugin
 
 A lightweight, zero-intrusion **live bilingual preview, in-place `.tex` source editor, navigation, and lock-guarded co-writing toolkit** for writing English LaTeX research papers (ICML / NeurIPS / ICLR / ACL / CVPR / IEEE, single-column or two-column) — available as a **native Antigravity UI Sidecar + MCP plugin** and as a **standalone local HTTP viewer** for any browser or AI coding agent.
@@ -70,7 +86,7 @@ Render your compiled English `.pdf` on the left as **lossless vector SVG** (with
 | 宿主 | 插件配置 | 打开论文 |
 |---|---|---|
 | Antigravity | `plugin.json`、`mcp_config.json` | 在 UI Plugins 打开 Sidecar，调用 `open_paper` 切换论文 |
-| OpenAI Codex | `.codex-plugin/plugin.json`、`.mcp.json` | 在本地插件市场启用 Chengmen Paper Viewer。选中 PDF 后，`open_paper` 默认返回本地浏览器链接 `browser_url` |
+| OpenAI Codex | `.codex-plugin/plugin.json`、`.mcp.json` | 启用 Chengmen Paper Viewer 后，`open_paper` 在会话原生侧栏中打开论文 |
 
 **Windows 开发版** 在仓库根目录运行以下命令，将当前源码同步到两个本地插件目录。同步会覆盖对应目录中的插件程序文件，保留论文和独立状态目录。
 
@@ -83,7 +99,7 @@ python -m pip install -r requirements.txt
 
 **发布版** 使用 `.\install.ps1 -Target all` 或 `bash install.sh --target all` 下载已发布版本。下方不带目标参数的安装命令默认安装 Antigravity。
 
-**验证** 在两个宿主分别调用 `open_paper`，传入同一个 PDF 的绝对路径。Codex 可传 `open_browser: false` 仅查询元数据。Codex 不加载 Antigravity 的 `PreToolUse` 钩子，编辑前先调用 `list_paper_locks` 检查锁定范围。
+**验证** 在两个宿主分别调用 `open_paper`，传入同一个 PDF 的绝对路径。需要浏览器链接时，单独使用 `mcp_server.py` 的 `open_browser: true` 参数。Codex 不加载 Antigravity 的 `PreToolUse` 钩子，编辑前先调用 `list_paper_locks` 检查锁定范围。
 
 ### Option A: Official Release One-Line Installer (Recommended, No Git Required)
 
@@ -131,7 +147,7 @@ Once installed, **Chengmen Paper Viewer** appears automatically in:
   - Internal Sidecar / Collab worker RPCs (`app_*`, enabled only via explicit `--host-mode app`) are never exposed to external MCP hosts.
 - **Built-in `PreToolUse` Lock Guard** (`hooks.json`), **Workspace Rules** (`rules/AGENTS.md`), and **Agent Skill** (`skills/chengmen-paper-viewer/SKILL.md`).
 
-> **Release workflow** Update the version in both `plugin.json` and `.codex-plugin/plugin.json` and push a matching SemVer tag. GitHub Actions runs the Python and Node suites, builds the plugin ZIP, manifest and checksums, and publishes the release.
+> **Release workflow** Update the version in `plugin.json`, `.codex-plugin/plugin.json` and `codex/native-sidebar/plugin.json` and push a matching SemVer tag. GitHub Actions runs the Python and Node suites, builds the plugin ZIP, manifest and checksums, and publishes the release.
 
 > **Fast UI development**: Set `CHENGMEN_APP_HTML=/abs/path/to/viewer.html` in the server environment to iterate on UI HTML without restarting the Sidecar worker. Run `.\scripts\dev_sync.ps1` to sync the source repo to `~/.gemini/config/plugins/chengmen-paper-viewer`.
 

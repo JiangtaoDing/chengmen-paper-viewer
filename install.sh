@@ -55,6 +55,13 @@ if [[ -z "$PYTHON_BIN" ]]; then
 fi
 echo "[1/5] Python: ${PYTHON_BIN}"
 
+if [[ "$TARGET" == codex && -n "${BASH_SOURCE[0]:-}" && -z "$INSTALL_DIR$VERSION$MIRROR" && "$CHANNEL" == stable && "$SKIP_PIP" == 0 && "$REPO" == JiangtaoDing/chengmen-paper-viewer ]]; then
+  native_installer="$(dirname "${BASH_SOURCE[0]}")/codex/native-sidebar/install.py"
+  if [[ -f "$native_installer" ]]; then
+    exec "$PYTHON_BIN" "$native_installer"
+  fi
+fi
+
 if [[ "$SKIP_PIP" -eq 0 ]]; then
   if ! "$PYTHON_BIN" -c 'import pymupdf' >/dev/null 2>&1; then
     echo "      Installing required Python dependency (pymupdf)..."
@@ -272,6 +279,8 @@ try:
         if p.is_file()
     )
     new_rel_set = set(new_rels)
+    if target in ("codex", "all") and not {"codex/native-sidebar/panel.py", "codex/native-sidebar/mcp_bridge.js"} <= new_rel_set:
+        raise SystemExit("Archive predates native panels. Run python codex/native-sidebar/install.py from the main checkout.")
 
     def install_into(install_dir: Path, data_dir: Path, configure_codex: bool, target_tag: str = "default") -> None:
         install_dir = install_dir.expanduser().resolve()

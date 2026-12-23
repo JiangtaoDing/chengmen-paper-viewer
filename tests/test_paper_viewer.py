@@ -6083,8 +6083,8 @@ console.log('V114_PV_VM_OK');
         repo_root = Path(__file__).resolve().parent.parent
         pjson = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8-sig"))
         cjson = json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(pjson["version"], "1.1.5")
-        self.assertEqual(cjson["version"], "1.1.5")
+        self.assertEqual(pjson["version"], "1.2.0")
+        self.assertEqual(cjson["version"], "1.2.0")
         self.assertEqual(
             set(pjson.keys()),
             {"name", "displayName", "version", "description", "logo", "suggestedPrompts", "author", "homepage", "repository"},

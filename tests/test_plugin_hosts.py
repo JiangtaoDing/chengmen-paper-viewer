@@ -38,14 +38,16 @@ class PluginHosts(unittest.TestCase):
             for filename in (".mcp.json", "mcp_config.json"):
                 with self.subTest(filename=filename):
                     cfg = json.loads((plugin / filename).read_text(encoding="utf-8"))
-                    server = cfg["mcpServers"]["chengmen_viewer"]
+                    panel = filename == ".mcp.json"
+                    server = cfg["mcpServers"]["chengmen_panel" if panel else "chengmen_viewer"]
                     args = [arg.replace("${PLUGIN_ROOT}", str(plugin))
                                .replace("${PLUGIN_DATA}", str(root / "ag data"))
                             for arg in server["args"]]
                     env = dict(os.environ)
                     env.pop("CHENGMEN_VIEWER_UI", None)
                     env.update(server.get("env", {}))
-                    self.assertEqual(env.get("CHENGMEN_VIEWER_UI") == "browser", filename == ".mcp.json")
+                    if panel:
+                        self.assertEqual(Path(env["CHENGMEN_PANEL_DATA"]), root / "codex data")
                     messages = [
                         ("initialize", {"protocolVersion": "2025-03-26"}),
                         ("tools/list", {}),
@@ -58,8 +60,13 @@ class PluginHosts(unittest.TestCase):
                         env=env, encoding="utf-8", capture_output=True, timeout=30, check=True,
                     )
                     replies = {r["id"]: r for r in map(json.loads, proc.stdout.splitlines())}
-                    self.assertNotIn("resources", replies[0]["result"]["capabilities"])
                     tools = replies[1]["result"]["tools"]
+                    if panel:
+                        self.assertIn("resources", replies[0]["result"]["capabilities"])
+                        self.assertIn("ui", tools[0]["_meta"])
+                        self.assertIn("result", replies[2])
+                        continue
+                    self.assertNotIn("resources", replies[0]["result"]["capabilities"])
                     self.assertEqual([t["name"] for t in tools],
                                      ["open_paper", "list_paper_locks", "sync_paper_companion"])
                     self.assertEqual(replies[2]["error"]["code"], -32602)
