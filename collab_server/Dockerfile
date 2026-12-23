@@ -41,7 +41,8 @@ RUN useradd -m -u 10001 chengmen \
 
 WORKDIR /app
 
-COPY --chown=chengmen:chengmen paper_viewer.py paper_lock.py paper_collab.py mcp_server.py ./
+COPY --chown=chengmen:chengmen paper_viewer.py paper_lock.py paper_collab.py mcp_server.py paper_updater.py venue_refs.py plugin.json ./
+COPY --chown=chengmen:chengmen chengmen/ ./chengmen/
 COPY --chown=chengmen:chengmen collab_server/ ./collab_server/
 
 USER chengmen

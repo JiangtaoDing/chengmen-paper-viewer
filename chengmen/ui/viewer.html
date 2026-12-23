@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paper Bilingual Vector Preview</title>
+  <style>
+__STYLE__  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="toolbar">
+      <div class="group">
+        <select id="fileSelect" title="选择 PDF"></select>
+        <button id="openPaperPickerBtn" class="mcp-only" title="打开本地 PDF 文件或切换论文目录">📂 换论文</button>
+      </div>
+      <div class="sep"></div>
+      <div class="group">
+        <button id="prevBtn" title="上一页">◀</button>
+        <input id="pageInput" type="number" min="1" value="1" />
+        <span class="muted">/ <span id="pageCount">-</span></span>
+        <button id="nextBtn" title="下一页">▶</button>
+      </div>
+      <div class="sep"></div>
+      <div class="group">
+        <button id="zoomOutBtn" title="缩小">−</button>
+        <span id="zoomLabel" class="muted" style="min-width:34px;text-align:center;">适应</span>
+        <button id="zoomInBtn" title="放大">+</button>
+        <button id="fitBtn" class="active" title="适应宽度">适应</button>
+        <button id="triColBtn" title="三栏并列同时查看：论文 PDF | 中文对照 | LaTeX 源码 (Alt+3)">三栏</button>
+      </div>
+      <div class="spacer"></div>
+      <div class="group">
+        <div class="collab-menu-wrap">
+          <button id="collabMenuBtn" title="多人实时同屏协同 / TeXPage 风格异步草稿与邀请链接">🌐 协同</button>
+          <div id="collabPopover" class="collab-popover">
+            <div class="collab-head">
+              <span class="collab-status-pill">
+                <span id="collabStatusDot" class="collab-dot"></span>
+                <span id="collabStatusLabel">单机模式（未连接房间）</span>
+              </span>
+              <span id="collabRoleBadge" class="collab-role-badge" style="display:none;">VIEWER</span>
+            </div>
+            <div id="collabRoomMeta" class="muted" style="font-size:10.5px;">同实验室局域网可直接点下方「🏠 一键局域网开房」，或粘贴他人分享的邀请链接加入。</div>
+            <div id="collabLanBox" class="collab-lan-box">
+              <div class="collab-lan-row">
+                <span id="collabLanStatus" style="font-weight:600;font-size:11px;flex:1;min-width:0;">🏠 局域网一键开房</span>
+                <input id="collabLanPortInput" class="collab-lan-port" type="number" min="1024" max="65535" value="8790" title="局域网协同监听端口（默认 8790）" />
+                <button id="collabLanStartBtn" class="tex-compile-btn" style="height:25px;font-size:11px;padding:0 10px;white-space:nowrap;">🏠 一键开房</button>
+                <button id="collabLanAttachBtn" class="tex-compile-btn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;" title="以房主身份接入当前运行中的局域网房间">🔗 接入房间</button>
+                <button id="collabLanStopBtn" class="collab-lan-stop-btn" style="display:none;height:25px;font-size:11px;padding:0 8px;white-space:nowrap;">⏹ 关房</button>
+              </div>
+              <div id="collabLanActivePanel" style="display:none;flex-direction:column;gap:5px;">
+                <div class="collab-lan-row">
+                  <span class="muted" style="font-size:10.5px;white-space:nowrap;">局域网地址:</span>
+                  <select id="collabLanIpSelect" style="flex:1;min-width:0;max-width:100%;height:23px;font-size:11px;"></select>
+                </div>
+                <input id="collabLanEditorPreview" class="collab-lan-url-preview" type="text" readonly title="发给同实验室合作者的编辑链接（点击自动全选）" />
+                <div class="collab-lan-row" style="justify-content:space-between;flex-wrap:wrap;gap:4px;">
+                  <button id="collabLanOpenBrowserBtn" style="height:21px;font-size:10.5px;padding:0 7px;white-space:nowrap;" title="在系统浏览器打开房间链接（直连 WebSocket）">🌐 浏览器打开</button>
+                  <button id="collabLanRotateBtn" style="height:21px;font-size:10.5px;padding:0 7px;white-space:nowrap;" title="轮换房间令牌并吊销所有旧邀请链接（平时关房重开会自动保留旧链接）">🔄 换新链接</button>
+                  <button id="collabLanFwBtn" style="height:21px;font-size:10.5px;padding:0 7px;white-space:nowrap;" title="同局域网同学连不上时放行端口">📋 防火墙放行命令</button>
+                </div>
+              </div>
+              <div id="collabLanOtherRoomsNote" class="muted" style="display:none;font-size:10.5px;line-height:1.45;padding-top:2px;"></div>
+            </div>
+            <div id="collabOnlineSection" style="display:none;flex-direction:column;gap:7px;">
+              <div class="collab-mode-seg">
+                <button id="collabModeLiveBtn" class="active" title="所有修改通过 OT 实时同步到全员屏幕">⚡ 实时同屏</button>
+                <button id="collabModeDraftBtn" title="修改仅保存在个人隔离草稿区，可独立预览 PDF 后三路合并提交">📝 异步草稿</button>
+              </div>
+              <div id="collabDraftBox" class="collab-draft-box">
+                <div id="collabDraftInfo" style="font-size:11px;font-weight:500;">个人草稿模式：修改不会影响公共稿</div>
+                <div class="collab-draft-actions">
+                  <button id="collabDraftSaveBtn" title="将当前编辑内容保存到个人草稿区">💾 保存草稿</button>
+                  <button id="collabDraftPreviewBtn" title="在隔离沙箱中编译个人预览 PDF（不影响公共 PDF）">👁 个人预览 PDF</button>
+                  <button id="collabDraftMergeBtn" class="tex-compile-btn" title="运行三路合并将个人草稿提交到公共稿">🔀 合并提交</button>
+                  <button id="collabDraftDiscardBtn" title="放弃当前文件的个人草稿">🗑 放弃</button>
+                </div>
+              </div>
+              <div>
+                <div class="muted" style="font-size:10.5px;margin-bottom:3px;">在线协作者（点击跳转到对方光标行）</div>
+                <div id="collabMembersList" class="collab-members-list"></div>
+              </div>
+              <div id="collabInviteBox" class="collab-invite-box" style="display:none;">
+                <div class="muted" style="font-size:10.5px;">复制带角色权限的房间邀请链接</div>
+                <div id="collabInviteBtns" class="collab-invite-btns"></div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;min-width:0;">
+                <input id="collabNickInput" type="text" placeholder="我的协作昵称..." style="flex:1;min-width:0;height:24px;font-size:11px;padding:0 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;" />
+                <button id="collabDisconnectBtn" style="height:24px;font-size:11px;padding:0 8px;flex-shrink:0;white-space:nowrap;">断开</button>
+              </div>
+            </div>
+            <div id="collabConnectForm" class="collab-connect-form">
+              <input id="collabJoinUrlInput" type="text" placeholder="粘贴邀请链接（如 http://host:8790/r/paper?token=edt_...）" />
+              <div style="display:flex;gap:5px;">
+                <input id="collabJoinNickInput" type="text" placeholder="协作昵称（如 Ding）" style="flex:1;" />
+                <button id="collabJoinBtn" class="tex-compile-btn" style="height:25px;font-size:11px;padding:0 10px;white-space:nowrap;">加入房间</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="git-menu-wrap">
+          <button id="gitMenuBtn" title="本地 Git / GitHub 协作同步（拉取、Diff 预览、一键提交推送）">⎇ Git</button>
+          <div id="gitPopover" class="git-popover">
+            <div class="git-pop-head">
+              <span id="gitBranchBadge" class="git-branch-badge">⎇ 检测仓库中...</span>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <span id="gitAbPill" class="git-ab-pill" style="display:none;"></span>
+                <button id="gitRefreshBtn" style="height:21px;font-size:10.5px;padding:0 6px;" title="刷新 Git 状态">↻</button>
+              </div>
+            </div>
+            <div id="gitStatusNote" class="muted" style="font-size:10.5px;"></div>
+            <div id="gitChangesList" class="git-changes-list"></div>
+            <div class="git-actions-row">
+              <button id="gitPullBtn" title="安全拉取远端更新 (git pull --rebase --autostash)">⬇ Pull 拉取</button>
+              <button id="gitDiffBtn" title="预览当前工作区 Diff">📄 查看 Diff</button>
+            </div>
+            <pre id="gitDiffBox" class="git-diff-box"></pre>
+            <div class="git-actions-row">
+              <input id="gitCommitMsg" type="text" placeholder="提交说明 (Commit message)..." />
+              <button id="gitPushBtn" class="tex-compile-btn" title="提交并推送到远端（自动忽略锁与中文对照文件）">⬆ 推送</button>
+            </div>
+            <div id="gitCommitsList" class="git-commits-list"></div>
+          </div>
+        </div>
+        <div class="upd-menu-wrap" id="updMenuWrap">
+          <button id="updMenuBtn" class="upd-btn" title="检查 Chengmen Paper Viewer Release 更新与自动升级设置">
+            <span id="updBtnDot" class="upd-dot"></span>
+            <span id="updBtnLabel">v--</span>
+          </button>
+          <div id="updPopover" class="upd-popover">
+            <div class="upd-head">
+              <span id="updVersionTitle" class="upd-ver-pill">Chengmen Paper Viewer</span>
+              <span id="updInstallBadge" class="upd-mode-badge">Release</span>
+            </div>
+            <div id="updStatusLine" class="muted" style="font-size:11px;line-height:1.45;">正在读取版本状态...</div>
+            <div id="updHostNoticeBox" class="upd-notice-banner">
+              <div id="updHostNoticeText"></div>
+              <div style="display:flex;justify-content:flex-end;">
+                <button id="updDismissNoticeBtn" type="button" style="height:21px;font-size:10.5px;padding:0 7px;">知道了</button>
+              </div>
+            </div>
+            <div id="updNotesBox" class="upd-notes-box"></div>
+            <div class="upd-actions-row">
+              <button id="updReloadUiBtn" type="button" class="tex-compile-btn" style="display:none;">🔄 刷新加载新版界面</button>
+              <button id="updApplyBtn" type="button" class="tex-compile-btn" style="display:none;">⬇ 立即更新</button>
+              <button id="updCheckBtn" type="button">↻ 检查更新</button>
+              <button id="updSkipBtn" type="button" style="display:none;">跳过此版</button>
+              <button id="updRollbackBtn" type="button" style="display:none;" title="一键回滚至更新前自动备份的上一版本">↩ 回滚上一版</button>
+            </div>
+            <div class="upd-settings-box">
+              <div class="upd-setting-row">
+                <label for="updPolicySelect">更新策略</label>
+                <select id="updPolicySelect">
+                  <option value="notify">检测到提示 + 一键热更新（推荐）</option>
+                  <option value="auto">空闲时后台自动静默更新</option>
+                  <option value="off">关闭自动联网检查（仅手动）</option>
+                </select>
+              </div>
+              <div class="upd-setting-row">
+                <label for="updChannelSelect">发布通道</label>
+                <select id="updChannelSelect">
+                  <option value="stable">稳定版 (stable)</option>
+                  <option value="beta">抢先版 (beta)</option>
+                </select>
+              </div>
+              <div class="upd-setting-row">
+                <label for="updMirrorInput">国内镜像</label>
+                <input id="updMirrorInput" type="text" placeholder="留空直连 GitHub（失败自动回退镜像）" />
+                <button id="updSaveMirrorBtn" type="button" style="height:24px;font-size:10.5px;padding:0 7px;">保存</button>
+              </div>
+              <div class="upd-mirror-chips">
+                <button type="button" data-mirror="">直连 GitHub</button>
+                <button type="button" data-mirror="https://ghfast.top/">ghfast.top</button>
+                <button type="button" data-mirror="https://gh-proxy.com/">gh-proxy.com</button>
+              </div>
+              <div id="updMetaFooter" class="muted" style="font-size:10px;line-height:1.4;"></div>
+            </div>
+          </div>
+        </div>
+        <div class="toolbar-more-wrap">
+          <button id="toolbarMoreBtn" type="button" title="展开更多工具：英文 PDF 搜索、视图分栏、返回/抓手、PDF锁标、改动着色、会刊参考与刷新">⋯ 更多</button>
+          <div id="toolbarMorePopover" class="toolbar-more-popover">
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-title"><span>🔍 英文 PDF 搜索</span></div>
+              <div class="toolbar-more-search">
+                <input id="searchInput" type="text" placeholder="搜英文 PDF..." />
+                <button id="searchBtn">搜</button>
+              </div>
+            </div>
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-title"><span>📐 视图与分栏</span></div>
+              <div class="toolbar-more-grid">
+                <button id="zhToggleBtn" class="active" title="在右侧显示中文对照面板">中文对照</button>
+                <button id="texToggleBtn" title="在右侧直接查看并改写 LaTeX (.tex) 英文源码">LaTeX 源码</button>
+                <button id="splitDirBtn" title="切换左右分栏 / 上下分栏">左右分栏</button>
+                <button id="openTexBtn" class="mcp-only mcp-cap-hidden" title="在 Antigravity 侧栏打开对应 .tex 源码">📄 源码</button>
+              </div>
+            </div>
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-title"><span>🛠 阅读与标注</span></div>
+              <div class="toolbar-more-grid">
+                <button id="backJumpBtn" disabled title="返回跳转前的位置 (Alt+←)">↩ 返回</button>
+                <button id="panModeBtn" title="切换抓手平移模式（默认可直接划选复制英文；按住空格或拖空白处也可平移）">抓手</button>
+                <button id="pdfLockMarkBtn" title="默认关闭以防干扰 PDF 排版判断；开启后仅在锁定段左侧显示细竖条">PDF锁标</button>
+                <button id="authorColorBtn" class="active" title="按不同协作者 / Git 作者颜色在左侧 PDF、中文对照卡片与 LaTeX 源码中实时高亮改动区域">🎨 改动着色</button>
+                <button id="venueRefsBtn" title="设置目标期刊/会议并检索下载 ≥12 篇顶配标杆论文 (Best/Spotlight → Oral) (Alt+V)">🎯 会刊/参考</button>
+              </div>
+            </div>
+            <div class="toolbar-more-sec">
+              <div class="toolbar-more-footer">
+                <span class="live-badge" title="自动检测 PDF 与中文对照更新">
+                  <span id="liveDot" class="dot"></span>
+                  <span id="updatedAt">--:--:--</span>
+                </span>
+                <button id="reloadBtn" title="手动刷新">↻ 刷新</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="authorLegendBar" class="author-legend-bar" aria-label="多人改动分色图例">
+      <div class="author-legend-left">
+        <span id="authorLegendTitle" class="author-legend-title">🎨 改动分色</span>
+        <div id="authorLegendChips" class="author-legend-chips"></div>
+      </div>
+      <div class="author-legend-actions">
+        <button id="authorModeCollabBtn" type="button" class="active" title="显示实时协同 / 合并草稿记录的多人改动分色">⚡ 协同实时</button>
+        <button id="authorModeGitBtn" type="button" title="调用 git blame 按 Git 提交作者对整篇论文分色（单人/Git 团队也可用）">⎇ 按Git作者</button>
+        <button id="authorDiffPdfBtn" type="button" title="生成按不同作者颜色标注的 Track-Changes 修订对比 PDF">🎨 分色PDF</button>
+        <button id="authorClearBtn" type="button" title="清空当前协同分色记录，开启新一轮审阅">🧹 清空本轮</button>
+        <button id="authorLegendHideBtn" type="button" title="暂时关闭改动分色显示">✕</button>
+      </div>
+    </div>
+
+    <div class="body-wrap">
+      <div id="emptyGuide" class="empty-guide">
+        <div class="empty-guide-card">
+          <div class="empty-guide-head">
+            <div class="empty-guide-title">📁 按项目切换论文 — Chengmen Paper Viewer</div>
+            <button id="guideCloseBtn" type="button" style="display:none;height:25px;font-size:11.5px;padding:0 10px;">✕ 返回当前论文</button>
+          </div>
+          <div id="emptyGuideSub" class="empty-guide-sub">按项目自动发现主稿 PDF，切换 Antigravity 项目窗口时自动记住各自上次阅读的论文。</div>
+          <div class="proj-picker-controls">
+            <input id="projectSearchInput" type="text" placeholder="搜索项目名、PDF 文件名或中文标题..." />
+            <label class="proj-chk-label" title="开启后，在 Antigravity 中切换不同项目工作区时自动切换至该项目的论文">
+              <input id="autoSwitchWorkspaceChk" type="checkbox" checked />
+              <span>随工作区自动切换</span>
+            </label>
+            <label class="proj-chk-label" title="默认仅显示主稿与有源码/中文对照的论文 PDF，勾选后显示项目内全部 PDF">
+              <input id="projectShowAllPdfsChk" type="checkbox" />
+              <span>显示全部 PDF</span>
+            </label>
+            <button id="projectRefreshBtn" type="button" style="height:28px;font-size:11.5px;padding:0 9px;" title="重新扫描项目目录">↻ 刷新</button>
+          </div>
+          <div id="projectPickerWrap" class="proj-picker-grid">
+            <div id="projectSidebarList" class="proj-sidebar-list" aria-label="科研项目列表"></div>
+            <div id="projectPapersList" class="proj-papers-list" aria-label="当前项目论文列表"></div>
+          </div>
+          <div id="projectRootsBar" class="proj-roots-bar">
+            <span class="muted">扫描根目录:</span>
+            <div id="projectRootsChips" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;"></div>
+            <div style="display:flex;align-items:center;gap:4px;margin-left:auto;">
+              <input id="projectAddRootInput" type="text" placeholder="添加其他项目根目录（如 D:\Papers）..." style="height:23px;font-size:11px;width:185px;padding:0 7px;" />
+              <button id="projectAddRootBtn" type="button" style="height:23px;font-size:11px;padding:0 8px;">+ 添加</button>
+            </div>
+          </div>
+          <details id="manualPathDetails" class="proj-manual-details">
+            <summary>手动指定本地 PDF / 中文对照路径（或从最近列表恢复）</summary>
+            <div class="empty-guide-form">
+              <input id="guidePdfInput" type="text" placeholder="本地 PDF 路径或目录（例如 paper/main.pdf）" />
+              <input id="guideZhInput" type="text" placeholder="可选：中文对照 JSON 路径（留空自动查找 *_zh.json）" />
+              <div class="empty-guide-actions">
+                <button id="guideOpenBtn" type="button" class="primary">打开论文</button>
+              </div>
+            </div>
+            <div id="recentSection" style="display:none;margin-top:8px;">
+              <div class="muted" style="margin-bottom:5px;">最近打开的论文</div>
+              <div id="recentList" class="recent-list"></div>
+            </div>
+          </details>
+        </div>
+      </div>
+      <aside id="searchDrawer" class="search-drawer"></aside>
+      <div id="splitContainer" class="split-container dir-row">
+        <section id="texPaneHost" class="tex-pane-host hidden">
+          <div id="texPaneHeader" class="tex-solo-header">
+            <div class="zh-header-top">
+              <div class="zh-title">
+                <span>LaTeX 源码</span>
+                <span id="texTriDirtyPill" class="pill dirty-pill" style="display:none;">未保存</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span id="texTriUpdatedAt" class="muted" style="font-size:11px;">源码就绪</span>
+                <button id="exitTriColBtn" style="height:21px;font-size:10.5px;padding:0 7px;" title="退出三栏并列，返回双栏视图">双栏</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <div id="splitterTex" class="splitter hidden" title="拖动调整中文对照与 LaTeX 源码宽度"></div>
+        <main id="viewer" class="viewer">
+          <div id="diffPdfBanner" class="diff-pdf-banner">
+            <span id="diffPdfBannerText">📑 正在审阅修订对比 PDF</span>
+            <div class="diff-pdf-banner-actions">
+              <button id="publishSharedPdfBtn" type="button" style="display:none;" title="将你当前验证通过的个人独立编译 PDF 原子发布到公共主稿">📤 发布为公共 PDF</button>
+              <button id="cleanCacheRecompileBtn" type="button" style="display:none;" title="清空你个人独立构建目录的 .aux/.bbl 缓存并重新全量编译">🧹 清缓存重编</button>
+              <button id="exitDiffPdfBtn" type="button">✕ 返回原论文 PDF</button>
+            </div>
+          </div>
+          <div id="viewerInner" class="viewer-inner"></div>
+        </main>
+        <div id="splitter" class="splitter" title="拖动调整分栏比例"></div>
+        <section id="zhPane" class="zh-pane">
+          <div id="zhPaneHeader" class="zh-header">
+            <div class="zh-header-top">
+              <div class="pane-tabs">
+                <button id="paneTabZhBtn" class="pane-tab active" title="切换至中文逐句对照卡片">
+                  <span>中文对照</span>
+                  <span id="zhCountPill" class="pill">0 段</span>
+                </button>
+                <button id="paneTabTexBtn" class="pane-tab" title="切换至 LaTeX (.tex) 源码直接改写英文">
+                  <span>LaTeX 源码</span>
+                  <span id="texDirtyPill" class="pill dirty-pill" style="display:none;">未保存</span>
+                </button>
+                <button id="paneTabBothBtn" class="pane-tab" title="三栏并列：论文 PDF | 中文对照 | LaTeX 源码 (Alt+3)">
+                  <span>三栏</span>
+                </button>
+                <button id="paneTabCommentsBtn" class="pane-tab" title="段落与行级审稿批注（支持回复、解决状态与一键交 AI 修改）">
+                  <span>💬 批注</span>
+                  <span id="commentsCountPill" class="pill" style="display:none;">0</span>
+                </button>
+                <button id="paneTabHistoryBtn" class="pane-tab" title="Git 版本历史时间线、单章回滚与 Track-Changes Diff PDF">
+                  <span>🕒 历史</span>
+                </button>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <div class="lock-menu-wrap">
+                  <button id="lockMenuBtn" style="height:22px;font-size:11px;padding:0 7px;" title="按整节一键锁定/解锁，或切换拦截模式">🔒 锁定管理 (0) ▾</button>
+                  <div id="lockPopover" class="lock-popover">
+                    <div class="lock-pop-title">
+                      <span>Agent 拦截模式</span>
+                      <span id="lockModeStatus" class="lock-mode-status">硬锁禁改</span>
+                    </div>
+                    <div class="lock-mode-row">
+                      <button id="lockModeDenyBtn" class="active" title="严格禁止 Agent 改动任何已锁定段落，必须先在此解锁">🔒 硬锁禁改</button>
+                      <button id="lockModeAskBtn" title="Agent 碰触锁定段时强制弹窗向你申请批准">✋ 弹窗确认</button>
+                    </div>
+                    <div class="lock-pop-title"><span>按整节一键锁定 / 解锁</span></div>
+                    <div id="lockSecList" class="lock-sec-list"></div>
+                  </div>
+                </div>
+                <span id="zhUpdatedAt" class="muted" style="font-size:11px;">同步 --:--:--</span>
+              </div>
+            </div>
+            <div id="zhControlsRow" class="zh-controls">
+              <button id="filterAllBtn" class="active" data-filter="all">全部</button>
+              <button id="filterPageBtn" data-filter="page">仅当前页 (P1)</button>
+              <button id="filterLockedBtn" data-filter="locked">仅已锁 (0)</button>
+              <button id="filterTodoBtn" data-filter="todo">仅待写</button>
+              <button id="autoSyncBtn" class="active" title="滚动 PDF 时自动高亮并滚动到对应中文段落">跟随</button>
+              <input id="zhFilterInput" class="zh-filter-input" type="text" placeholder="筛编号/中文..." />
+            </div>
+            <div id="texControlsRow" class="tex-controls">
+              <button id="texTreeToggleBtn" class="active" title="展开/收起左侧项目文件树（TeX / Bib / 样式 / 图表）">📁 文件</button>
+              <select id="texFileSelect" class="tex-file-select" style="display:none;" title="切换主文件或 \input 子文件直接编辑"></select>
+              <select id="texJumpSelect" class="tex-jump-select" title="按章节或图表一键跳转至对应 LaTeX 源码行（自动切换所属子文件）">
+                <option value="">跳至段落...</option>
+              </select>
+              <select id="texEngineSelect" class="tex-engine-select" title="选择 LaTeX 编译引擎（默认自动识别 pdfLaTeX / XeLaTeX）">
+                <option value="auto">Auto</option>
+                <option value="pdflatex">pdfLaTeX</option>
+                <option value="xelatex">XeLaTeX</option>
+                <option value="lualatex">LuaLaTeX</option>
+              </select>
+              <button id="texWrapBtn" class="active" title="切换自动换行（开启便于直接改写英文段落，关闭便于查看宽表格）">换行</button>
+              <button id="texSyntaxBtn" class="active" title="开关 LaTeX 语法高亮">🎨</button>
+              <button id="texFindBtn" title="打开查找与替换栏 (Ctrl+H)">🔍 替换</button>
+              <input id="texSearchInput" class="tex-search-input" type="text" placeholder="搜源码 / :行号" title="输入英文/命令回车搜下一处，或输入 :180 跳至第 180 行" />
+              <button id="texReloadDiskBtn" title="从磁盘重新加载最新文件">重读</button>
+              <button id="texSaveBtn" class="tex-save-btn" title="保存修改到磁盘 (Ctrl+S)">💾 保存</button>
+              <button id="texCompileBtn" class="tex-compile-btn" title="保存并运行主文件编译 + SyncTeX + 自动 BibTeX (Ctrl+Enter)">⚡ 保存并编译</button>
+            </div>
+          </div>
+          <div id="batchReviewBar" class="batch-review-bar">
+            <span id="batchCountPill" class="batch-count-pill">已选 0 段</span>
+            <span id="batchIdsPreview" class="batch-ids-preview"></span>
+            <button id="batchPickSecBtn" title="一键勾选当前所在整节的全部段落">整节全选</button>
+            <button id="batchPickPageBtn" title="一键勾选当前页的全部段落">本页全选</button>
+            <button id="batchChatBtn" title="就已选多个段落输入自定义问题发给左侧对话 (Alt+C)">📎 联合提问</button>
+            <button id="batchReviewBtn" class="primary" title="将已选多个段落合并发给 Agent 联合审校 (Alt+R)">✨ 联合审校</button>
+            <button id="batchClearBtn" title="清空已勾选段落 (Esc)">清空</button>
+          </div>
+          <div id="zhList" class="zh-list"></div>
+          <div id="zhTipBar" class="zh-tip">快捷键：<b>Alt+3</b> 三栏并列 · <b>J/K</b> 切段 · <b>X</b> 多选 · <b>Alt+C</b> 提问 · <b>Alt+R</b> 审校 · <b>Alt+E</b> 源码 · <b>Alt+L</b> 锁段 · <b>[/]</b> 翻页</div>
+          <div id="texViewWrap" class="tex-view-wrap">
+            <div id="texWorkspace" class="tex-workspace">
+              <aside id="texFileTree" class="tex-file-tree">
+                <div class="tex-tree-head">
+                  <span>项目文件</span>
+                  <div class="tex-tree-actions">
+                    <button id="texNewFileBtn" title="新建 .tex / .bib 文件">+ 新建</button>
+                    <button id="texUploadAssetBtn" title="上传图表文件到 figures/（也可直接拖入）">⬆ 传图</button>
+                    <button id="texTreeRefreshBtn" title="刷新项目文件树与补全符号">↻</button>
+                  </div>
+                </div>
+                <div id="texTreePromptRow" style="display:none;padding:5px 6px;border-bottom:1px solid var(--border-subtle);background:var(--bg);gap:4px;flex-direction:column;">
+                  <input id="texTreePromptInput" type="text" style="width:100%;height:22px;font-size:11px;padding:0 6px;" placeholder="例如 sections/new.tex" />
+                  <div style="display:flex;gap:4px;justify-content:flex-end;">
+                    <button id="texTreePromptOk" style="height:20px;font-size:10px;padding:0 7px;" class="tex-compile-btn">确定</button>
+                    <button id="texTreePromptCancel" style="height:20px;font-size:10px;padding:0 6px;">取消</button>
+                  </div>
+                </div>
+                <input id="texUploadInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.svg,.webp" style="display:none;" />
+                <div id="texTreeList" class="tex-tree-list"></div>
+              </aside>
+              <div id="texEditorMain" class="tex-editor-main">
+                <div id="texSpanBar" class="tex-span-bar">
+                  <div id="texSpanInfo" class="span-info">LaTeX 源码就绪 · 双击左侧 PDF 任意位置可 SyncTeX 精准反跳至源码行</div>
+                  <div style="display:flex;gap:4px;align-items:center;">
+                    <button id="texDiagToggleBtn" style="display:none;" title="展开/收起编译诊断与日志面板">📋 日志</button>
+                    <button id="texAttachBtn" class="mcp-only mcp-ctx-btn mcp-cap-hidden" title="将当前光标所在的段落/选区附加到下一条 Agent 对话">📎 对话</button>
+                    <button id="texReviewBtn" class="mcp-only mcp-msg-btn mcp-cap-hidden" title="将当前光标所在的段落/选区发给 Agent 审校润色">✨ 审校</button>
+                    <button id="texJumpPdfBtn" title="SyncTeX 正向跳转至左侧 PDF 对应位置 (Ctrl+J)">↖ 定位 PDF</button>
+                  </div>
+                </div>
+                <div id="texCollabStrip" class="tex-collab-strip"></div>
+                <div id="texDraftBanner" class="collab-draft-banner">
+                  <span id="texDraftBannerText">📝 异步个人草稿模式 · 修改仅对自己可见</span>
+                  <div style="display:flex;gap:5px;flex-shrink:0;">
+                    <button id="texDraftQuickPreviewBtn" style="height:21px;font-size:10.5px;padding:0 7px;">👁 个人预览</button>
+                    <button id="texDraftQuickMergeBtn" class="tex-compile-btn" style="height:21px;font-size:10.5px;padding:0 8px;">🔀 合并提交</button>
+                  </div>
+                </div>
+                <div id="texFindBar" class="tex-find-bar">
+                  <input id="texFindInput" type="text" placeholder="查找..." />
+                  <span id="texFindCount" class="tex-find-count">0/0</span>
+                  <button id="texFindPrevBtn" title="上一处 (Shift+Enter)">↑</button>
+                  <button id="texFindNextBtn" title="下一处 (Enter)">↓</button>
+                  <button id="texFindCaseBtn" title="区分大小写">Aa</button>
+                  <input id="texReplaceInput" type="text" placeholder="替换为..." />
+                  <button id="texReplaceOneBtn" title="替换当前选中项">替换</button>
+                  <button id="texReplaceAllBtn" title="替换当前文件全部匹配项">全部替换</button>
+                  <button id="texFindCloseBtn" title="关闭查找替换栏 (Esc)">✕</button>
+                </div>
+                <div id="texAssetPreview" class="tex-asset-preview">
+                  <div class="tex-asset-head">
+                    <span id="texAssetTitle" style="font-weight:600;"></span>
+                    <div style="display:flex;gap:4px;">
+                      <button id="texAssetCopyBtn" title="复制 \includegraphics 代码">📋 复制代码</button>
+                      <button id="texAssetInsertBtn" title="在当前编辑器光标处插入 \includegraphics">➕ 插入光标</button>
+                      <button id="texAssetCloseBtn" title="关闭资源预览">✕</button>
+                    </div>
+                  </div>
+                  <div class="tex-asset-body">
+                    <img id="texAssetImg" class="tex-asset-img" alt="Asset preview" />
+                    <div style="display:flex;flex-direction:column;gap:5px;min-width:0;flex:1;">
+                      <div id="texAssetMeta" class="muted" style="font-size:11px;"></div>
+                      <div id="texAssetCode" class="tex-asset-code"></div>
+                    </div>
+                  </div>
+                </div>
+                <div id="texDiagBar" class="tex-diag-bar"></div>
+                <div id="texEditorBox" class="tex-editor-box">
+                  <div id="texGutter" class="tex-gutter"></div>
+                  <div id="texEditorStage" class="tex-editor-stage">
+                    <pre id="texHighlight" class="tex-highlight" aria-hidden="true"></pre>
+                    <textarea id="texTextarea" class="tex-textarea" spellcheck="false" placeholder="正在加载 .tex 源码..."></textarea>
+                  </div>
+                  <div id="texAcPopup" class="tex-ac-popup"></div>
+                  <div id="texMirror" class="tex-mirror" aria-hidden="true"></div>
+                </div>
+                <div id="texTipBar" class="zh-tip">快捷键：<b>Ctrl+S</b> 保存 · <b>Ctrl+Enter</b> 编译(SyncTeX+BibTeX) · <b>Ctrl+J</b> 正向跳 PDF · <b>双击 PDF</b> 反向跳源码 · <b>Ctrl+H</b> 替换 · <b>Ctrl+Space</b> 补全</div>
+              </div>
+            </div>
+          </div>
+          <div id="commentsViewWrap" class="side-subview">
+            <div class="subview-bar">
+              <div style="display:flex;gap:4px;align-items:center;">
+                <button id="commentsFilterOpenBtn" class="active" type="button">未解决</button>
+                <button id="commentsFilterAllBtn" type="button">全部</button>
+                <button id="commentsExportMdBtn" type="button" title="复制 Markdown 批注清单">📋 导出</button>
+                <button id="commentsRefreshBtn" type="button" title="刷新批注">↻</button>
+              </div>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <span class="muted">署名:</span>
+                <input id="commentAuthorInput" type="text" style="width:82px;" placeholder="Author" />
+              </div>
+            </div>
+            <div class="subview-scroll">
+              <div id="commentComposer" class="comment-composer">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span id="commentTargetLabel" class="muted">新建全稿批注（点击 PDF 句子/段落将自动绑定位置）</span>
+                  <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+                    <button id="commentBindActiveBtn" type="button" style="display:none;height:19px;font-size:10px;padding:0 5px;">📍 绑定当前句</button>
+                    <button id="commentClearTargetBtn" type="button" style="display:none;height:19px;font-size:10px;padding:0 5px;">✕ 清除定位</button>
+                  </div>
+                </div>
+                <div id="commentTargetQuote" class="comment-quote" style="display:none;"></div>
+                <textarea id="commentNewText" rows="3" style="width:100%;padding:6px 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;font-size:11.5px;resize:vertical;" placeholder="输入审稿批注、导师意见或修改建议（批注不直接改源码；直接改稿请切到「LaTeX」页）(Ctrl+Enter 发表)..."></textarea>
+                <div style="display:flex;justify-content:flex-end;gap:6px;">
+                  <button id="commentCreateBtn" type="button" class="tex-compile-btn" style="height:24px;padding:0 10px;">➕ 发表批注</button>
+                </div>
+              </div>
+              <div id="commentsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+            </div>
+          </div>
+          <div id="historyViewWrap" class="side-subview">
+            <div class="subview-bar">
+              <span id="histBranchLabel" style="font-weight:600;color:var(--accent);">🕒 Git 版本历史 &amp; 修订对比</span>
+              <button id="histRefreshBtn" type="button" title="刷新提交时间线">↻ 刷新</button>
+            </div>
+            <div class="subview-scroll">
+              <div id="historyCompareBox" class="hist-compare-box">
+                <div style="font-weight:600;font-size:11.5px;">Track Changes 修订对比（代码 Diff / 审阅 Diff PDF）</div>
+                <div class="hist-compare-row">
+                  <select id="histRevASelect" title="旧版本 (Base)"></select>
+                  <span class="muted">→</span>
+                  <select id="histRevBSelect" title="新版本 (Target)"></select>
+                </div>
+                <div class="hist-compare-row">
+                  <button id="histCompareBtn" type="button" style="height:24px;padding:0 9px;">🔍 代码红绿 Diff</button>
+                  <button id="histDiffPdfBtn" type="button" class="tex-compile-btn" style="height:24px;padding:0 9px;">📑 生成审阅 Diff PDF</button>
+                  <button id="histMultiAuthorDiffBtn" type="button" style="height:24px;padding:0 9px;border-color:rgba(167,139,250,0.55);color:#c4b5fd;" title="按不同协作者 / Git 作者分配不同颜色并附带颜色图例生成修订对比 PDF">🎨 多人分色 PDF</button>
+                </div>
+                <div id="histDiffSummary" class="muted" style="font-size:10.5px;"></div>
+                <div id="histCompareFiles" style="display:flex;flex-direction:column;gap:3px;"></div>
+                <pre id="histDiffBox" class="hist-diff-box"></pre>
+              </div>
+              <div id="histTimelineList" style="display:flex;flex-direction:column;gap:7px;"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <div id="selActionBar" class="sel-action-bar">
+    <button id="selEditTexBtn" title="在右侧直接打开 LaTeX 源码并定位到所选语句改写英文">📝 源码改写</button>
+    <button id="selCommentBtn" title="针对当前选中文本发表一条审稿批注">💬 批注</button>
+    <button id="selAttachBtn" title="打开自定义提问浮层并带入当前选区，直发左侧对话 (Alt+C)">📎 提问对话</button>
+    <button id="selReviewBtn" title="打开审校浮层并带入当前选区（Shift+点击直接秒发）(Alt+R)">✨ 审校选区</button>
+  </div>
+  <div id="reviewModalBackdrop" class="review-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reviewModalTitle">
+    <div class="review-modal">
+      <div class="review-modal-head">
+        <div id="reviewModalTitle" class="review-modal-title">✨ 审校 / 对话提问</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="review-modal-kbd">Ctrl+Enter 发送 · Esc 关闭</span>
+          <button id="reviewCloseBtn" style="height:22px;padding:0 7px;" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div id="reviewTargetsList" class="review-targets"></div>
+      <div id="reviewExcerptBox" class="review-excerpt-box"></div>
+      <div id="reviewPresetsRow" class="review-presets"></div>
+      <textarea id="reviewPromptInput" class="review-prompt-input" placeholder="输入你想问的问题或具体审校要求（例如：检查这一段的数字与表 1 是否一致 / 按 ICML 审稿人视角挑逻辑漏洞 / 压缩 2 行版面）..."></textarea>
+      <div class="review-modal-foot">
+        <div class="review-venue-row">
+          <label class="review-lock-hint">
+            <input id="reviewRespectLockChk" type="checkbox" checked />
+            <span>已锁段落仅给建议不改源码</span>
+          </label>
+          <label class="review-lock-hint" title="在审校/提问 Prompt 中附带当前目标期刊/会议与勾选的顶配参考论文基准">
+            <input id="reviewIncludeVenueChk" type="checkbox" checked />
+            <span>🎯 带入会刊参考标杆</span>
+          </label>
+          <button id="reviewVenuePill" type="button" class="review-venue-pill" title="点击打开目标会刊与参考论文库">未设会刊</button>
+        </div>
+        <div class="review-modal-actions">
+          <button id="reviewCopyBtn" title="复制完整提问与段落上下文到剪贴板（适合粘贴到 /btw 支线对话）">📋 仅复制</button>
+          <button id="reviewCancelBtn">取消</button>
+          <button id="reviewSendBtn" class="primary">🚀 发送到左侧对话</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="venueRefsModal" class="vr-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vrModalTitle">
+    <div class="vr-modal">
+      <div class="vr-modal-head">
+        <div id="vrModalTitle" class="vr-modal-title">
+          <span>🎯 目标期刊/会议 &amp; 顶配参考论文库</span>
+          <span id="vrQuotaPill" class="vr-quota-pill">0/12 篇</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="review-modal-kbd">优先 Best Paper / Spotlight → Oral · Alt+V</span>
+          <button id="vrCloseBtn" type="button" style="height:22px;padding:0 7px;" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="vr-modal-body">
+        <div class="vr-form-grid">
+          <div class="vr-field">
+            <label for="vrVenueInput">目标期刊 / 会议（每篇论文必设）</label>
+            <input id="vrVenueInput" type="text" placeholder="例如：ICML 2027 / NeurIPS 2026 / ICLR 2027 / IEEE TPAMI" />
+          </div>
+          <div class="vr-field">
+            <label for="vrVenueTypeSelect">类型与顶配选文优先级</label>
+            <select id="vrVenueTypeSelect">
+              <option value="conference">顶会（Best Paper / Spotlight → Oral）</option>
+              <option value="journal">期刊（Best / Featured → 高引标杆）</option>
+            </select>
+          </div>
+          <div class="vr-field">
+            <label for="vrMinPapersInput">至少下载参考数</label>
+            <input id="vrMinPapersInput" type="number" min="1" max="50" value="12" />
+          </div>
+        </div>
+        <div class="vr-field">
+          <label for="vrKeywordsInput">相关领域检索关键词（逗号分隔，用于检索同会刊同领域顶配工作）</label>
+          <input id="vrKeywordsInput" type="text" placeholder="例如：KV cache, latent reasoning, LLM communication, activation steering, cache compression" />
+        </div>
+        <div class="vr-actions-bar">
+          <button id="vrSaveBtn" type="button">💾 保存配置</button>
+          <button id="vrSearchBtn" type="button" class="primary">🔎 检索顶配标杆 (Best/Spotlight → Oral)</button>
+          <button id="vrAgentCurateBtn" type="button" title="发指令到左侧对话，让 Agent 自动检索补齐 ≥12 篇顶配论文并提炼会刊风格基准报告">✨ 让 Agent 深度补齐并提炼基准</button>
+          <button id="vrRefreshBtn" type="button" title="重新扫描 ref_papers/ 与本地参考目录">↻ 刷新本地库</button>
+        </div>
+        <div id="vrStatusLine" class="vr-status-line"></div>
+
+        <div id="vrSearchSection" class="vr-section-box" style="display:none;">
+          <div class="vr-section-head">
+            <span id="vrSearchSummary">检索候选（按 Best Paper / Spotlight → Oral 排序）</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="vrSelectTopBtn" type="button" style="height:22px;font-size:11px;padding:0 8px;">全选前 12 篇</button>
+              <button id="vrDownloadSelectedBtn" type="button" class="primary" style="height:22px;font-size:11px;padding:0 10px;">⬇ 下载选中 PDF 到 ref_papers/</button>
+            </div>
+          </div>
+          <div id="vrSearchList" class="vr-list"></div>
+        </div>
+
+        <div class="vr-section-box">
+          <div class="vr-section-head">
+            <span id="vrLibraryTitle">📚 当前项目参考论文库（勾选的条目将自动注入审校 Prompt）</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="vrImportLocalBtn" type="button" style="display:none;height:22px;font-size:11px;padding:0 8px;">➕ 导入未登记本地 PDF</button>
+              <span id="vrRefDirHint" class="muted" style="font-size:10.5px;"></span>
+            </div>
+          </div>
+          <div id="vrLibraryList" class="vr-list"></div>
+          <div id="vrLocalDossiersRow" class="muted" style="font-size:11px;display:none;"></div>
+        </div>
+
+        <div class="vr-field">
+          <label for="vrStyleSummaryInput">目标会刊写作与审稿风格基准摘要（自动读取 VENUE_STYLE_BENCHMARK.md，审校时随 Prompt 注入）</label>
+          <textarea id="vrStyleSummaryInput" rows="4" placeholder="提炼该期刊/会议 Best Paper / Spotlight / Oral 的结构范式、实验标准、图表风格与审稿人高频关注点..."></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="hoverPill" class="hover-pill"></div>
+  <div id="toast" class="toast"></div>
+
+__MCP_BRIDGE_BLOCK__  <script__SCRIPT_NONCE_ATTR__>
+__SCRIPT__  </script>
+</body>
+</html>

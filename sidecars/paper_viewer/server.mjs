@@ -9,9 +9,10 @@
  *   standard `/_sidecar/*` Agent API endpoints (`window.sidecar.agent.sendMessage`).
  */
 
+import { fingerprint, runtimeFiles } from '../../chengmen/runtime.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -345,26 +346,20 @@ function recyclePythonWorkerIfIdle() {
 }
 
 function getWorkerCodeFingerprint() {
-  const parts = [`ver:${readPluginVersion()}`];
-  for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY, PAPER_UPDATER_PY, PLUGIN_JSON, SIDECAR_BRIDGE_JS]) {
-    try {
-      const st = statSync(p);
-      parts.push(`${st.mtimeMs}:${st.size}`);
-    } catch {
-      parts.push('missing');
-    }
-  }
-  return parts.join('|');
+  const files = [
+    MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY,
+    PAPER_UPDATER_PY, PLUGIN_JSON, SIDECAR_BRIDGE_JS, ...runtimeFiles(PLUGIN_ROOT),
+  ];
+  return readPluginVersion() + '|' + fingerprint(files);
 }
 
 function getViewerContentHash() {
   try {
-    const raw = readFileSync(PAPER_VIEWER_PY);
-    const hasNull = raw.includes(0);
-    const norm = hasNull
-      ? raw
-      : Buffer.from(raw.toString('binary').replace(/\r\n/g, '\n').replace(/\r/g, '\n'), 'binary');
-    return createHash('sha256').update(norm).digest('hex').slice(0, 12);
+    const digest = createHash('sha256');
+    for (const path of [PAPER_VIEWER_PY, ...runtimeFiles(PLUGIN_ROOT)]) {
+      digest.update(readFileSync(path));
+    }
+    return digest.digest('hex').slice(0, 12);
   } catch {
     return '';
   }

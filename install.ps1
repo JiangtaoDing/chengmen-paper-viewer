@@ -343,62 +343,12 @@ function Install-IntoDir(
     }
 
     if ($ConfigureCodex) {
-        $mcpObj = @{
-            mcpServers = @{
-                chengmen_viewer = @{
-                    command = $PythonExe
-                    cwd = $DestDir.Replace("\", "/")
-                    args = @(
-                        "-B",
-                        (Join-Path $DestDir "mcp_server.py").Replace("\", "/"),
-                        "--data-dir",
-                        $DataDir.Replace("\", "/"),
-                        "--host-mode",
-                        "auto"
-                    )
-                }
-            }
+        $helper = Join-Path $DestDir "scripts/register_codex.py"
+        if (-not (Test-Path -LiteralPath $helper) -and $PSScriptRoot) {
+            $helper = Join-Path $PSScriptRoot "scripts/register_codex.py"
         }
-        Write-Utf8NoBom (Join-Path $DestDir ".mcp.json") (($mcpObj | ConvertTo-Json -Depth 6) + "`n")
-
-        $mpDir = Split-Path $DestDir -Parent
-        $mpPath = Join-Path $mpDir "marketplace.json"
-        $mpObj = $null
-        if (Test-Path -LiteralPath $mpPath) {
-            try {
-                $mpObj = [System.IO.File]::ReadAllText($mpPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-            } catch {
-                $mpObj = $null
-            }
-        }
-        $plugList = New-Object System.Collections.Generic.List[object]
-        if ($mpObj -and $mpObj.plugins) {
-            foreach ($p in $mpObj.plugins) {
-                if ($p -and $p.name -ne "chengmen-paper-viewer") {
-                    $plugList.Add($p)
-                }
-            }
-        }
-        $leaf = Split-Path $DestDir -Leaf
-        $plugList.Add(@{
-            name = "chengmen-paper-viewer"
-            source = @{
-                source = "local"
-                path = "./$leaf"
-            }
-            policy = @{
-                installation = "AVAILABLE"
-                authentication = "ON_INSTALL"
-            }
-            category = "Productivity"
-        })
-        $finalMp = @{
-            name = if ($mpObj -and $mpObj.name) { [string]$mpObj.name } else { "local-plugins" }
-            interface = if ($mpObj -and $mpObj.interface) { $mpObj.interface } else { @{ displayName = "Local Plugins" } }
-            plugins = @($plugList.ToArray())
-        }
-        Write-Utf8NoBom $mpPath (($finalMp | ConvertTo-Json -Depth 8) + "`n")
-        Write-Host "      Registered Codex plugin manifest in $mpPath" -ForegroundColor Cyan
+        & $PythonExe -B $helper $DestDir $DataDir
+        if ($LASTEXITCODE -ne 0) { throw "Codex registration failed" }
     }
 
     $StampObj = @{

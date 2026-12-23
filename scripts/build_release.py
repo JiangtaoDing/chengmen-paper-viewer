@@ -15,10 +15,8 @@ import argparse
 import hashlib
 import json
 import os
-import py_compile
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 import zipfile
@@ -51,6 +49,7 @@ TOP_LEVEL_FILES: tuple[str, ...] = (
 
 INCLUDED_DIRS: tuple[str, ...] = (
     ".codex-plugin",
+    "chengmen",
     "assets",
     "rules",
     "skills",
@@ -238,16 +237,7 @@ def build_release(
         channel = "beta" if "-" in version else "stable"
 
     files = _collect_release_files(repo_root)
-    file_rels = {rel for rel, _ in files}
-    for req in paper_updater.REQUIRED_RELEASE_FILES:
-        if req not in file_rels:
-            raise ValueError(f"Required release file missing from repository: {req}")
-
-    # Preflight compile-check all top-level Python scripts
-    with tempfile.TemporaryDirectory(prefix="cm_rel_compile_") as ctmp:
-        for rel, src in files:
-            if rel.endswith(".py") and "/" not in rel:
-                py_compile.compile(str(src), cfile=str(Path(ctmp) / f"{src.stem}.pyc"), doraise=True)
+    paper_updater.validate_runtime_files(repo_root, {rel for rel, _ in files})
 
     # Build release_files.json manifest embedded in zip
     release_files_manifest = {

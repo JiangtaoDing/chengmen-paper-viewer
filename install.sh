@@ -74,7 +74,7 @@ else
 fi
 
 # 2-5. Use Python stdlib for mirror fallback, strict HTTPS allowlist & SHA-256 verification, safe extraction & backup
-"$PYTHON_BIN" - "$MANIFEST_URL" "$MIRROR" "$TARGET" "$INSTALL_DIR" "$CHANNEL" "$PYTHON_BIN" <<'PY'
+"$PYTHON_BIN" - "$MANIFEST_URL" "$MIRROR" "$TARGET" "$INSTALL_DIR" "$CHANNEL" "${BASH_SOURCE[0]:-}" <<'PY'
 import hashlib, json, os, re, shutil, stat, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 
@@ -82,7 +82,7 @@ MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 
-manifest_url, mirror, target, explicit_install_dir, channel, python_bin = sys.argv[1:7]
+manifest_url, mirror, target, explicit_install_dir, channel, installer = sys.argv[1:7]
 home = Path.home()
 agy_data_dir = home / ".gemini" / "antigravity" / "plugin_data" / "chengmen-paper-viewer"
 if not agy_data_dir.parent.is_dir():
@@ -365,50 +365,11 @@ try:
             sh_f.chmod(0o755)
 
         if configure_codex:
-            mcp_obj = {
-                "mcpServers": {
-                    "chengmen_viewer": {
-                        "command": python_bin,
-                        "cwd": str(install_dir),
-                        "args": [
-                            "-B",
-                            str(install_dir / "mcp_server.py"),
-                            "--data-dir",
-                            str(data_dir),
-                            "--host-mode",
-                            "auto",
-                        ],
-                    }
-                }
-            }
-            (install_dir / ".mcp.json").write_text(json.dumps(mcp_obj, indent=2) + "\n", encoding="utf-8")
-
-            mp_path = install_dir.parent / "marketplace.json"
-            mp_obj = {}
-            if mp_path.is_file():
-                try:
-                    loaded = json.loads(mp_path.read_text(encoding="utf-8-sig"))
-                    if isinstance(loaded, dict):
-                        mp_obj = loaded
-                except Exception:
-                    mp_obj = {}
-            plugins = [
-                p for p in (mp_obj.get("plugins") or [])
-                if isinstance(p, dict) and p.get("name") != "chengmen-paper-viewer"
-            ]
-            plugins.append({
-                "name": "chengmen-paper-viewer",
-                "source": {"source": "local", "path": f"./{install_dir.name}"},
-                "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
-                "category": "Productivity",
-            })
-            final_mp = {
-                "name": str(mp_obj.get("name") or "local-plugins"),
-                "interface": mp_obj.get("interface") if isinstance(mp_obj.get("interface"), dict) else {"displayName": "Local Plugins"},
-                "plugins": plugins,
-            }
-            mp_path.write_text(json.dumps(final_mp, indent=2) + "\n", encoding="utf-8")
-            print(f"      Registered Codex plugin manifest in {mp_path}")
+            import subprocess
+            helper = install_dir / "scripts" / "register_codex.py"
+            if not helper.is_file() and installer:
+                helper = Path(installer).resolve().parent / "scripts" / "register_codex.py"
+            subprocess.run([sys.executable, "-B", str(helper), str(install_dir), str(data_dir)], check=True)
 
         stamp = {
             "source": "release",

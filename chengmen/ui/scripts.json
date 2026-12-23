@@ -1,0 +1,18 @@
+[
+  "runtime.js",
+  "references.js",
+  "composer.js",
+  "projects.js",
+  "pdf-navigation.js",
+  "editor.js",
+  "editor-tools.js",
+  "review.js",
+  "viewport.js",
+  "companion.js",
+  "navigation.js",
+  "interactions.js",
+  "collaboration.js",
+  "drafts.js",
+  "lan.js",
+  "updates.js"
+]

@@ -16,6 +16,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { fingerprint, runtimeFiles } from '../chengmen/runtime.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, networkInterfaces } from 'node:os';
@@ -393,31 +394,25 @@ class PythonMcpWorker {
     this.pythonExe = pythonExe;
     this.dataDir = dataDir;
     this.proc = null;
-    this.startedMtime = 0;
+    this.startedFingerprint = null;
     this.nextId = 1;
     this.pending = new Map();
     this.closed = false;
   }
 
-  _pySourceMtime() {
-    let mt = 0;
-    for (const p of [MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY, PAPER_UPDATER_PY, COLLAB_BRIDGE_JS]) {
-      try {
-        const cur = statSync(p).mtimeMs;
-        if (cur > mt) mt = cur;
-      } catch {
-        // ignore missing file
-      }
-    }
-    return mt;
+  sourceFingerprint() {
+    return fingerprint([
+      MCP_SERVER_PY, PAPER_VIEWER_PY, PAPER_LOCK_PY, PAPER_COLLAB_PY, VENUE_REFS_PY,
+      PAPER_UPDATER_PY, PLUGIN_JSON, COLLAB_BRIDGE_JS, ...runtimeFiles(PLUGIN_ROOT),
+    ]);
   }
 
   ensure() {
     if (this.closed) throw new Error('Worker is shut down');
-    const latestMtime = this._pySourceMtime();
+    const source = this.sourceFingerprint();
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
       // Transparently hot-reload internal Python worker when .py files update while keeping WS/relay clients alive.
-      if (latestMtime > this.startedMtime && this.pending.size === 0) {
+      if (source !== this.startedFingerprint && this.pending.size === 0) {
         const oldProc = this.proc;
         this.proc = null;
         try { oldProc.kill(); } catch {}
@@ -427,7 +422,7 @@ class PythonMcpWorker {
     }
 
     mkdirSync(this.dataDir, { recursive: true });
-    this.startedMtime = latestMtime;
+    this.startedFingerprint = source;
     const child = spawn(this.pythonExe, ['-B', MCP_SERVER_PY, '--data-dir', this.dataDir, '--host-mode', 'app'], {
       cwd: PLUGIN_ROOT,
       env: {
@@ -847,27 +842,18 @@ export async function startCollabServer({
   }
 
   let cachedViewerHtml = null;
-  let cachedViewerMtime = 0;
+  let cachedFingerprint = null;
 
   async function getBaseViewerHtml() {
-    let curMtime = 0;
-    try {
-      curMtime = Math.max(
-        statSync(MCP_SERVER_PY).mtimeMs,
-        statSync(join(PLUGIN_ROOT, 'paper_viewer.py')).mtimeMs,
-        statSync(COLLAB_BRIDGE_JS).mtimeMs,
-      );
-    } catch {
-      curMtime = Date.now();
-    }
-    if (cachedViewerHtml && curMtime <= cachedViewerMtime) {
+    const source = worker.sourceFingerprint();
+    if (cachedViewerHtml && source === cachedFingerprint) {
       return cachedViewerHtml;
     }
     const resp = await worker.call('resources/read', { uri: 'chengmen://viewer.html' }, 20000);
     const html = resp?.result?.contents?.[0]?.text || '';
     if (!html) throw new Error('Empty viewer HTML returned by mcp_server.py');
     cachedViewerHtml = html;
-    cachedViewerMtime = curMtime;
+    cachedFingerprint = worker.startedFingerprint;
     return html;
   }
 

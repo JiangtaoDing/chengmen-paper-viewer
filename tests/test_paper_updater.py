@@ -1228,10 +1228,9 @@ console.log(JSON.stringify(out));
         sync_txt = (REPO_ROOT / "scripts/dev_sync.ps1").read_text(encoding="ascii")
         self.assertIn("Invoke-SafeDownload", ps1_txt)
         self.assertIn("AllowAutoRedirect = $false", ps1_txt)
-        self.assertRegex(ps1_txt, r'"--host-mode",\s*"auto"')
         self.assertIn("_SafeRedirectHandler", sh_txt)
-        self.assertRegex(sh_txt, r'"--host-mode",\s*"auto"')
-        self.assertRegex(sync_txt, r'"--host-mode",\s*"auto"')
+        for installer in (ps1_txt, sh_txt, sync_txt):
+            self.assertIn("register_codex.py", installer)
         self.assertIn("LASTEXITCODE", sync_txt)
         self.assertIn('$LegacyDirs = @("mcp_app")', sync_txt)
         self.assertIn("LegacyMcpDist", ps1_txt)

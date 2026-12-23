@@ -123,6 +123,7 @@ LEGACY_MANAGED_TOP_FILES: frozenset[str] = frozenset({
 
 LEGACY_MANAGED_DIRS: tuple[str, ...] = (
     ".codex-plugin",
+    "chengmen",
     "assets",
     "rules",
     "skills",
@@ -187,14 +188,26 @@ def get_local_version(plugin_root: Path | None = None) -> str:
     return ver or "0.0.0"
 
 
+def _ui_files(directory: Path) -> tuple[str, ...]:
+    from chengmen.frontend import script_names
+    return ("viewer.html", "viewer.css", "scripts.json", *script_names(directory))
+
+
 def get_local_ui_hash(plugin_root: Path | None = None) -> str:
-    """Return the normalized 12-char SHA-256 prefix of paper_viewer.py on disk."""
+    """Return the normalized 12-char SHA-256 prefix of the viewer and its bundled frontend."""
     root = Path(plugin_root).resolve() if plugin_root else PLUGIN_ROOT
     pv = root / "paper_viewer.py"
     if not pv.is_file():
         return ""
     try:
-        return sha256_text_normalized(pv)[:12]
+        backend = sha256_text_normalized(pv)
+        package = root / "chengmen"
+        if not package.is_dir():
+            return backend[:12]  # Legacy single-file viewer
+        digest = hashlib.sha256(backend.encode("ascii"))
+        for path in [package / "frontend.py", *(package / "ui" / name for name in _ui_files(package / "ui"))]:
+            digest.update(sha256_text_normalized(path).encode("ascii"))
+        return digest.hexdigest()[:12]
     except Exception:
         return ""
 
@@ -736,12 +749,32 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
     raise ValueError("Release archive missing plugin.json at root.")
 
 
+def validate_runtime_files(root: Path, files: set[str]) -> None:
+    """Use the same checks when packaging and before replacing an installation."""
+    required = set(REQUIRED_RELEASE_FILES)
+    if (root / "chengmen").is_dir():
+        required.update({
+            "chengmen/__init__.py", "chengmen/runtime.mjs", "chengmen/frontend.py",
+            "chengmen/tools.py", "scripts/register_codex.py", ".codex-plugin/plugin.json",
+            ".mcp.json", "mcp_config.json", "chengmen/ui/scripts.json",
+        })
+        if "chengmen/ui/scripts.json" in files:
+            required.update("chengmen/ui/" + name for name in _ui_files(root / "chengmen/ui"))
+    missing = required - files
+    if missing:
+        raise ValueError(f"Missing runtime files: {sorted(missing)}")
+
+    with tempfile.TemporaryDirectory(prefix="cm_pycompile_") as cache:
+        for rel in sorted(files):
+            if rel.endswith(".py"):
+                try:
+                    py_compile.compile(str(root / rel), cfile=str(Path(cache) / (rel + "c")), doraise=True)
+                except py_compile.PyCompileError as exc:
+                    raise ValueError(f"Syntax preflight failed for {rel}: {exc}") from exc
+
+
 def _preflight_validate_unpacked(unpacked_root: Path, expected_version: str) -> list[str]:
     """Verify required files, matching plugin.json version, and Python syntax."""
-    for req in REQUIRED_RELEASE_FILES:
-        if not (unpacked_root / req).is_file():
-            raise ValueError(f"Release archive missing required file: {req}")
-
     unpacked_ver = get_local_version(unpacked_root)
     if compare_versions(unpacked_ver, expected_version) != 0:
         raise ValueError(
@@ -760,17 +793,7 @@ def _preflight_validate_unpacked(unpacked_root: Path, expected_version: str) -> 
             continue
         rel_files.append(rel)
 
-    # Compile-check all top-level Python modules inside an isolated temp cache
-    with tempfile.TemporaryDirectory(prefix="cm_pycompile_") as ctmp:
-        for rel in rel_files:
-            if rel.endswith(".py") and "/" not in rel:
-                src_py = unpacked_root / rel
-                cfile = Path(ctmp) / (src_py.stem + ".pyc")
-                try:
-                    py_compile.compile(str(src_py), cfile=str(cfile), doraise=True)
-                except py_compile.PyCompileError as exc:
-                    raise ValueError(f"Syntax preflight failed for {rel}: {exc}") from exc
-
+    validate_runtime_files(unpacked_root, set(rel_files))
     return rel_files
 
 

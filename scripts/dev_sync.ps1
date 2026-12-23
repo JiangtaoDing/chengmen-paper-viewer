@@ -27,7 +27,7 @@ $TopFiles = @(
     "requirements.txt", "start_viewer.ps1", "zh_template.json",
     "README.md", "LICENSE", "install.ps1", "install.sh"
 )
-$Dirs = @(".codex-plugin", "assets", "rules", "skills", "skill", "sidecars", "collab_server", "scripts")
+$Dirs = @(".codex-plugin", "chengmen", "assets", "rules", "skills", "skill", "sidecars", "collab_server", "scripts")
 $LegacyDirs = @("mcp_app")
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
@@ -94,67 +94,14 @@ function Configure-CodexPlugin([string]$PluginDir, [string]$DataDir) {
     $PluginDir = [System.IO.Path]::GetFullPath($PluginDir)
     $DataDir = [System.IO.Path]::GetFullPath($DataDir)
     $pyExe = Resolve-PythonPath
-    $mcpObj = @{
-        mcpServers = @{
-            chengmen_viewer = @{
-                command = $pyExe
-                cwd = $PluginDir.Replace("\", "/")
-                args = @(
-                    "-B",
-                    (Join-Path $PluginDir "mcp_server.py").Replace("\", "/"),
-                    "--data-dir",
-                    $DataDir.Replace("\", "/"),
-                    "--host-mode",
-                    "auto"
-                )
-            }
-        }
-    }
-    Write-Utf8NoBom (Join-Path $PluginDir ".mcp.json") (($mcpObj | ConvertTo-Json -Depth 6) + "`n")
-
-    $mpParent = Split-Path $PluginDir -Parent
-    $pluginLeaf = Split-Path $PluginDir -Leaf
-    $mpPath = Join-Path $mpParent "marketplace.json"
-    $mpObj = $null
-    if (Test-Path -LiteralPath $mpPath) {
-        try {
-            $mpObj = Get-Content -LiteralPath $mpPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        } catch {
-            $mpObj = $null
-        }
-    }
-    $existingPlugins = New-Object System.Collections.Generic.List[object]
-    if ($mpObj -and $mpObj.plugins) {
-        foreach ($p in $mpObj.plugins) {
-            if ($p -and $p.name -ne "chengmen-paper-viewer") {
-                $existingPlugins.Add($p)
-            }
-        }
-    }
-    $relSource = "./$pluginLeaf"
-    $entry = @{
-        name = "chengmen-paper-viewer"
-        source = @{
-            source = "local"
-            path = $relSource
-        }
-        policy = @{
-            installation = "AVAILABLE"
-            authentication = "ON_INSTALL"
-        }
-        category = "Productivity"
-    }
-    $existingPlugins.Add($entry)
-    $finalMp = @{
-        name = if ($mpObj -and $mpObj.name) { [string]$mpObj.name } else { "local-plugins" }
-        interface = if ($mpObj -and $mpObj.interface) { $mpObj.interface } else { @{ displayName = "Local Plugins" } }
-        plugins = @($existingPlugins.ToArray())
-    }
-    Write-Utf8NoBom $mpPath (($finalMp | ConvertTo-Json -Depth 8) + "`n")
-    Write-Host "Registered Codex local plugin in $mpPath" -ForegroundColor Cyan
+    & $pyExe -B (Join-Path $PSScriptRoot "register_codex.py") $PluginDir $DataDir
+    if ($LASTEXITCODE -ne 0) { throw "Codex registration failed" }
 }
 
 if ($TargetDir) {
+    if ($Target -eq "all") {
+        throw "Use separate destinations for Antigravity and Codex, or omit -TargetDir."
+    }
     $TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
     Sync-TreeTo $TargetDir
     if ($Target -eq "codex") {
