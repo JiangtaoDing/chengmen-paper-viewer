@@ -757,7 +757,7 @@ def validate_runtime_files(root: Path, files: set[str]) -> None:
         required.update({
             "chengmen/__init__.py", "chengmen/runtime.mjs", "chengmen/frontend.py",
             "chengmen/tools.py", "scripts/register_codex.py",
-            "codex/native-sidebar/panel.py", "codex/native-sidebar/mcp_bridge.js", ".codex-plugin/plugin.json",
+            "codex/native-sidebar/panel.py", "codex/native-sidebar/mcp_bridge.js", "codex/native-sidebar/hot_reload.js", ".codex-plugin/plugin.json",
             ".mcp.json", "mcp_config.json", "chengmen/ui/scripts.json",
         })
         if "chengmen/ui/scripts.json" in files:

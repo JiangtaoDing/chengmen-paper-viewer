@@ -32,7 +32,7 @@ TOP_LEVEL_FILES: tuple[str, ...] = (
     "mcp_config.json",
     ".mcp.json",
     "codex/native-sidebar/panel.py",
-    "codex/native-sidebar/mcp_bridge.js",
+    "codex/native-sidebar/mcp_bridge.js", "codex/native-sidebar/hot_reload.js",
     "codex/native-sidebar/THIRD_PARTY_NOTICES.txt",
     "hooks.json",
     "mcp_server.py",

@@ -1444,9 +1444,28 @@
         MCP_BRIDGE.onHostContextChanged(() => {
           applyCapabilityVisibility();
         });
-        MCP_BRIDGE.ready.then(() => {
+        const resumed = window.__cmPanel?.resume;
+        MCP_BRIDGE.ready.then(async () => {
           applyCapabilityVisibility();
           scheduleNextPoll();
+          if (resumed?.payload && !receivedInitialToolResult) {
+            receivedInitialToolResult = true;
+            cancelStartupFallback();
+            zhFilterInput.value = resumed.filter;
+            await applyOpenPaperPayload(resumed.payload);
+            if (currentPdfPath !== resumed.payload.pdf_path) return;
+            selectedZhId = resumed.selectedZhId;
+            activeSent = resumed.activeSent;
+            currentPage = resumed.page;
+            if (resumed.anchor) restoreViewerScrollAnchor(resumed.anchor);
+            ensureMcpPageLoaded(resumed.page);
+            highlightZhCards(false);
+            updateZhSentenceClasses();
+            renderPdfOverlays();
+            zhList.scrollTop = resumed.zhScroll;
+            showToast(`当前侧栏已更新至 v${VIEWER_UI_VERSION}`);
+            return;
+          }
           if (receivedInitialToolInput || receivedInitialToolResult || currentMeta) return;
           startupFallbackTimer = setTimeout(() => runStartupStateFallback(null), 350);
         }).catch((err) => {

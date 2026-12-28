@@ -1,4 +1,6 @@
 """Offline protocol checks using a synthetic, single-page paper."""
+import base64
+import gzip
 import json
 import tempfile
 import unittest
@@ -19,6 +21,19 @@ class PanelTest(unittest.TestCase):
         return self.server.handle_message(
             dict(jsonrpc="2.0", id=1, method=method, params=params)
         )
+
+    def test_refresh_preserves_transport(self):
+        names = {t["name"]: t for t in self.call("tools/list")["result"]["tools"]}
+        update = names["app_updater"]
+        self.assertIn("panel_refresh", update["inputSchema"]["properties"]["action"]["enum"])
+        self.assertEqual(update["_meta"]["ui"]["visibility"], ["app"])
+        result = self.call("tools/call", name="app_updater", arguments={"action":"panel_refresh"})
+        payload = result["result"]["structuredContent"]
+        html = gzip.decompress(base64.b64decode(payload["html_gz"])).decode("utf-8")
+        self.assertEqual(payload["version"], paper_viewer._VIEWER_UI_VERSION)
+        self.assertIn('id="chengmen-view"', html)
+        self.assertNotIn("window.__cmPanel = {", html)
+        self.assertIn("window.__cmPanel = {", self.server._read_ui_html())
 
     def test_entrypoint(self):
         tools = self.call("tools/list")["result"]["tools"]

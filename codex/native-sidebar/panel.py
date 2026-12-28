@@ -1,11 +1,102 @@
 """Codex thread panel for Chengmen. Bridge from upstream 680e01f."""
 import os
 import sys
+import gzip
+import json
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import base64
 import copy
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def supervise():
+    """Keep the MCP transport open while switching the Python worker in place."""
+    worker = None
+    output_lock = threading.Lock()
+    command = [sys.executable, "-X", "utf8", "-B", str(HERE / "panel.py"), "--worker"]
+    if "--direct" in sys.argv:
+        command.append("--direct")
+
+    def emit(packet):
+        with output_lock:
+            sys.stdout.buffer.write(packet)
+            sys.stdout.buffer.flush()
+
+    def forward(child):
+        # Drain in-flight replies from retiring workers without mixing JSON lines.
+        with child.stdout:
+            for packet in child.stdout:
+                emit(packet)
+        child.wait()
+
+    def start(child):
+        thread = threading.Thread(target=forward, args=(child,))
+        thread.start()
+        return child
+
+    def prepare(line, request_id):
+        # Only the read-only refresh request goes to the new worker before handoff.
+        candidate = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            candidate.stdin.write(line)
+            candidate.stdin.flush()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    reply = pool.submit(candidate.stdout.readline).result(timeout=15)
+                except TimeoutError:
+                    candidate.kill()
+                    raise
+            message = json.loads(reply)
+            data = message["result"]["structuredContent"]
+            if message["id"] != request_id or not data.get("html_gz") or not data.get("version"):
+                raise ValueError("Invalid panel response")
+            return candidate, reply
+        except Exception:
+            candidate.kill()
+            candidate.wait()
+            candidate.stdin.close()
+            candidate.stdout.close()
+            raise
+
+    try:
+        for line in sys.stdin.buffer:
+            try:
+                msg = json.loads(line)
+                params = msg.get("params") or {}
+                refresh = ("id" in msg and msg.get("method") == "tools/call"
+                           and params.get("name") == "app_updater"
+                           and params.get("arguments", {}).get("action") == "panel_refresh")
+            except (AttributeError, ValueError):
+                refresh = False
+            if refresh:
+                try:
+                    candidate, reply = prepare(line, msg["id"])
+                except (OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+                    error = {"code": -32603, "message": "新版后台启动失败，已保留原连接，请稍后重试"}
+                    emit((json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":error}) + "\n").encode())
+                    continue
+                if worker is not None:
+                    worker.stdin.close()
+                worker = start(candidate)
+                emit(reply)
+                continue
+            if worker is None or worker.poll() is not None:
+                worker = start(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+            worker.stdin.write(line)
+            worker.stdin.flush()
+    finally:
+        if worker is not None:
+            worker.stdin.close()
+
+
+if __name__ == "__main__" and "--worker" not in sys.argv:
+    supervise()
+    sys.exit(0)
+
 sys.path.insert(0, str(HERE.parents[1]))
 import paper_viewer
 import mcp_server as cm
@@ -22,6 +113,8 @@ RESOURCE = dict(uri=URI, name=TITLE, mimeType=MIME)
 MODES = dict(availableDisplayModes=["fullscreen"], preferredDisplayMode="fullscreen")
 TOOLS = copy.deepcopy(cm.TOOL_DEFINITIONS)
 for tool in TOOLS:
+    if tool["name"] == "app_updater":
+        tool["inputSchema"]["properties"]["action"]["enum"].append("panel_refresh")
     if tool["name"] == "open_paper":
         tool.update(
             title=TITLE,
@@ -84,12 +177,42 @@ class Panel(cm.ChengmenMcpServer):
             opener = next(t for t in self.tools if t["name"] == "open_paper")
             opener["_meta"]["openai/ui"].pop("entrypoints")
 
+    def _tool_app_updater(self, args):
+        if args.get("action") != "panel_refresh":
+            return super()._tool_app_updater(args)
+        html = self._read_ui_html(refresh=True)
+        payload = base64.b64encode(gzip.compress(html.encode("utf8"))).decode("ascii")
+        if len(payload) > 800 * 1024:
+            raise ValueError("新版界面超出面板传输上限")
+        return self._tool_ok("Panel update", {
+            "version": paper_viewer._VIEWER_UI_VERSION,
+            "hash": paper_viewer._VIEWER_UI_HASH,
+            "html_gz": payload,
+        })
+
     @staticmethod
-    def _read_ui_html():
-        bridge = (HERE / "mcp_bridge.js").read_text(encoding="utf-8")
+    def _read_ui_html(refresh=False):
+        bridge = "" if refresh else (HERE / "mcp_bridge.js").read_text(encoding="utf-8")
+        if not refresh:
+            if not bridge.strip():
+                raise RuntimeError("Missing Codex bridge")
+            bridge += "\n" + (HERE / "hot_reload.js").read_text(encoding="utf8")
         html = paper_viewer.render_viewer_html(mode="mcp-app", mcp_bridge_js=bridge)
         html = codex_svg_html(html)
-        if not bridge.strip() or not 0 < len(html.encode("utf-8")) < cm.MAX_HTML_BYTES:
+        # Scope the viewer separately from the host transport. Only the last script
+        # belongs to the viewer. Each mount owns its listeners, timers and observers.
+        prefix, marker, body = html.rpartition("<script>")
+        code, end, tail = body.rpartition("</script>")
+        if not marker or not end or "const VIEWER_MODE" not in code:
+            raise RuntimeError("Missing viewer entry point")
+        for target in ("window", "document"):
+            code = code.replace(target + ".addEventListener(", "scope.listen(" + target + ", ")
+        code = code.replace("window.__CHENGMEN_MCP_BRIDGE__ || null", "scope.bridge")
+        html = (prefix + '<script id="chengmen-view">window.__cmPanel.mount(scope => {\n'
+                'const {setTimeout, setInterval, requestAnimationFrame, ResizeObserver, IntersectionObserver} = scope;\n'
+                + code + '\nscope.disposeView = () => { fileSwitchEpoch++; revokeAllBlobUrls(); };\n'
+                '});</script>' + tail)
+        if not 0 < len(html.encode("utf-8")) < cm.MAX_HTML_BYTES:
             raise RuntimeError("Invalid panel resource. Run install.py again.")
         return html
 

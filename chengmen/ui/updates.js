@@ -145,6 +145,49 @@
       renderUpdaterUi(updaterUiState.data || {});
     }
 
+    function hasPanelDraft() {
+      return Boolean(commentNewText?.value.trim() || reviewModalBackdrop?.classList.contains('open')
+        || venueRefsModal?.classList.contains('open')
+        || Array.from(document.querySelectorAll('.comment-reply-row input')).some(input => input.value.trim()));
+    }
+
+    function panelSnapshot() {
+      if (hasPanelDraft()) throw new Error('请先处理批注、回复或打开的编辑窗口，再原位更新');
+      if (hasPendingPaperEdits() || inlineCardEdit || diffPdfState?.active ||
+          collabState?.connected || collabState?.connecting || lanRoomState?.running ||
+          collabState?.remoteRpcUrl || sessionLost) {
+        throw new Error('请先完成编辑、编译或协同会话，再原位更新');
+      }
+      return {
+        payload: currentMeta ? {
+          has_paper:true, pdf_path:currentPdfPath, paper_dir:currentPaperDir,
+          file:currentFile, zh_path:currentZhPath, meta:currentMeta, zh:currentZh,
+          recent_papers:recentPapers,
+          ui_state:{zhVisible, rightPaneMode, texWrap, texSyntaxOn, texTreeVisible,
+            texEngine, splitDir, zhFilterMode, zhFontSize, autoFollow, showPdfLockMarks, zoomMode, zoomScale},
+        } : null,
+        page:currentPage, anchor:captureViewerScrollAnchor() || lastKnownViewportAnchor,
+        zhScroll:zhList.scrollTop, selectedZhId, activeSent, filter:zhFilterInput.value,
+      };
+    }
+
+    let attemptedPanelVersion = '';
+    async function refreshCodexPanel() {
+      try {
+        panelSnapshot();
+        attemptedPanelVersion = updaterUiState.data?.current_version || '';
+        updaterUiState.busy = true;
+        renderUpdaterUi(updaterUiState.data || {});
+        const expected = attemptedPanelVersion;
+        await window.__cmPanel.refresh(panelSnapshot, decodeGzipBase64ToText, expected);
+      } catch (error) {
+        updaterUiState.busy = false;
+        updaterUiState.lastActionError = '暂未刷新面板：' + error.message;
+        renderUpdaterUi(updaterUiState.data || {});
+        showToast(updaterUiState.lastActionError);
+      }
+    }
+
     async function triggerPostUpdateReload(res) {
       if (res?.status) renderUpdaterUi(res.status);
       if (hasPendingPaperEdits()) {
@@ -155,6 +198,7 @@
       const verb = targetVer ? `v${targetVer}` : '新版本';
       if (IS_MCP_APP) {
         if (!window.__CHENGMEN_RPC_TOKEN__) {
+          if (window.__cmPanel) return refreshCodexPanel();
           // Pure SEP-1865 MCP App iframe (non-Sidecar): avoid blank reload; instruct host reopen
           if (res && res.status) renderUpdaterUi(res.status);
           showToast(`✅ 已更新至 ${verb}！请关闭并重新打开阅读器面板（或在插件页开关一次）以加载新版本。`);
@@ -234,7 +278,7 @@
       const hasUpd = Boolean(data.update_available);
       const isSkipped = Boolean(data.is_skipped);
       const showAlert = hasUpd && !isSkipped;
-      const isPureMcpApp = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__);
+      const isPureMcpApp = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__ && !window.__cmPanel);
       const reloadBtnLabel = stale.uiStaleVersion ? `🔄 刷新至 v${curVer}` : '🔄 刷新加载新版界面';
       const install = (data.install && typeof data.install === 'object') ? data.install : {};
       const manifest = (data.manifest && typeof data.manifest === 'object') ? data.manifest : null;
@@ -478,6 +522,7 @@
             if (!status?.ok) break;
             renderUpdaterUi(status);
             if (!updaterUiState.unconfirmedVersion) {
+              if (window.__cmPanel) return await refreshCodexPanel();
               showToast(`本机已安装 v${status.current_version}，请保存编辑后重新打开阅读器`);
               return;
             }
@@ -519,6 +564,12 @@
         if (!forceCheck && (updaterUiState.busy || hasPendingUpdaterConfirm())) return;
         if (res) {
           renderUpdaterUi(res);
+          if (window.__cmPanel && !doCheck && res.ok && computeUiStaleState(res).uiStaleVersion
+              && res.current_version !== attemptedPanelVersion && isEditorIdleForAutoUpdate()
+              && !hasPanelDraft() && !inlineCardEdit && !diffPdfState?.active && !collabState?.remoteRpcUrl) {
+            await refreshCodexPanel();
+            return;
+          }
           if (doCheck && res.should_auto_apply) {
             scheduleIdleAutoUpdate(res);
           }
@@ -575,7 +626,7 @@
             showToast(`发现新版本 v${res.latest_version}！`);
           } else if (res && res.ok) {
             const staleNow = computeUiStaleState(res);
-            const isPureMcpNow = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__);
+            const isPureMcpNow = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__ && !window.__cmPanel);
             const btnTxt = staleNow.uiStaleVersion ? `🔄 刷新至 v${staleNow.curVer}` : '🔄 刷新加载新版界面';
             showToast(
               staleNow.uiNeedsReload
@@ -599,12 +650,13 @@
     if (updReloadUiBtn) {
       updReloadUiBtn.onclick = async () => {
         if (updaterUiState.busy) return;
-        const isPureMcpApp = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__);
+        const isPureMcpApp = Boolean(IS_MCP_APP && !window.__CHENGMEN_RPC_TOKEN__ && !window.__cmPanel);
         if (isPureMcpApp) {
           const cur = (updaterUiState.data && updaterUiState.data.current_version) || '';
           showToast(`请关闭此旧标签页，并改用原生侧栏「Chengmen 论文双语阅读器」以加载最新${cur ? ' v' + cur : '界面'}。`);
           return;
         }
+        if (window.__cmPanel) return refreshCodexPanel();
         const reloadWarn = [];
         if (hasPendingPaperEdits()) {
           showToast('请先保存或取消编辑，等待编译结束后再刷新阅读器');
@@ -808,10 +860,18 @@
     if (!_IS_REMOTE_GUEST_PAGE) {
       setTimeout(async () => {
         await refreshUpdaterStatus(false, false);
+        if (window.__cmPanel && attemptedPanelVersion) return;
         if (updaterUiState.data && updaterUiState.data.policy !== 'off') {
           await refreshUpdaterStatus(true, false);
         }
       }, 4500);
+      if (window.__cmPanel) {
+        setInterval(() => {
+          if (!document.hidden && !sessionLost && Date.now() - updaterUiState.lastLocalStatusPollAt >= 25000) {
+            refreshUpdaterStatus(false, false);
+          }
+        }, 30000);
+      }
       // Lightweight local-only status re-check on tab focus (0 network calls) so stale tabs
       // immediately switch their badge to "↻ 刷新" after an upgrade in another tab / CLI.
       document.addEventListener('visibilitychange', () => {

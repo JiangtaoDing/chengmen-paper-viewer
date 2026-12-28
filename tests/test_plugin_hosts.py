@@ -15,6 +15,46 @@ from scripts.build_release import build_release
 
 
 class PluginHosts(unittest.TestCase):
+    def test_panel_worker_handoff_and_failed_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_release(out_dir=root)
+            with zipfile.ZipFile(next(root.glob("*.zip"))) as bundle:
+                bundle.extractall(root)
+            script = root / "codex/native-sidebar/panel.py"
+            env = dict(os.environ, CHENGMEN_PANEL_DATA=str(root / "state"))
+            with subprocess.Popen(
+                [sys.executable, "-X", "utf8", "-B", str(script)],
+                cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                encoding="utf-8",
+            ) as proc:
+                def request(method, **params):
+                    packet = dict(jsonrpc="2.0", id=1, method=method, params=params)
+                    proc.stdin.write(json.dumps(packet) + "\n")
+                    proc.stdin.flush()
+                    return json.loads(proc.stdout.readline())
+
+                def version():
+                    return request("initialize")["result"]["serverInfo"]["version"]
+
+                def refresh():
+                    return request("tools/call", name="app_updater", arguments={"action": "panel_refresh"})
+
+                original = version()
+                code = script.read_bytes()
+                script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+                self.assertIn("error", refresh())
+                self.assertEqual(version(), original)
+                script.write_bytes(code)
+                manifest = root / "plugin.json"
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+                meta["version"] = "9.9.9"
+                manifest.write_text(json.dumps(meta), encoding="utf-8")
+                payload = refresh()["result"]["structuredContent"]
+                self.assertEqual(payload["version"], "9.9.9")
+                self.assertTrue(payload["html_gz"])
+                self.assertEqual(version(), "9.9.9")
+
     def test_packaged_hosts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
