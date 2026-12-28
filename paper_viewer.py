@@ -564,10 +564,17 @@ def _read_pdf_snapshot(path: Path) -> tuple[bytes, float, int, int, bool]:
             st1.st_mtime_ns == st2.st_mtime_ns
             and st1.st_size == st2.st_size
             and len(data) == st2.st_size
+            and data
+            and b"%%EOF" in data[-4096:]
         ):
             return data, st2.st_mtime, st2.st_mtime_ns, st2.st_size, True
         if attempt < 2:
             time.sleep(0.02)
+    if not data:
+        raise ValueError("PDF 正在写入或为空，请等待编译结束后重试")
+    if st1.st_mtime_ns != st2.st_mtime_ns or st1.st_size != st2.st_size or len(data) != st2.st_size:
+        raise ValueError("PDF 正在更新，请稍后重试")
+    # Permit legacy PDFs with missing EOF markers, without caching a partial read.
     return data, st2.st_mtime, st2.st_mtime_ns, len(data), False
 
 

@@ -30,7 +30,8 @@ for tool in TOOLS:
                 "Open a Codex side panel only when explicitly asked to open a paper. "
                 "Each call can create a new tab. Never call to refresh, compile or verify. "
                 "Existing panels refresh automatically. Use sync_paper_companion for validation. "
-                "With no arguments resume the last paper."
+                "With no arguments resume the last paper. Verify panel visibility before reporting it open. "
+                "If visibility is unknown, do not repeat the call. Ask the user to expand the app card."
             ),
             _meta={
                 "ui": {"resourceUri": URI},

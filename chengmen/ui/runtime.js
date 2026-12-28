@@ -8,6 +8,52 @@
       document.body.classList.add('is-mcp-app');
     }
 
+    // A closed Codex thread cannot service background reads. Do not retry
+    // writes or open another panel when connectivity is restored.
+    let sessionLost = false;
+    if (MCP_BRIDGE && typeof MCP_BRIDGE.callTool === 'function') {
+      const send = MCP_BRIDGE.callTool.bind(MCP_BRIDGE);
+      const notice = document.getElementById('sessionNotice');
+      const retry = document.getElementById('sessionRetry');
+      let generation = 0;
+      MCP_BRIDGE.callTool = async (...args) => {
+        const request = generation;
+        if (!sessionLost) {
+          try {
+            return await send(...args);
+          } catch (err) {
+            if (!/thread not found/i.test(String(err?.message || err))) throw err;
+            if (request === generation) {
+              sessionLost = true;
+              notice.hidden = false;
+            }
+          }
+        }
+        const error = new Error('会话已断开，请先重连');
+        error.name = 'AbortError';
+        throw error;
+      };
+      retry.onclick = async () => {
+        retry.disabled = true;
+        try {
+          await send('app_get_state', {}, 9);
+          generation++;
+          sessionLost = false;
+          notice.hidden = true;
+          if (currentPdfPath || currentFile) {
+            await Promise.all([loadMeta(true, false), loadZh(false)]);
+            ensureMcpPageLoaded(currentPage);
+          } else {
+            showEmptyGuide();
+          }
+        } catch (_) {
+          showToast('无法重连，请保存修改并重新打开阅读器');
+        } finally {
+          retry.disabled = false;
+        }
+      };
+    }
+
     function safeStorageGet(key, fallback = null) {
       try {
         const v = window.localStorage.getItem(key);
@@ -117,6 +163,8 @@
       if (saveStateTimer) clearTimeout(saveStateTimer);
       saveStateTimer = setTimeout(() => {
         saveStateTimer = null;
+        const fontSizeChanged = pendingFontSave;
+        pendingFontSave = false;
         MCP_BRIDGE.callTool('app_save_state', {
           ui_state: {
             zhVisible,
@@ -127,6 +175,7 @@
             texEngine,
             splitDir,
             zhFilterMode,
+            ...(fontSizeChanged ? { zhFontSize } : {}),
             autoFollow,
             showPdfLockMarks,
             zoomMode,
@@ -148,6 +197,7 @@
       if (uiState.splitDir === 'row' || uiState.splitDir === 'col') splitDir = uiState.splitDir;
       if (['all', 'page', 'locked', 'todo'].includes(uiState.zhFilterMode)) zhFilterMode = uiState.zhFilterMode;
       if (typeof uiState.autoFollow === 'boolean') autoFollow = uiState.autoFollow;
+      if (Number.isFinite(uiState.zhFontSize)) setZhFontSize(uiState.zhFontSize);
       if (typeof uiState.showPdfLockMarks === 'boolean') showPdfLockMarks = uiState.showPdfLockMarks;
       if (uiState.zoomMode === 'fit' || uiState.zoomMode === 'manual') zoomMode = uiState.zoomMode;
       if (typeof uiState.zoomScale === 'number' && uiState.zoomScale >= 0.45 && uiState.zoomScale <= 5.0) {
@@ -316,6 +366,47 @@
     const authorClearBtn = document.getElementById('authorClearBtn');
     const authorLegendHideBtn = document.getElementById('authorLegendHideBtn');
     const zhList = document.getElementById('zhList');
+    const zhFontDown = document.getElementById('zhFontDown');
+    const zhFontUp = document.getElementById('zhFontUp');
+    const zhFontReset = document.getElementById('zhFontReset');
+    const defaultZhFontSize = 13.5;
+    let zhFontSize = defaultZhFontSize;
+    let pendingFontSave = false;
+
+    function setZhFontSize(size, persist = false) {
+      if (!Number.isFinite(size)) return;
+      // Anchor the visible selection or the middle of the reading area during reflow.
+      const bounds = zhList.getBoundingClientRect();
+      const middle = (bounds.top + bounds.bottom) / 2;
+      const visible = el => {
+        const r = el.getBoundingClientRect();
+        return r.bottom > bounds.top && r.top < bounds.bottom;
+      };
+      const card = persist && zhList.scrollTop > 0 && (
+        Array.from(zhList.querySelectorAll('.zh-card.is-selected')).find(visible)
+        || Array.from(zhList.children).find(el => el.getBoundingClientRect().bottom > middle)
+      );
+      const anchor = card && (Array.from(card.querySelectorAll('.zh-sent.is-active')).find(visible)
+        || Array.from(card.querySelectorAll('.zh-sent')).find(el => el.getBoundingClientRect().bottom > middle)
+        || card);
+      const before = anchor && anchor.getBoundingClientRect().top;
+      zhFontSize = Math.min(28, Math.max(12, size));
+      zhList.style.setProperty('--zh-body-size', zhFontSize + 'px');
+      zhFontDown.disabled = zhFontSize <= 12;
+      zhFontUp.disabled = zhFontSize >= 28;
+      zhFontReset.textContent = String(zhFontSize);
+      zhFontReset.setAttribute('aria-label', `中文字号 ${zhFontSize} 像素，点击恢复默认`);
+      if (anchor) zhList.scrollTop += anchor.getBoundingClientRect().top - before;
+      if (persist) {
+        pendingFontSave = true;
+        safeStorageSet('paper_zh_font_size', zhFontSize);
+        scheduleSaveUiState();
+      }
+    }
+    zhFontDown.onclick = () => setZhFontSize(Math.ceil(zhFontSize) - 1, true);
+    zhFontUp.onclick = () => setZhFontSize(Math.floor(zhFontSize) + 1, true);
+    zhFontReset.onclick = () => setZhFontSize(defaultZhFontSize, true);
+    setZhFontSize(Number(safeStorageGet('paper_zh_font_size')) || defaultZhFontSize);
     const zhCountPill = document.getElementById('zhCountPill');
     const zhUpdatedAt = document.getElementById('zhUpdatedAt');
     const filterAllBtn = document.getElementById('filterAllBtn');

@@ -491,6 +491,29 @@
       font-size: 11px;
       padding: 0 7px;
     }
+    #sessionNotice {
+      padding: 6px 10px;
+      background: var(--card);
+      color: var(--text);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .zh-font-controls {
+      display: inline-flex;
+      flex-shrink: 0;
+    }
+    .zh-font-controls button {
+      padding: 0 6px;
+      font-size: 12px;
+      border-radius: 0;
+    }
+    .zh-font-controls button:first-child { border-radius: 5px 0 0 5px; }
+    .zh-font-controls button:last-child { border-radius: 0 5px 5px 0; }
+    #zhFontReset {
+      min-width: 38px;
+      border-inline: 0;
+      font-variant-numeric: tabular-nums;
+    }
     .zh-filter-input {
       flex: 1;
       min-width: 90px;
@@ -896,7 +919,7 @@
       border-radius: 0 4px 4px 0;
     }
     .zh-body {
-      font-size: 13.5px;
+      font-size: var(--zh-body-size, 13.5px);
       line-height: 1.68;
       color: var(--zh-text);
       white-space: pre-line;

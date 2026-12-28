@@ -1134,7 +1134,7 @@
       showToast(autoFollow ? '已开启滚动跟随' : '已暂停滚动跟随');
     };
     zhFilterInput.addEventListener('input', () => renderZhPane(false));
-    document.getElementById('reloadBtn').onclick = () => {
+    document.getElementById('reloadBtn').onclick = async () => {
       closeToolbarMorePopover();
       fileSwitchEpoch += 1;
       if (metaAbortCtrl) metaAbortCtrl.abort();
@@ -1144,13 +1144,16 @@
       if (hasActiveMeta && isViewerLayoutVisible()) {
         captureViewerScrollAnchor();
       }
-      currentZh = null;
-      loadMeta(hasActiveMeta, false, true);
-      loadZh(false);
+      const refreshEpoch = fileSwitchEpoch;
+      const metaRead = loadMeta(hasActiveMeta, false, true);
+      const reads = [metaRead, loadZh(false)];
       if (isTexPaneVisible() && !texDirty) {
         loadTex(false, false);
       }
-      showToast('已刷新 PDF 与右侧面板');
+      const results = await Promise.all(reads);
+      if (refreshEpoch === fileSwitchEpoch && !sessionLost) {
+        showToast(results.every(Boolean) ? '已刷新 PDF 与右侧面板' : '刷新未完成，请等待编译结束后重试');
+      }
     };
     document.getElementById('searchBtn').onclick = () => {
       runSearch();
@@ -1230,8 +1233,9 @@
       const isRemote = Boolean(typeof collabState !== 'undefined' && collabState && collabState.remoteRpcUrl);
       const intervalMs = isRemote ? 12000 : (IS_MCP_APP ? 3000 : 1500);
       pollTimer = setTimeout(async () => {
-        if (!document.hidden && (!IS_MCP_APP || currentPdfPath || currentFile)) {
-          await Promise.all([loadMeta(true, true), loadZh(true)]);
+        if (!sessionLost && !document.hidden && (!IS_MCP_APP || currentPdfPath || currentFile)) {
+          const [loaded] = await Promise.all([loadMeta(true, true), loadZh(true)]);
+          if (loaded && IS_MCP_APP && !sessionLost) ensureMcpPageLoaded(currentPage, 2);
         }
         scheduleNextPoll();
       }, intervalMs);
@@ -1371,10 +1375,12 @@
               if (Array.isArray(st.recent_papers)) recentPapers = st.recent_papers;
               if (st.ui_state && !hasHydratedUiState) hydrateUiState(st.ui_state);
             }
-            const reqPdf = (overrideArgs && overrideArgs.pdf_path) || (st && st.last_pdf) || '';
-            const reqDir = (overrideArgs && overrideArgs.paper_dir) || '';
-            const reqZh = (overrideArgs && overrideArgs.zh_path) || (st && st.last_zh) || undefined;
-            if (reqPdf || reqDir) {
+            const explicit = overrideArgs?.pdf_path || overrideArgs?.paper_dir || overrideArgs?.file;
+            const reqPdf = explicit ? overrideArgs.pdf_path : st?.last_pdf;
+            const reqDir = overrideArgs?.paper_dir;
+            // The server restores a previous companion only for the same PDF.
+            const reqZh = overrideArgs?.zh_path || (!explicit ? st?.last_zh : undefined);
+            if (explicit || reqPdf) {
               try {
                 const payload = await MCP_BRIDGE.callTool(
                   'app_select_paper',
@@ -1408,7 +1414,7 @@
         MCP_BRIDGE.onToolInput((params) => {
           receivedInitialToolInput = true;
           cancelStartupFallback();
-          const args = params?.arguments || {};
+          const args = params?.arguments || params || {};
           lastInputArgs = args;
           if (args.pdf_path || args.paper_dir) {
             showToast('正在加载论文...');
@@ -1419,9 +1425,20 @@
           }
         });
         MCP_BRIDGE.onToolResult((result) => {
+          const sc = result?.structuredContent ?? result;
+          if (result?.isError || sc?.error) {
+            cancelStartupFallback();
+            receivedInitialToolResult = true;
+            const message = sc?.error || result.content?.[0]?.text || '无法加载论文，请重新选择文件';
+            if (currentMeta) showToast(message);
+            else showEmptyGuide(message);
+            return;
+          }
+          // A text-only reply is not an open payload. Keep the pending recovery
+          // timer so the panel can still resolve the original request.
+          if (!(sc?.meta || sc?.pdf_path || sc?.file || sc?.has_paper === false)) return;
           receivedInitialToolResult = true;
           cancelStartupFallback();
-          const sc = result && result.structuredContent !== undefined ? result.structuredContent : result;
           applyOpenPaperPayload(sc);
         });
         MCP_BRIDGE.onHostContextChanged(() => {

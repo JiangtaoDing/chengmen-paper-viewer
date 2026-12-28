@@ -456,7 +456,11 @@
       if (!IS_MCP_APP || !MCP_BRIDGE) return;
       if (diffPdfState && diffPdfState.active) return;
       if (epoch !== fileSwitchEpoch) return;
-      if (card.dataset.mcpLoaded === '1' || card.dataset.mcpLoading === '1') return;
+      if (card.dataset.mcpLoading === '1' || card.dataset.tlLoading === '1') return;
+      if (card.dataset.mcpLoaded === '1') {
+        if (card.dataset.tlLoaded !== '1') await loadMcpTextLayer(card, pageIdx, meta, epoch, priority, signal);
+        return;
+      }
       card.dataset.mcpLoading = '1';
       const img = card.querySelector('img');
       try {
@@ -526,6 +530,8 @@
         card.dataset.mcpLoaded = '1';
       } catch (err) {
         if (err?.name === 'AbortError' || epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active)) return;
+        // A new build can have fewer pages. PNG cannot resolve a stale index.
+        if (/page out of range|empty stream|PDF 正在/i.test(err?.message || '')) return;
         // Graceful fallback to PNG data URI if SVG fails or exceeds host payload budget
         for (const fallbackZoom of [2.0, 1.5]) {
           try {
@@ -551,7 +557,12 @@
         delete card.dataset.mcpLoading;
       }
 
-      if (epoch !== fileSwitchEpoch || (diffPdfState && diffPdfState.active) || card.dataset.tlLoaded === '1') return;
+      if (card.dataset.mcpLoaded === '1') await loadMcpTextLayer(card, pageIdx, meta, epoch, priority, signal);
+    }
+
+    async function loadMcpTextLayer(card, pageIdx, meta, epoch, priority, signal) {
+      if (epoch !== fileSwitchEpoch || diffPdfState?.active || card.dataset.tlLoaded === '1') return;
+      card.dataset.tlLoading = '1';
       try {
         const tlRes = await MCP_BRIDGE.callTool(
           'app_get_text_layer',
@@ -571,6 +582,8 @@
         }
       } catch (err) {
         if (err?.name !== 'AbortError') console.error(err);
+      } finally {
+        delete card.dataset.tlLoading;
       }
     }
 

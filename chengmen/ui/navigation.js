@@ -136,6 +136,7 @@
           currentFile = meta.file;
         }
         applyLoadedMeta(meta, preserveScroll, isAuto, epoch, forceRebuild);
+        return true;
       } catch (e) {
         if (e?.name !== 'AbortError') console.error(e);
       } finally {
@@ -176,6 +177,7 @@
         }
         if (epoch !== fileSwitchEpoch || ctrl !== zhAbortCtrl || ctrl.signal.aborted || !zh) return;
         applyLoadedZh(zh, isAuto);
+        return true;
       } catch (e) {
         if (e?.name !== 'AbortError') console.error(e);
       } finally {

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -521,6 +522,18 @@ class TestParsingTextLayerAndAlignment(unittest.TestCase):
         self.assertNotIn("Accuracy (%)", joined)
         for r in runs:
             self.assertFalse(r[3] > r[2] * 1.8 and r[3] > 20, f"Degenerate tall run leaked: {r}")
+
+    def test_snapshot_waits_for_recompile(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "writing.pdf"
+            pdf.write_bytes(b"")
+            with mock.patch.object(paper_viewer.time, "sleep", side_effect=lambda _: pdf.write_bytes(b"%PDF-1.7\n%%EOF")):
+                data, *_, stable = paper_viewer._read_pdf_snapshot(pdf)
+            self.assertTrue(stable)
+            self.assertTrue(data.endswith(b"%%EOF"))
+            pdf.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "PDF 正在"):
+                paper_viewer._read_pdf_snapshot(pdf)
 
     def test_non_anonymous_title_and_references_prose_not_truncated(self):
         items = [
@@ -6123,8 +6136,8 @@ console.log('V114_PV_VM_OK');
         repo_root = Path(__file__).resolve().parent.parent
         pjson = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8-sig"))
         cjson = json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(pjson["version"], "1.2.1")
-        self.assertEqual(cjson["version"], "1.2.1")
+        self.assertEqual(pjson["version"], "1.2.2")
+        self.assertEqual(cjson["version"], "1.2.2")
         self.assertEqual(
             set(pjson.keys()),
             {"name", "displayName", "version", "description", "logo", "suggestedPrompts", "author", "homepage", "repository"},

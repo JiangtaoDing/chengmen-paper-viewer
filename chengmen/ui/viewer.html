@@ -9,6 +9,10 @@ __STYLE__  </style>
 </head>
 <body>
   <div class="app">
+    <div id="sessionNotice" role="status" hidden>
+      会话连接已断开，已暂停刷新。请保留未保存的修改后重连。
+      <button id="sessionRetry" type="button">重连</button>
+    </div>
     <div class="toolbar">
       <div class="group">
         <select id="fileSelect" title="选择 PDF"></select>
@@ -361,6 +365,11 @@ __STYLE__  </style>
               <button id="filterLockedBtn" data-filter="locked">仅已锁 (0)</button>
               <button id="filterTodoBtn" data-filter="todo">仅待写</button>
               <button id="autoSyncBtn" class="active" title="滚动 PDF 时自动高亮并滚动到对应中文段落">跟随</button>
+              <div class="zh-font-controls" role="group" aria-label="中文正文字号">
+                <button type="button" id="zhFontDown" title="减小中文字号" aria-label="减小中文字号">字−</button>
+                <button type="button" id="zhFontReset" title="恢复默认中文字号（13.5 px）" aria-live="polite">13.5</button>
+                <button type="button" id="zhFontUp" title="增大中文字号" aria-label="增大中文字号">字+</button>
+              </div>
               <input id="zhFilterInput" class="zh-filter-input" type="text" placeholder="筛编号/中文..." />
             </div>
             <div id="texControlsRow" class="tex-controls">
